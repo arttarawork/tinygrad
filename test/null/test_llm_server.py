@@ -295,5 +295,44 @@ class TestLLMToolCalls(unittest.TestCase):
     self.assertEqual(second.choices[0].message.content, "done")
     self.assertEqual(second.choices[0].finish_reason, "stop")
 
+  def test_xml_tool_schema_coercion_and_string_preservation(self):
+    tools = [{"type":"function", "function":{"name":"query_metrics", "description":"Query metrics", "parameters":{"type":"object", "properties":{
+      "service":{"type":"string"}, "label":{"type":"string"}, "include_percentiles":{"type":"boolean"}, "dry_run":{"type":"boolean"},
+      "window_minutes":{"type":"integer"}, "threshold":{"type":"number"}, "cursor":{"type":["string", "null"]}, "tags":{"type":"array"},
+    }}}}]
+    self.set_output(
+      "<tool_call><function=query_metrics>"
+      "<parameter=service>checkout-api</parameter>"
+      "<parameter=label>True</parameter>"
+      "<parameter=include_percentiles>True</parameter>"
+      "<parameter=dry_run>False</parameter>"
+      "<parameter=window_minutes>\"45\"</parameter>"
+      "<parameter=threshold>\"0.25\"</parameter>"
+      "<parameter=cursor>None</parameter>"
+      "<parameter=tags>[\"p99\", \"errors\"]</parameter>"
+      "</function></tool_call>"
+    )
+    response = self.client.chat.completions.create(model="tool-model", messages=[{"role":"user", "content":"Query"}], tools=tools)
+    args = json.loads(response.choices[0].message.tool_calls[0].function.arguments)
+    self.assertEqual(args, {"service":"checkout-api", "label":"True", "include_percentiles":True, "dry_run":False,
+                            "window_minutes":45, "threshold":0.25, "cursor":None, "tags":["p99", "errors"]})
+    self.assertIs(args["include_percentiles"], True)
+    self.assertIs(args["dry_run"], False)
+    self.assertIsInstance(args["label"], str)
+    self.assertIsNone(args["cursor"])
+
+  def test_parse_tool_call_fallback_without_schema_and_json_coercion(self):
+    from tinygrad.llm.serve import parse_tool_call
+    # No schema: Python literals True/False/None map to JSON bool/null; plain strings stay strings
+    parsed = parse_tool_call("<function=op><parameter=a>True</parameter><parameter=b>False</parameter>"
+                             "<parameter=c>None</parameter><parameter=d>hello</parameter></function>")
+    self.assertEqual(parsed, ("op", {"a":True, "b":False, "c":None, "d":"hello"}))
+    # JSON format with schema: stringified bool coerces when schema is boolean, stays str when schema is string
+    tools = [{"type":"function", "function":{"name":"op", "parameters":{"type":"object", "properties":{
+      "flag":{"type":"boolean"}, "text":{"type":"string"},
+    }}}}]
+    self.assertEqual(parse_tool_call('{"name":"op","arguments":{"flag":"False","text":"False"}}', tools),
+                     ("op", {"flag":False, "text":"False"}))
+
 if __name__ == '__main__':
   unittest.main()

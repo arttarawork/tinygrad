@@ -1,5 +1,5 @@
 from __future__ import annotations
-import collections, json, os, pathlib, re, threading, time, typing, uuid
+import collections, json, math, os, pathlib, re, threading, time, typing, uuid
 from typing import TYPE_CHECKING
 from tinygrad import Device, Tensor
 from tinygrad.device import LRUAllocator
@@ -54,21 +54,76 @@ STATE_CACHE_SUPERSEDE = getenv("STATE_CACHE_SUPERSEDE", 0)
 # snapshot slot under LLMServer.store_snapshot's own MB cap; a real system prompt + tool schemas is 9k-13k.
 PREFIX_SNAPSHOT_MIN = getenv("PREFIX_SNAPSHOT_MIN", 256)
 
-def parse_tool_call(s:str) -> tuple[str, typing.Any]|None:
+_PY_LITERALS: dict[str, bool|None] = {"True": True, "False": False, "None": None}
+
+def _tool_param_types(tools:list[dict]|None, fn_name:str, key:str) -> set[str]|None:
+  if not tools: return None
+  for t in tools:
+    fn = t.get("function") if isinstance(t.get("function"), dict) else t
+    if not isinstance(fn, dict) or fn.get("name") != fn_name: continue
+    params = fn.get("parameters")
+    props = params.get("properties") if isinstance(params, dict) else None
+    prop = props.get(key) if isinstance(props, dict) else None
+    if not isinstance(prop, dict): return None
+    types: set[str] = set()
+    for sub in [prop, *(prop.get("anyOf") or []), *(prop.get("oneOf") or [])]:
+      if not isinstance(sub, dict): continue
+      tp = sub.get("type")
+      if isinstance(tp, str): types.add(tp)
+      elif isinstance(tp, list): types.update(x for x in tp if isinstance(x, str))
+    return types or None
+  return None
+
+def _coerce_by_schema(value:str, types:set[str]|None) -> typing.Any:
+  s = value.strip()
+  if types is None: return _PY_LITERALS[s] if s in _PY_LITERALS else value
+  if "boolean" in types and s.lower() in ("true", "false"): return s.lower() == "true"
+  if "null" in types and s.lower() in ("none", "null"): return None
+  if "integer" in types:
+    try: return int(s)
+    except ValueError: pass
+  if "number" in types:
+    try:
+      v = float(s)
+      if math.isfinite(v): return v
+    except ValueError: pass
+  if "string" not in types and s in _PY_LITERALS: return _PY_LITERALS[s]
+  return value
+
+def _parse_xml_param(value:str, types:set[str]|None) -> typing.Any:
+  if types == {"string"}:
+    if value.startswith('"'):
+      try:
+        parsed = json.loads(value)
+        if isinstance(parsed, str): return parsed
+      except json.JSONDecodeError: pass
+    return value
+  try:
+    parsed = json.loads(value)
+    if isinstance(parsed, str) and types is not None and "string" not in types: return _coerce_by_schema(parsed, types)
+    return parsed
+  except json.JSONDecodeError:
+    return _coerce_by_schema(value, types)
+
+def parse_tool_call(s:str, tools:list[dict]|None=None) -> tuple[str, typing.Any]|None:
   s = s.strip()
   if s.startswith("{"):  # hermes JSON format: {"name": ..., "arguments": {...}}
     try:
       call = json.loads(s)
-      return call["name"], call.get("arguments", call.get("parameters", {}))
+      name, args = call["name"], call.get("arguments", call.get("parameters", {}))
+      if isinstance(name, str) and isinstance(args, dict) and tools:
+        args = {k: _coerce_by_schema(v, tp) if isinstance(v, str) and (tp := _tool_param_types(tools, name, k)) is not None
+                and "string" not in tp else v for k, v in args.items()}
+      return name, args
     except (json.JSONDecodeError, KeyError): return None
   # XML format: <function=name>\n<parameter=key>\nvalue\n</parameter>...</function>
   if (fm := re.match(r"<function=([^>]+)>\s*(.*?)\s*(?:</function>)?$", s, re.DOTALL)):
+    name = fm.group(1)
     args = {}
     for pm in re.finditer(r"<parameter=([^>]+)>(.*?)</parameter>", fm.group(2), re.DOTALL):
-      value = re.sub(r"^\r?\n|\r?\n\Z", "", pm.group(2))
-      try: args[pm.group(1)] = json.loads(value)
-      except json.JSONDecodeError: args[pm.group(1)] = value
-    return fm.group(1), args
+      key, value = pm.group(1), re.sub(r"^\r?\n|\r?\n\Z", "", pm.group(2))
+      args[key] = _parse_xml_param(value, _tool_param_types(tools, name, key))
+    return name, args
   return None
 
 def normalize_messages(messages:list[dict]) -> None:
@@ -386,7 +441,7 @@ class Handler(HTTPRequestHandler):
   def run_model(self, ids:list[int], model_name:str, include_usage=False, max_tokens:int|None=None, temperature:float=0.0,
                 reasoning:bool=False, record:tuple[str, list[int], int]|None=None, vision:VisionInput|None=None, think_budget:int=0,
                 presence_penalty:float=0.0, messages:list[dict]|None=None,
-                render:typing.Callable[[list[dict], bool], str]|None=None):
+                render:typing.Callable[[list[dict], bool], str]|None=None, tools:list[dict]|None=None):
     model, tok = self.server.model, self.server.tok
     prompt_tokens = len(ids)
     cache_start_pos = model.get_start_pos(ids)
@@ -485,9 +540,9 @@ class Handler(HTTPRequestHandler):
       loops, nudges = (LoopDetector(LOOP_REPEATS) if LOOP_REPEATS else None), 0
       pending: str|None = None  # T4.132: a triggered injection (loop nudge / think close) waiting for a consistent state
       spec_stats: dict = {}
-      spec_seen = getattr(model, "spec_iter", (0, 0, 0))[0]
+      spec_seen = si[0] if use_spec and isinstance(si := getattr(model, "spec_iter", None), tuple) else 0
       while (next_id := next(it, None)) is not None:
-        if use_spec and (si := getattr(model, "spec_iter", (0, 0, 0)))[0] != spec_seen:  # T4.149: a new batch starts with this token
+        if use_spec and isinstance(si := getattr(model, "spec_iter", None), tuple) and si[0] != spec_seen:  # T4.149: new batch starts here
           spec_seen = si[0]
           spec_note(spec_stats, router.mode, si[1], si[2])
         if len(out) == 0:
@@ -539,7 +594,7 @@ class Handler(HTTPRequestHandler):
         yield chunk({field:delta})
       tool_calls: list[dict] = []
       for m in re.finditer(r"<tool_call>\s*(.*?)\s*(?:</tool_call>|$)", router.buf, re.DOTALL):
-        if (parsed := parse_tool_call(m.group(1))) is None:
+        if (parsed := parse_tool_call(m.group(1), tools)) is None:
           stderr_log(f"failed to parse tool call: {m.group(1)[:200]}")
           yield chunk({"content":m.group(0)})  # don't silently drop output the client can't use
         else:
@@ -626,7 +681,8 @@ class Handler(HTTPRequestHandler):
       chunks = self.run_model(ids, body["model"], not body.get("stream") or body.get("stream_options",{}).get("include_usage", False),
                               max_tokens=max_tokens, temperature=request_temperature(body, thinking),
                               reasoning=thinking, record=record, vision=vision_input, think_budget=thinking_budget(body),
-                              presence_penalty=request_presence_penalty(body, thinking), messages=body["messages"], render=render)
+                              presence_penalty=request_presence_penalty(body, thinking), messages=body["messages"], render=render,
+                              tools=body.get("tools"))
       if body.get("stream"): self.stream_json(chunks)
       else:
         out, reasoning, tool_calls, finish_reason = [], [], [], "stop"
