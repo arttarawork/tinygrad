@@ -5,7 +5,7 @@ from tinygrad import Device, Tensor
 from tinygrad.device import LRUAllocator
 from tinygrad.helpers import DEBUG, colored, getenv, stderr_log
 from tinygrad.llm.image import DEFAULT_MAX_PIXELS, hash_ids, image_hash, n_visual_tokens, preprocess
-from tinygrad.llm.model import STATE_CACHE_DEVICE, VisionInput, snapshot_matches, snapshot_nbytes, snapshot_nbytes_for
+from tinygrad.llm.model import SPEC_ADAPTIVE_K, STATE_CACHE_DEVICE, VisionInput, snapshot_matches, snapshot_nbytes, snapshot_nbytes_for
 from tinygrad.viz.serve import TCPServerWithReuse, HTTPRequestHandler, filter_keys
 if TYPE_CHECKING:
   import numpy as np
@@ -30,6 +30,10 @@ def spec_note(stats:dict, phase:str, drafted:int, accepted:int) -> None:
   stats["by_phase"] = stats.pop("by_phase")  # keep it last
 
 def spec_k_for(server, prompt_len:int) -> int: return SPEC_TOKENS_SHORT if SPEC_TOKENS_SHORT and prompt_len < SPEC_SHORT_CONTEXT else server.spec_k
+def _spec_gen(model:Transformer, server:LLMServer, ids:list[int], temperature:float):
+  k_init = spec_k_for(server, len(ids))
+  if SPEC_ADAPTIVE_K.value: return model.speculative_generate(ids, k=max(server.spec_k, SPEC_TOKENS_SHORT), temperature=temperature, k_init=k_init)
+  return model.speculative_generate(ids, k=k_init, temperature=temperature)
 # T4.132: --mtp speculates only while the request's prompt is shorter than this many tokens (0 = always). It was 65536 while VERIFY's
 # attention ran the 16-row prefill kernel (1.04x plain at 131k); T4.134 put VERIFY on the split-KV decode kernel: k=2 on the card
 # (10-30) 1.63x plain at 2k, 1.60x at 20k, 1.46x at 131k -- no cap.
@@ -514,7 +518,7 @@ class Handler(HTTPRequestHandler):
     # let this turn's own output leak into next turn's splice_ids prev_ids (doubling it) and into inject()'s
     # resumed prompt (doubling everything generated before the nudge/budget hit). A copy keeps `ids` the pure
     # prompt for the rest of this function; cli.py's generate() callers still rely on the mutation and are untouched.
-    gen = model.speculative_generate(list(ids), k=spec_k_for(self.server, len(ids)), temperature=temperature) if use_spec \
+    gen = _spec_gen(model, self.server, list(ids), temperature) if use_spec \
       else model.generate(list(ids), temperature=0.0 if vision is not None else temperature, vision=vision, presence_penalty=presence_penalty)
       # T5.5: image requests are greedy -- only the greedy vision jit family is warmed (each extra prefill family costs
       # ~0.78 GB on the 3090, see model.VISION_CHUNK)
@@ -534,7 +538,7 @@ class Handler(HTTPRequestHandler):
             yield chunk({field:delta})
         # T4.92: presence_penalty carries over -- generate() resets its own mask per call, so without this an active
         # penalty would silently vanish for the rest of the response after a loop-breaker/think-budget injection.
-        gen = model.speculative_generate(ids + out, k=spec_k_for(self.server, len(ids) + len(out)), temperature=temperature) if use_spec else \
+        gen = _spec_gen(model, self.server, ids + out, temperature) if use_spec else \
           model.generate(ids + out, temperature=0.0 if vision is not None else temperature, vision=vision, presence_penalty=presence_penalty)
         it = iter(gen)
       loops, nudges = (LoopDetector(LOOP_REPEATS) if LOOP_REPEATS else None), 0

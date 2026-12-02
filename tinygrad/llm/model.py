@@ -280,6 +280,68 @@ SPEC_CHAIN_H = ContextVar("SPEC_CHAIN_H", 1)
 # the full head. Read once, at load.
 SPEC_DRAFT_VOCAB = ContextVar("SPEC_DRAFT_VOCAB", "")
 
+# AG.3: EWMA adaptive speculative draft count k in 1..k_max, behind SPEC_ADAPTIVE_K=0 (default: byte-identical fixed k).
+# Each iteration observes t = min(m + 1, k_eff) Bernoulli slot tests and m successes; for geometric survival p,
+# E[m] / E[min(m+1, k)] == p identically for every k >= 1 (k-invariant, unbiased). With an env-overridable cost model
+# C(k, pos) = c0 + c_ctx * (pos / 131072), chooses k in 1..k_max maximizing (1 + p + ... + p^k) / C(k, pos) using only
+# PAST accept results (never the current iteration's drafts), keeping greedy token-identical and sampled distribution-exact.
+SPEC_ADAPTIVE_K = ContextVar("SPEC_ADAPTIVE_K", 0)
+SPEC_K_COST = ContextVar("SPEC_K_COST", "27.6+6.0,30.5+10.0,33.0+16.5")
+SPEC_ADAPTIVE_DECAY = ContextVar("SPEC_ADAPTIVE_DECAY", 0.85)
+SPEC_ADAPTIVE_HYST = ContextVar("SPEC_ADAPTIVE_HYST", 0.015)
+
+def parse_spec_k_cost(spec:str) -> tuple[tuple[float, float], ...]:
+  """Parse SPEC_K_COST ('c0+c_ctx,...' for k=1,2,3...) into ((c0, c_ctx), ...) ms pairs."""
+  out: list[tuple[float, float]] = []
+  for seg in spec.split(","):
+    seg = seg.strip()
+    if not seg: continue
+    c0_s, sep, ctx_s = seg.partition("+")
+    c0, c_ctx = float(c0_s), float(ctx_s) if sep else 0.0
+    assert c0 > 0 and c_ctx >= 0, f"SPEC_K_COST entries must have c0>0 and c_ctx>=0: {spec!r}"
+    out.append((c0, c_ctx))
+  assert out, f"SPEC_K_COST must list at least one entry: {spec!r}"
+  return tuple(out)
+
+class AdaptiveK:
+  """Past-only EWMA controller picking k in 1..k_max for speculative_generate (AG.3)."""
+  def __init__(self, k_max:int, k_init:int|None=None, costs:tuple[tuple[float, float], ...]|None=None,
+               decay:float|None=None, hyst:float|None=None, p_prior:float=0.8, prior_weight:float=3.0):
+    assert k_max >= 1
+    self.costs = parse_spec_k_cost(SPEC_K_COST.value) if costs is None else costs
+    self.k_max = min(k_max, len(self.costs))
+    self.k = min(max(1, k_init if k_init is not None else self.k_max), self.k_max)
+    self.decay = float(SPEC_ADAPTIVE_DECAY.value) if decay is None else decay
+    self.hyst = float(SPEC_ADAPTIVE_HYST.value) if hyst is None else hyst
+    self.ewma_s = prior_weight * p_prior
+    self.ewma_t = prior_weight
+
+  @property
+  def p_hat(self) -> float: return min(max(self.ewma_s / self.ewma_t, 0.0), 1.0) if self.ewma_t > 0 else 0.0
+
+  def cost_ms(self, k:int, pos:int) -> float:
+    c0, c_ctx = self.costs[k - 1]
+    return c0 + c_ctx * (max(pos, 0) / 131072.0)
+
+  def expected_tps(self, k:int, p:float, pos:int) -> float:
+    etok, pk = 1.0, 1.0
+    for _ in range(k):
+      pk *= p
+      etok += pk
+    return etok * 1000.0 / self.cost_ms(k, pos)
+
+  def update(self, k_eff:int, m:int, pos:int) -> int:
+    """Update EWMA from completed iteration (k_eff drafts, m accepted) and return k for the NEXT iteration."""
+    if k_eff <= 0: return self.k
+    self.ewma_s = self.decay * self.ewma_s + m
+    self.ewma_t = self.decay * self.ewma_t + min(m + 1, k_eff)
+    if self.k_max <= 1: return self.k
+    p = self.p_hat
+    cur_tps = self.expected_tps(self.k, p, pos)
+    best_k, best_tps = max(((kk, self.expected_tps(kk, p, pos)) for kk in range(1, self.k_max + 1)), key=lambda x: x[1])
+    if best_k != self.k and best_tps >= cur_tps * (1.0 + self.hyst): self.k = best_k
+    return self.k
+
 def spec_check_ids(ids:list[int], vocab:int, where:str) -> None:
   """T4.132 (10-30): an id outside [0, vocab) can only come from NaN logits (an argmax over a NaN row read back as the row width on
   the card) -- never emit it; the server reports the error instead of streaming ids the tokenizer has no bytes for."""
@@ -2574,7 +2636,7 @@ class Transformer:
       jit.cnt = 1
     return self.spec_jit[key](*args)
 
-  def speculative_generate(self, tokens:list[int], k:int=3, chunk_size:int|None=None, temperature:float=0.0):
+  def speculative_generate(self, tokens:list[int], k:int=3, chunk_size:int|None=None, temperature:float=0.0, k_init:int|None=None):
     """T4.64/T4.65: MTP speculative decoding -- drafts up to `k` tokens per iteration via self.mtp_head and
     verifies all of them in one extra main-model forward instead of paying one forward per token. See
     SPEC_NOTES.md for the full position ledger, the causal-mask argument for why neither the main model's
@@ -2739,10 +2801,11 @@ class Transformer:
     trace_on = bool(SPEC_TRACE.value)  # T4.66c: see SPEC_TRACE's own ContextVar docstring for the phase list/sync semantics
     trace_iter = 0
     debug_on = bool(SPEC_DEBUG.value)  # T4.132: see SPEC_DEBUG
+    adapt = AdaptiveK(k, k_init=k_init) if SPEC_ADAPTIVE_K.value and k > 1 else None
     try:
       while len(tokens) < self.max_context:
         if trace_on: iter_t0 = time.perf_counter()
-        k_eff = min(k, self.max_context - 1 - len(tokens))
+        k_eff = min(adapt.k if adapt is not None else k, self.max_context - 1 - len(tokens))
 
         # (a) DRAFT: chain the MTP step k_eff times. Step 0 takes h_last (the main model's hidden at start_pos-1, the one
         # anchor into its context); T4.136: under SPEC_CHAIN_H=1 (default) every later step takes the previous step's own
@@ -2836,6 +2899,7 @@ class Transformer:
                 f"state_assign_ms={state_assign_ms:.2f} total_ms={total_ms:.2f}")
 
         start_pos += m + 1
+        if adapt is not None: adapt.update(k_eff, m, start_pos)
         # T4.132: the state is committed through accepted[:-1] BEFORE the first yield (VERIFY fed the drafts d0..d_{m-1};
         # accepted[-1] is the model's own prediction, not fed yet) and _cached_tokens says so at once -- not tokens[:-1] per
         # yield, which a caller stopping at a stop token inside this batch (serve.py's is_end) would read as "the state is
