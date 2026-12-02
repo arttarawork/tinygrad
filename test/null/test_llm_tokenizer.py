@@ -81,6 +81,13 @@ class TestLLMTokenizer(unittest.TestCase):
     self.llama_tok.encode(first)
     self.assertEqual(self.llama_tok.encode(changed), expected)
 
+  def test_qwen35_split_marks(self):
+    # upstream 9819959e2: qwen35 presets count combining marks as letters (llama.cpp's qwen35 regex)
+    split = SimpleTokenizer({}, {}, "qwen35")._split_to_word.findall
+    self.assertEqual(split("नमस्ते दुनिया"), ["नमस्ते", " दुनिया"])
+    self.assertEqual(split("!!\u0301"), ["!!", "\u0301"])
+    self.assertEqual(SimpleTokenizer({}, {}, "qwen2")._split_to_word.findall("ab cd"), ["ab", " cd"])
+
   def test_tekken_from_gguf_kv(self):
     kv = {
       "tokenizer.ggml.tokens": ["<unk>", "<s>", "</s>", "[INST]", "[/INST]", "hello"],

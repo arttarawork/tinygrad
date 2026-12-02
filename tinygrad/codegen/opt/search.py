@@ -192,8 +192,10 @@ def _verify_winner(base:Scheduler, win:Scheduler, rawbufs:list[Buffer], var_vals
   half = any(b.dtype is dtypes.float16 for b in rawbufs)
   return all(np.allclose(a, w, rtol=1e-2 if half else 1e-4, atol=1e-5, equal_nan=True) for a, w in zip(base_out, win_out))
 
-def beam_search(s:Scheduler, rawbufs:list[Buffer], var_vals:dict[str,int], amt:int, allow_test_size=True, disable_cache=IGNORE_BEAM_CACHE.value):
+def beam_search(s:Scheduler, rawbufs:list[Buffer], var_vals:dict[str,int], amt:int, allow_test_size=True, disable_cache:bool|None=None):
   key = {"ast": s.ast.key, "amt": amt, "allow_test_size": allow_test_size, "device": s.ren.target.device, "suffix": s.ren.suffix}
+  # upstream 18655be86: read the ContextVar per call (as a default argument it was frozen at import)
+  if disable_cache is None: disable_cache = bool(IGNORE_BEAM_CACHE.value)
   if not disable_cache and CACHELEVEL >= 1 and (val:=diskcache_get("beam_search", key)) is not None:
     ret = s.copy()
     for o in val[len(s.applied_opts):]: ret.apply_opt(o)
