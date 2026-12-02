@@ -520,6 +520,9 @@ class Handler(HTTPRequestHandler):
       cache_start_pos = model.get_start_pos(ids)
       del snap  # T4.96: this generator frame outlives the yield below -- an undeleted ref here kept the snapshot's
                 # device buffers allocated through store_snapshot's own allocation later in this request (OOM)
+    # AG.5 (upstream ca035f3d3): tokens already cached before this request started (live cache or state-cache restore;
+    # excludes T4.111's cold prefix prefill below, which this request itself pays for)
+    cached_tokens = cache_start_pos
     # T4.111: still fully cold after the lookup above -- this exact prompt was never snapshotted before. Every
     # session sharing this request's FIXED PREFIX (everything before its first user message -- a system prompt +
     # tool schemas, byte-stable per client) pays the same cold prefill unless SOMEONE'S request snapshots the
@@ -676,7 +679,9 @@ class Handler(HTTPRequestHandler):
       yield {"choices": [{"index":0, "delta":{},"finish_reason":finish_reason}], **tmpl}
       if include_usage:
         yield {"choices": [], "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": len(out),
-                                        "total_tokens": prompt_tokens + len(out), **({"spec": spec_stats} if spec_stats else {})}, **tmpl}
+                                        "total_tokens": prompt_tokens + len(out),
+                                        "prompt_tokens_details": {"cached_tokens": cached_tokens},
+                                        **({"spec": spec_stats} if spec_stats else {})}, **tmpl}
       log_stats()
     except GeneratorExit:
       if not completed: log_stats(interrupted=True)
