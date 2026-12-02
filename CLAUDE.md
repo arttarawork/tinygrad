@@ -3,7 +3,7 @@
 This is Artur's fork of tinygrad for making the NVIDIA/TinyGPU eGPU path fast for local LLMs
 and pooling the MacBook (Metal) with an RTX 3090. Before doing any work, read in order:
 
-1. **`HANDOFF_2026-10-29.md` — THE entry point** (the 10-27…10-29 speed sprint: what runs now, what bit, the open list); then `HANDOFF_2026-09-17.md` (what runs, what the 09-15/17 sprint established, the open list; operations live in `~/Documents/tinygrad-bench-data/RUNBOOK.md`); then `HANDOFF_2026-09-13.md` (§5d/§5e = the sprint detail; §1 reconnect procedure); then **`HANDOFF_2026-09-12.md`** (the finished card path: every format on NV kernels, the shared JIT arena, the five-file
+1. **`HANDOFF_2026-12-02.md` — THE entry point** (current state, the work loop, hazards, the open list, model candidates; written for an agent starting cold); then `HANDOFF_2026-10-29.md` (the 10-27…11-01 speed sprint: §0 dated deploy notes, §3 things that bit); then `HANDOFF_2026-09-17.md` (what runs, what the 09-15/17 sprint established, the open list; operations live in `~/Documents/tinygrad-bench-data/RUNBOOK.md`); then `HANDOFF_2026-09-13.md` (§5d/§5e = the sprint detail; §1 reconnect procedure); then **`HANDOFF_2026-09-12.md`** (the finished card path: every format on NV kernels, the shared JIT arena, the five-file
    table, the memory model, the rules); `HANDOFF_2026-09-10.md` = the card-path plan + the 09-11 measurement tables (§3b/§3c); `HANDOFF_2026-09-01.md` = the fault-era/WY history (08-31 = 3.8-chain history, 08-27 = TD.5 history) (fault era closed, the two-bug WY record, the board,
    standing rules/grants, verification gotchas, open board); then `TASKS.md` — the "RESUME HERE"
    section, then the task list + Status log. (`HANDOFF_2026-08-26.md` is the panic-era history.)
@@ -29,7 +29,7 @@ HANDOFF §2) cite `integration/phase1b` (`b37c792c6`). Re-verify file:line refs 
   KFD iface only — never the AM/PCI driver path there; it unbinds amdgpu and kills the display.
 
 ## Conventions
-- Branch `task/T<id>-<slug>` off fork `master` = **`018532163`** (the PR #46 merge, 2026-09-16: master == integration/t6 — T4.111/T4.113/T4.116 + AGENTS.md; earlier base `43ac66739` = the PR #43 merge, 2026-09-10 — master is content-identical to the serving tree `integration/t6` 4c6b6a954: everything through T4.92/T4.95-97 and the T6.x chain is on master; earlier bases 2d38cada5 (#26, 09-01) and older apply only to their era's branches. PR #44 merged 09-12 (11101713b); integration/t6 is master + T4.106 (477f299ea) + T4.107a (aa46d6244) as of 09-12 23:41 — the next PR bundles those with T4.107b/T4.94 when they land.)
+- **Since 2026-10-27: branch `task/T<id>-<slug>` off `integration/t6` (the served tree, `4d9af927f` on 2026-12-02; worktree `/Users/artur/Documents/tinygrad-t6int`), not off master** — master has not moved since PR #46 (09-16) and is ~2.5 months behind; a PR integration/t6 → master is open work (Artur opens PRs by script). The older rule, for history: branch `task/T<id>-<slug>` off fork `master` = **`018532163`** (the PR #46 merge, 2026-09-16: master == integration/t6 — T4.111/T4.113/T4.116 + AGENTS.md; earlier base `43ac66739` = the PR #43 merge, 2026-09-10 — master is content-identical to the serving tree `integration/t6` 4c6b6a954: everything through T4.92/T4.95-97 and the T6.x chain is on master; earlier bases 2d38cada5 (#26, 09-01) and older apply only to their era's branches. PR #44 merged 09-12 (11101713b); integration/t6 is master + T4.106 (477f299ea) + T4.107a (aa46d6244) as of 09-12 23:41 — the next PR bundles those with T4.107b/T4.94 when they land.)
   `integration/phase1b`
   RETIRED; dock trees = master or a descendant — plus `task/T4.40c-halt-verify` once hardware-verified. There is no local `master`, and **`origin/*` tracking refs are STALE by construction** (SSH `origin`
   is interactive-only; agents fetch/push via the explicit HTTPS URL `https://github.com/arttarawork/tinygrad.git`,
@@ -59,6 +59,8 @@ HANDOFF §2) cite `integration/phase1b` (`b37c792c6`). Re-verify file:line refs 
 - Perf claims need before/after tok/s from the T0.3 harness on named hardware. Upstream PRs:
   one small lever each, hand-verified — upstream has reverted AI-generated slop before.
 - Don't remove the deliberate `.contiguous()` in the MoE expert path (`tinygrad/llm/model.py:27,129`).
-- Subagents: when work breaks into discrete, well-defined ("Sonnet-proof") subtasks, hand them to
-  **Sonnet 5 at max effort** (`model: "sonnet"`, request max reasoning in the prompt) — one tight
-  objective, explicit done-when + STOP conditions. Don't spawn inherited-Fable agents for these. Every agent prompt carries the memory rule above.
+- Subagents (policy since 2026-10-27, see HANDOFF_2026-12-02 §3): write the spec first (`tinygrad-bench-data/logs/T<id>_spec.md`), then dispatch.
+  Sonnet for tight, well-defined subtasks; Opus 5.5 for kernel design; at most two heavy agents at once. Agents are CPU / NULL / PYTHON-emulator
+  only (never `DEV=NV`, the server, tmux, launchctl, `~/.hermes`), commit locally, never push. The orchestrator runs `mypy tinygrad/` on the
+  agent's tree BEFORE its card wave (agents cannot run mypy; 6 of 7 October branches arrived with errors), then the card gates, then the ff
+  merge + deploy + docs. Every agent prompt carries the memory rule above.
