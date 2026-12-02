@@ -20,6 +20,15 @@ SPEC_TOKENS = getenv("SPEC_TOKENS", 3)
 # with the T4.142 32k draft head: k=3 vs k=2 is 82.9 vs 78.7 tok/s at 2k and 72.6 vs 66.8 at 20k, but 55.8 vs 59.8 at 131k (VERIFY(4)'s
 # attention grows with the fill and fewer drafts get accepted there). Read per call, so tests can patch them; warmup captures max(k).
 SPEC_TOKENS_SHORT, SPEC_SHORT_CONTEXT = getenv("SPEC_TOKENS_SHORT", 0), getenv("SPEC_SHORT_CONTEXT", 65536)
+def spec_note(stats:dict, phase:str, drafted:int, accepted:int) -> None:
+  # T4.149: one speculative iteration into usage.spec -- totals, the accept-length histogram (slot j survived in every iteration with
+  # accepted > j) and the same per output phase (the StreamRouter mode of the batch's first token: reasoning / content / tool)
+  for d in (stats, stats.setdefault("by_phase", {}).setdefault(phase, {})):
+    d["iters"], d["drafted"], d["accepted"] = d.get("iters", 0) + 1, d.get("drafted", 0) + drafted, d.get("accepted", 0) + accepted
+    h = d.setdefault("accept_len_hist", {})
+    h[str(accepted)] = h.get(str(accepted), 0) + 1
+  stats["by_phase"] = stats.pop("by_phase")  # keep it last
+
 def spec_k_for(server, prompt_len:int) -> int: return SPEC_TOKENS_SHORT if SPEC_TOKENS_SHORT and prompt_len < SPEC_SHORT_CONTEXT else server.spec_k
 # T4.132: --mtp speculates only while the request's prompt is shorter than this many tokens (0 = always). It was 65536 while VERIFY's
 # attention ran the 16-row prefill kernel (1.04x plain at 131k); T4.134 put VERIFY on the split-KV decode kernel: k=2 on the card
@@ -475,7 +484,12 @@ class Handler(HTTPRequestHandler):
         it = iter(gen)
       loops, nudges = (LoopDetector(LOOP_REPEATS) if LOOP_REPEATS else None), 0
       pending: str|None = None  # T4.132: a triggered injection (loop nudge / think close) waiting for a consistent state
+      spec_stats: dict = {}
+      spec_seen = getattr(model, "spec_iter", (0, 0, 0))[0]
       while (next_id := next(it, None)) is not None:
+        if use_spec and (si := getattr(model, "spec_iter", (0, 0, 0)))[0] != spec_seen:  # T4.149: a new batch starts with this token
+          spec_seen = si[0]
+          spec_note(spec_stats, router.mode, si[1], si[2])
         if len(out) == 0:
           stderr_log(f"prefill:{(prompt_tokens-cache_start_pos)/((pt:=time.perf_counter())-st):4.0f} tok/s  {colored('--', 'BLACK')}  ")
           # T4.67: prefill for `ids` just completed (model._cached_tokens now covers exactly `ids` -- same
@@ -544,7 +558,7 @@ class Handler(HTTPRequestHandler):
       yield {"choices": [{"index":0, "delta":{},"finish_reason":finish_reason}], **tmpl}
       if include_usage:
         yield {"choices": [], "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": len(out),
-                                        "total_tokens": prompt_tokens + len(out)}, **tmpl}
+                                        "total_tokens": prompt_tokens + len(out), **({"spec": spec_stats} if spec_stats else {})}, **tmpl}
       log_stats()
     except GeneratorExit:
       if not completed: log_stats(interrupted=True)

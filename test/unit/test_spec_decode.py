@@ -1634,5 +1634,15 @@ class TestDraftVocab(unittest.TestCase):
       else: self.assertLessEqual(len(devs), 1, f"compute kernel with mixed-device buffers: {devs}")
     self.assertEqual(copies, [m.blk[0].device])
 
+class TestSpecUsage(unittest.TestCase):
+  def test_spec_note_totals_and_phases(self):  # T4.149
+    from tinygrad.llm.serve import spec_note
+    s: dict = {}
+    for a in (("reasoning", 3, 3), ("reasoning", 3, 1), ("content", 2, 0)): spec_note(s, *a)
+    self.assertEqual((s["iters"], s["drafted"], s["accepted"]), (3, 8, 4))
+    self.assertEqual(s["accept_len_hist"], {"3": 1, "1": 1, "0": 1})
+    self.assertEqual(s["by_phase"]["content"], {"iters": 1, "drafted": 2, "accepted": 0, "accept_len_hist": {"0": 1}})
+    self.assertEqual(list(s)[-1], "by_phase")
+
 if __name__ == '__main__':
   unittest.main()

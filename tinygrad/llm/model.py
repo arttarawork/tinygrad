@@ -2819,6 +2819,8 @@ class Transformer:
         if m < k_eff and self.has_recurrent_block: self._spec_replay(("adopt",), self._adopt_step, v_adopt.bind(m))
         if trace_on: state_assign_ms = (time.perf_counter() - assign_t0) * 1000
 
+        # T4.149: (iteration counter, drafts, accepted drafts) of the batch about to be yielded -- serve.py reads it for usage.spec
+        self.spec_iter = (getattr(self, "spec_iter", (0, 0, 0))[0] + 1, k_eff, m)
         if stats_on:
           accept_hist[m] = accept_hist.get(m, 0) + 1
           stats_iters += 1
