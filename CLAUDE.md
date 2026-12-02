@@ -23,7 +23,7 @@ HANDOFF §2) cite `integration/phase1b` (`b37c792c6`). Re-verify file:line refs 
   panics are fully remediated + hardware-verified; M3 achieved: Q8_0 pooled 31.1 tok/s). Standing
   protocol in HANDOFF_2026-08-27 §4 — above all: **never kill an NV process or TinyGPU server**.
   **TD.5 (pooled model selectable in Hermes) is WIRED as of 2026-08-27 PM** — ritual in `~/CLAUDE.md` "Pooled model",
-  state + the next levers in HANDOFF_2026-08-27 §2/§3. Serving tree = `tinygrad-td5` (on fork master).
+  state + the next levers in HANDOFF_2026-08-27 §2/§3. (August history: the serving tree was `tinygrad-td5`. **Since September the serving tree is `/Users/artur/Documents/tinygrad-t6int` = `integration/t6`, whole model on the card.**)
 - **Bazzite box, RX 9070 XT** (`ENV:AMD`): descoped 2026-08-18 (AMD is not a target; shared-HCQ
   validation goes via mock-NV + rented 3090 instead — see TASKS.md T0.2/T2.1). If ever revived:
   KFD iface only — never the AM/PCI driver path there; it unbinds amdgpu and kills the display.
@@ -39,7 +39,7 @@ HANDOFF §2) cite `integration/phase1b` (`b37c792c6`). Re-verify file:line refs 
   fork), `upstream` = tinygrad/tinygrad. Rebase docs branch weekly and **push `memory` + unmerged evidence
   branches after each session** (backup; see TASKS.md conventions).
 - Python: there is **no bare `python`** on this Mac and Homebrew `python3` (3.14) has no test deps.
-  Use the repo venv: `CHECK_OOB=1 DEV=CPU PYTHONPATH=. .venv/bin/python -m pytest <area> -x -q` (CI sets `CHECK_OOB=1`; serial; `-n12` only under
+  Use the repo venv: `CHECK_OOB=1 DEV=CPU PYTHONPATH=. .venv/bin/python -m pytest <area> -x -q` (CI sets `CHECK_OOB=1`; serial — **never `-n` on this Mac since the 09-11 panic, AGENTS.md wins**; the old note read: `-n12` only under
   `DEV=CPU` — with the METAL default `-n` spawns one real TinyGPU server per worker, T4.38; `DEV=CPU` gates never
   open NV except `test/device/test_hcq.py`, which opens `Device["NV"]` unconditionally);
   typecheck `.venv/bin/python -m mypy tinygrad/`; lint `.venv/bin/python -m ruff check .` AND the CI whitespace lint
@@ -51,9 +51,9 @@ HANDOFF §2) cite `integration/phase1b` (`b37c792c6`). Re-verify file:line refs 
   (a `pytest -n12` next to a `pylint --jobs=0` over the whole tree, plus mypy) → 28 GB in the compressor, 37 swapfiles, jetsam storm,
   watchdog panic. Agents run only the unit tests for the files they touched, serially (never `-n`), never pylint/mypy; the orchestrator
   runs the full lint once at merge time (`--jobs=2`) and never alongside another wave or a device run. The colima VM holds ~7.5 GB.
-  **The pooled server itself holds ~20 GB of PAGEABLE host memory (the METAL blocks' weights)**: a test wave next to a running server
+  **The pooled server held ~20 GB of PAGEABLE host memory in the pooled-map era (3.3 GB + the state cache, up to 8 GB, now that the model is on the card)**: a test wave next to a running server
   swaps the server out (09-11 08:50: 17 GB of it compressed, 27 GB of swapfiles, the wave killed by the low-memory watchdog). Stop the
-  server before any test/lint wave (`pooled-serve.sh stop`, restart with `t4x/deploy.sh`) and run pytest one file per process.
+  server before any test/lint wave (`pooled-serve.sh stop`, restart with `SKIP_IDLE=1 ~/Documents/tinygrad-bench-data/deploy.sh`) and run pytest one file per process.
 - **After every PR merge, merge fork master into `integration/t6`** (master's merge commits are not the branch's own commits: the
   09-11 PR conflicted on a file both sides had touched since a stale merge-base, although the content was identical).
 - Perf claims need before/after tok/s from the T0.3 harness on named hardware. Upstream PRs:
