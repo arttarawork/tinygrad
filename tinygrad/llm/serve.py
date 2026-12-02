@@ -1,9 +1,9 @@
 from __future__ import annotations
-import collections, json, math, os, pathlib, re, threading, time, typing, uuid
+import collections, json, math, os, pathlib, queue, re, socket, socketserver, threading, time, traceback, typing, uuid
 from typing import TYPE_CHECKING
 from tinygrad import Device, Tensor
 from tinygrad.device import LRUAllocator
-from tinygrad.helpers import DEBUG, colored, getenv, stderr_log
+from tinygrad.helpers import ContextVar, DEBUG, colored, getenv, stderr_log
 from tinygrad.llm.image import DEFAULT_MAX_PIXELS, hash_ids, image_hash, n_visual_tokens, preprocess
 from tinygrad.llm.model import SPEC_ADAPTIVE_K, STATE_CACHE_DEVICE, VisionInput, snapshot_matches, snapshot_nbytes, snapshot_nbytes_for
 from tinygrad.viz.serve import TCPServerWithReuse, HTTPRequestHandler, filter_keys
@@ -391,6 +391,65 @@ def splice_ids(last:tuple[str, list[int], int, list[int]], rendered:str, message
 # watchdog dropping a request during a 2 h prefill silence and the server not noticing the hang-up until its first token.
 KEEPALIVE_SEC = getenv("KEEPALIVE_SEC", 30)
 
+# AG.4: threaded HTTP accept + single-flight FIFO worker on serve_forever()'s thread (upstream ac8b99a61).
+# Default 0 keeps the single-threaded server byte-identical until explicitly enabled (SERVE_THREADS=1).
+SERVE_THREADS = ContextVar("SERVE_THREADS", 0)
+
+def disconnected(conn:socket.socket) -> bool:
+  """Non-blocking peer-hangup check via MSG_PEEK. Note: a client that sends shutdown(SHUT_WR) after writing its request
+  body also looks like EOF here (HTTP/1.0 half-close); standard HTTP/1.1 clients (Hermes, curl, urllib, httpx/openai) do not."""
+  try: return conn.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b""
+  except BlockingIOError: return False
+  except OSError: return True
+
+class _QueuedRequest:
+  def __init__(self, handler:Handler, body:dict[str, typing.Any],
+               loaded:list[tuple[bytes, np.ndarray, tuple[int, int, int]]], kwargs:dict, request_st:float):
+    self.handler, self.body, self.loaded, self.kwargs, self.request_st = handler, body, loaded, kwargs, request_st
+    self.queued_at = time.perf_counter()
+    self.conn: socket.socket = handler.connection
+    self.out: queue.Queue[tuple[str, typing.Any]|None] = queue.Queue()
+    self.cancelled = threading.Event()
+  def is_disconnected(self) -> bool: return disconnected(self.conn)
+  def gone(self) -> bool: return self.cancelled.is_set() or self.is_disconnected()
+
+def _next_item(req:_QueuedRequest) -> tuple[str, typing.Any]|None:
+  while True:
+    try: return req.out.get(timeout=0.5)
+    except queue.Empty:
+      if req.is_disconnected():
+        req.cancelled.set()
+        return None
+
+def _iter_queued(req:_QueuedRequest, first:tuple[str, typing.Any]) -> typing.Generator[dict, None, None]:
+  item: tuple[str, typing.Any]|None = first
+  try:
+    while item is not None:
+      kind, payload = item
+      if kind == "chunk": yield payload
+      elif kind == "http_error":
+        yield payload[1]
+        break
+      item = _next_item(req)
+  finally:
+    req.cancelled.set()
+
+def _accumulate_chunk(c:dict, out:list[str], reasoning:list[str], tool_calls:list[dict], finish_reason:str) -> str:
+  if not c["choices"]: return finish_reason
+  choice = c["choices"][0]
+  if (delta := choice.get("delta", {})):
+    if delta.get("content"): out.append(delta["content"])
+    if delta.get("reasoning_content"): reasoning.append(delta["reasoning_content"])
+    tool_calls += [{k:v for k, v in tc.items() if k != "index"} for tc in delta.get("tool_calls", [])]
+  return choice.get("finish_reason") or finish_reason
+
+def _finish_completion(out:list[str], reasoning:list[str], tool_calls:list[dict], finish_reason:str, last_chunk:dict) -> bytes:
+  message: dict[str, typing.Any] = {"role":"assistant", "content":"".join(out) or None}
+  if reasoning: message["reasoning_content"] = "".join(reasoning)
+  if tool_calls: message["tool_calls"] = tool_calls
+  return json.dumps({**last_chunk, "object":"chat.completion",
+    "choices":[{"index":0, "message":message, "finish_reason":finish_reason}]}).encode()
+
 class Handler(HTTPRequestHandler):
   def stream_json(self, source):
     """viz's stream_json plus a heartbeat: while the generator is silent (prefill, a buffered tool call) a helper thread
@@ -625,14 +684,59 @@ class Handler(HTTPRequestHandler):
     finally:
       if slog is not None: slog.close()
 
+  def _send_error(self, status_code:int, payload:dict) -> None:
+    try: self.send_data(json.dumps(payload).encode(), status_code=status_code)
+    except (BrokenPipeError, ConnectionResetError): pass
+
+  def _prepare_chat(self, body:dict[str, typing.Any], loaded:list[tuple[bytes, np.ndarray, tuple[int, int, int]]],
+                    kwargs:dict, request_st:float, wait_s:float=0.0) -> tuple[int, dict]|typing.Generator[dict, None, None]:
+    wait_field = f"wait:{wait_s:5.1f}s  {colored('--', 'BLACK')}  " if wait_s >= 0.1 else ""
+    stderr_log(f"{self.path}  {colored('--', 'BLACK')}  {wait_field}")
+    def render(messages:list[dict], add_generation_prompt:bool) -> str:
+      return self.server.template.render(messages=messages, tools=body.get("tools"), add_generation_prompt=add_generation_prompt, **kwargs)
+    rendered = render(body["messages"], True)
+    ids: list[int]
+    vision_input: VisionInput|None = None
+    record: tuple[str, list[int], int]|None = None
+    if loaded:
+      # image prompts skip splice_ids (the splice cache stays text-only -- expanded ids already carry the image identity for the
+      # T4.67 state cache) and pass no record= either; run_model forces the plain generate() path when vision is set.
+      enc, pad_id = self.server.vision, self.server.image_pad_id
+      assert enc is not None and pad_id is not None  # guaranteed by the vision_unavailable check above
+      vocab_size = int(self.server.model.token_embd.weight.shape[0])
+      try:
+        ids, spans = expand_image_pads(self.server.tok.encode(rendered), pad_id,
+                                       [(digest, n_visual_tokens(grid), grid) for digest, _, grid in loaded], vocab_size)
+      except ImageError as e:
+        return 400, image_error_response(str(e), e.code)
+      embed_list = [enc(Tensor(patches, device=enc.device), grid) for _, patches, grid in loaded]
+      vision_input = VisionInput(spans, Tensor.cat(*embed_list, dim=0).realize())
+    else:
+      turns = getattr(self.server, "turns", None) or ([self.server.last] if self.server.last else [])
+      ids = splice_from_turns(turns, rendered, body["messages"], render, self.server.tok) or self.server.tok.encode(rendered)
+      record = (rendered, ids, len(body["messages"]))
+    think = (f"think:{kwargs.get('reasoning_effort', 'xhigh') if kwargs['enable_thinking'] else 'off'}  {colored('--', 'BLACK')}  "
+             if "enable_thinking" in kwargs else "")
+    stderr_log(f"prep:{(time.perf_counter()-request_st-wait_s)*1e3:5.0f} ms  {colored('--', 'BLACK')}  {think}")
+    if len(ids) >= self.server.model.max_context:
+      stderr_log(f"{colored('context length exceeded', 'red')}  in:{len(ids):5d}  max:{self.server.model.max_context:5d}\n")
+      return 400, {"error":{"message":f"prompt has {len(ids)} tokens, but the model context is "
+        f"{self.server.model.max_context}", "type":"invalid_request_error", "param":"messages", "code":"context_length_exceeded"}}
+    max_tokens = body.get("max_completion_tokens") or body.get("max_tokens")
+    thinking = rendered.rstrip().endswith("<think>")
+    return self.run_model(ids, body["model"], not body.get("stream") or body.get("stream_options",{}).get("include_usage", False),
+                          max_tokens=max_tokens, temperature=request_temperature(body, thinking),
+                          reasoning=thinking, record=record, vision=vision_input, think_budget=thinking_budget(body),
+                          presence_penalty=request_presence_penalty(body, thinking), messages=body["messages"], render=render,
+                          tools=body.get("tools"))
+
   def do_POST(self):
     request_st = time.perf_counter()
-    stderr_log(f"{self.path}  {colored('--', 'BLACK')}  ")
     raw_body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
     body: dict[str, typing.Any] = json.loads(raw_body.decode("utf-8"))
     if DEBUG >= 1: print(json.dumps(body, indent=2))
     if self.path == "/v1/chat/completions":
-      # render and tokenize
+      # render and tokenize (accept-thread safe prep: no model, device, or mutable server state)
       normalize_messages(body["messages"])
       # T5.4 (VISION_DESIGN.md section 2.1/2.4): image_url content parts. extract_images flattens body["messages"] content lists to
       # plain text IN PLACE -- a no-op for the common text-only body, which is untouched from here on -- collecting raw image bytes.
@@ -645,71 +749,55 @@ class Handler(HTTPRequestHandler):
           patches, grid = load_image(data, self.server.vision_max_pixels)
           loaded.append((image_hash(data), patches, grid))
       except ImageError as e:
-        return self.send_data(json.dumps(image_error_response(str(e), e.code)).encode(), status_code=400)
+        return self._send_error(400, image_error_response(str(e), e.code))
       kwargs = template_kwargs(body)
-      def render(messages:list[dict], add_generation_prompt:bool) -> str:
-        return self.server.template.render(messages=messages, tools=body.get("tools"), add_generation_prompt=add_generation_prompt, **kwargs)
-      rendered = render(body["messages"], True)
-      ids: list[int]
-      vision_input: VisionInput|None = None
-      record: tuple[str, list[int], int]|None = None
-      if loaded:
-        # image prompts skip splice_ids (the splice cache stays text-only -- expanded ids already carry the image identity for the
-        # T4.67 state cache) and pass no record= either; run_model forces the plain generate() path when vision is set.
-        enc, pad_id = self.server.vision, self.server.image_pad_id
-        assert enc is not None and pad_id is not None  # guaranteed by the vision_unavailable check above
-        vocab_size = int(self.server.model.token_embd.weight.shape[0])
-        try:
-          ids, spans = expand_image_pads(self.server.tok.encode(rendered), pad_id,
-                                         [(digest, n_visual_tokens(grid), grid) for digest, _, grid in loaded], vocab_size)
-        except ImageError as e:
-          return self.send_data(json.dumps(image_error_response(str(e), e.code)).encode(), status_code=400)
-        embed_list = [enc(Tensor(patches, device=enc.device), grid) for _, patches, grid in loaded]
-        vision_input = VisionInput(spans, Tensor.cat(*embed_list, dim=0).realize())
-      else:
-        turns = getattr(self.server, "turns", None) or ([self.server.last] if self.server.last else [])
-        ids = splice_from_turns(turns, rendered, body["messages"], render, self.server.tok) or self.server.tok.encode(rendered)
-        record = (rendered, ids, len(body["messages"]))
-      think = (f"think:{kwargs.get('reasoning_effort', 'xhigh') if kwargs['enable_thinking'] else 'off'}  {colored('--', 'BLACK')}  "
-               if "enable_thinking" in kwargs else "")
-      stderr_log(f"prep:{(time.perf_counter()-request_st)*1e3:5.0f} ms  {colored('--', 'BLACK')}  {think}")
-      if len(ids) >= self.server.model.max_context:
-        stderr_log(f"{colored('context length exceeded', 'red')}  in:{len(ids):5d}  max:{self.server.model.max_context:5d}\n")
-        return self.send_data(json.dumps({"error":{"message":f"prompt has {len(ids)} tokens, but the model context is "
-          f"{self.server.model.max_context}", "type":"invalid_request_error", "param":"messages", "code":"context_length_exceeded"}}).encode(),
-          status_code=400)
+      if self.server.threaded:
+        req = _QueuedRequest(self, body, loaded, kwargs, request_st)
+        self.server.waiting.put(req)
+        first = _next_item(req)
+        if first is None: return
+        if first[0] == "http_error": return self._send_error(*first[1])
+        if body.get("stream"): self.stream_json(_iter_queued(req, first))
+        else:
+          out: list[str] = []
+          reasoning: list[str] = []
+          tool_calls: list[dict] = []
+          finish_reason, last_chunk = "stop", typing.cast(dict|None, None)
+          item: tuple[str, typing.Any]|None = first
+          try:
+            while item is not None:
+              kind, payload = item
+              if kind == "http_error": return self._send_error(*payload)
+              last_chunk = payload
+              finish_reason = _accumulate_chunk(payload, out, reasoning, tool_calls, finish_reason)
+              item = _next_item(req)
+            if last_chunk is None or req.cancelled.is_set(): return
+            try: self.send_data(_finish_completion(out, reasoning, tool_calls, finish_reason, last_chunk))
+            except (BrokenPipeError, ConnectionResetError): pass
+          finally:
+            req.cancelled.set()
+        return
 
-      # reply
-      max_tokens = body.get("max_completion_tokens") or body.get("max_tokens")
-      thinking = rendered.rstrip().endswith("<think>")
-      chunks = self.run_model(ids, body["model"], not body.get("stream") or body.get("stream_options",{}).get("include_usage", False),
-                              max_tokens=max_tokens, temperature=request_temperature(body, thinking),
-                              reasoning=thinking, record=record, vision=vision_input, think_budget=thinking_budget(body),
-                              presence_penalty=request_presence_penalty(body, thinking), messages=body["messages"], render=render,
-                              tools=body.get("tools"))
+      res = self._prepare_chat(body, loaded, kwargs, request_st)
+      if isinstance(res, tuple): return self._send_error(*res)
+      chunks = res
       if body.get("stream"): self.stream_json(chunks)
       else:
-        out, reasoning, tool_calls, finish_reason = [], [], [], "stop"
+        out, reasoning, tool_calls, finish_reason, last_chunk = [], [], [], "stop", None
         for c in chunks:
-          if not c["choices"]: continue
-          choice = c["choices"][0]
-          if (delta := choice.get("delta", {})):
-            if delta.get("content"): out.append(delta["content"])
-            if delta.get("reasoning_content"): reasoning.append(delta["reasoning_content"])
-            tool_calls += [{k:v for k, v in tc.items() if k != "index"} for tc in delta.get("tool_calls", [])]
-          if choice.get("finish_reason"): finish_reason = choice["finish_reason"]
-        message: dict[str, typing.Any] = {"role":"assistant", "content":"".join(out) or None}
-        if reasoning: message["reasoning_content"] = "".join(reasoning)
-        if tool_calls: message["tool_calls"] = tool_calls
-        self.send_data(json.dumps({**c, "object":"chat.completion",
-          "choices":[{"index":0, "message":message, "finish_reason":finish_reason}]}).encode())
+          last_chunk = c
+          finish_reason = _accumulate_chunk(c, out, reasoning, tool_calls, finish_reason)
+        if last_chunk is not None:
+          try: self.send_data(_finish_completion(out, reasoning, tool_calls, finish_reason, last_chunk))
+          except (BrokenPipeError, ConnectionResetError): pass
     elif self.path == "/api/v1/models/load":  # T4.80: LM Studio's load probe -- a no-op, the model is always loaded
+      if not self.server.threaded: stderr_log(f"{self.path}  {colored('--', 'BLACK')}  ")
       self.send_data(json.dumps({"status":"loaded", "model":self.server.model_name, "context_length":self.server.model.max_context}).encode())
     else:
       # a clean 404, not an exception: local tooling probes other servers' APIs on this port (Ollama's /api/show and
       # friends), and raising here tears down the connection and spams a traceback per probe
-      self.send_data(json.dumps({"error": {"message": f"unknown path {self.path}", "type": "invalid_request_error"}}).encode(),
-                     status_code=404)
+      if not self.server.threaded: stderr_log(f"{self.path}  {colored('--', 'BLACK')}  ")
+      self._send_error(404, {"error": {"message": f"unknown path {self.path}", "type": "invalid_request_error"}})
 
 # T4.106: dropping an evicted snapshot dict only drops tinygrad's OWN references -- the size-keyed LRUAllocator
 # (tinygrad/device.py) still holds every freed buffer in self.cache, and unified-memory METAL (STATE_CACHE_DEVICE=METAL
@@ -736,10 +824,13 @@ def splice_from_turns(turns, rendered:str, messages:list[dict], render:typing.Ca
 def _free_state_cache_lru() -> None:
   if STATE_CACHE_DEVICE and isinstance(alloc := Device[STATE_CACHE_DEVICE].allocator, LRUAllocator): alloc.free_cache()
 
-class LLMServer(TCPServerWithReuse):
+class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
   request_queue_size = 128  # T4.119: socketserver's 5 overflowed while one long request ran -> macOS dropped new connects after 7.8 s
+  daemon_threads = True
+  block_on_close = False
   def __init__(self, server_address:tuple, model:Transformer, model_name:str, tok:SimpleTokenizer, template:typing.Any,
-               mtp:bool=False, spec_k:int=SPEC_TOKENS, state_cache_mb:int=0, vision:VisionEncoder|None=None):
+               mtp:bool=False, spec_k:int=SPEC_TOKENS, state_cache_mb:int=0, vision:VisionEncoder|None=None,
+               threaded:bool|None=None):
     self.model, self.model_name, self.tok, self.template = model, model_name, tok, template
     self.mtp, self.spec_k = mtp, spec_k  # T4.65: --mtp/SPEC_TOKENS -- see Handler.run_model's use_spec
     self.last: tuple[str, list[int], int, list[int]]|None = None  # (rendered prompt, ids, message count, generated ids) of the last completed request
@@ -760,7 +851,59 @@ class LLMServer(TCPServerWithReuse):
     # a tok stub whose .encode isn't configured for real ids (test/null/*'s bare Mock()) degrades to vision off, not a crash --
     # same outcome as a real tokenizer where "<|image_pad|>" isn't exactly one id.
     self.image_pad_id = pad_ids[0] if isinstance(pad_ids, list) and len(pad_ids) == 1 else None
+    self.threaded = bool(SERVE_THREADS.value) if threaded is None else threaded
+    self.waiting: queue.Queue[_QueuedRequest|None] = queue.Queue()
+    self._worker_thread: threading.Thread|None = None
+    self._worker_done = threading.Event()
+    self._worker_done.set()
     super().__init__(server_address, Handler)
+
+  def process_request(self, request, client_address):
+    if self.threaded: return super().process_request(request, client_address)
+    return TCPServerWithReuse.process_request(self, request, client_address)
+
+  def _run_queued(self, req:_QueuedRequest) -> None:
+    if req.gone():
+      stderr_log(f"{req.handler.path}  {colored('--', 'BLACK')}  {colored('cancelled while queued', 'yellow')}\n")
+      req.out.put(None)
+      return
+    chunks: typing.Generator[dict, None, None]|None = None
+    try:
+      wait_s = time.perf_counter() - req.queued_at
+      res = req.handler._prepare_chat(req.body, req.loaded, req.kwargs, req.request_st, wait_s=wait_s)
+      if isinstance(res, tuple):
+        req.out.put(("http_error", res))
+        return
+      chunks = res
+      for c in chunks:
+        if req.gone(): break
+        req.out.put(("chunk", c))
+    except Exception as e:
+      traceback.print_exc()
+      req.out.put(("http_error", (500, {"error": {"message": str(e), "type": "server_error"}})))
+    finally:
+      if chunks is not None: chunks.close()
+      req.out.put(None)
+
+  def serve_forever(self, poll_interval:float=0.5) -> None:
+    if not self.threaded: return super().serve_forever(poll_interval)
+    self._worker_thread = threading.current_thread()
+    self._worker_done.clear()
+    accept_thread = threading.Thread(target=super().serve_forever, args=(poll_interval,), daemon=True)
+    accept_thread.start()
+    try:
+      while (req := self.waiting.get()) is not None: self._run_queued(req)
+    finally:
+      super().shutdown()
+      accept_thread.join(timeout=5)
+      self._worker_done.set()
+
+  def shutdown(self) -> None:
+    super().shutdown()
+    if self.threaded:
+      self.waiting.put(None)
+      if self._worker_thread is not None and threading.current_thread() is not self._worker_thread:
+        self._worker_done.wait(timeout=5)
 
   def find_snapshot(self, ids:list[int]) -> dict|None:
     """The longest stored snapshot whose tokens are an exact prefix of `ids` (snapshot_matches), touched for

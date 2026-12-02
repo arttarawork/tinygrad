@@ -334,5 +334,257 @@ class TestLLMToolCalls(unittest.TestCase):
     self.assertEqual(parse_tool_call('{"name":"op","arguments":{"flag":"False","text":"False"}}', tools),
                      ("op", {"flag":False, "text":"False"}))
 
+class TestLLMServerThreaded(unittest.TestCase):
+  """AG.4: SERVE_THREADS=1 threaded HTTP accept + single-flight FIFO worker on serve_forever()'s thread."""
+
+  @classmethod
+  def setUpClass(cls):
+    cls.mock_tok = Mock()
+    cls.mock_tok.encode = Mock(side_effect=lambda s: [200, 201, 202] if s != "<|image_pad|>" else [])
+    cls.mock_tok.decode = Mock(return_value="ok")
+    cls.mock_tok.stream_decoder = Mock(side_effect=lambda: (lambda tid=None: f"t{tid}" if tid is not None else ""))
+    cls.mock_tok.preset = "llama3"
+    cls.mock_tok.bos_id, cls.mock_tok.eos_id, cls.mock_tok.eot_id = 1, 999, None
+    cls.mock_tok.is_end = Mock(side_effect=lambda tid: tid == 999)
+
+    cls.mock_model = Mock()
+    cls.mock_model.max_context = 64
+    cls.mock_model.generate = Mock(side_effect=lambda ids, **kwargs: iter([300, 999]))
+    cls.mock_model.get_start_pos = Mock(return_value=0)
+
+    from tinygrad.llm.cli import FallbackTemplate
+    from tinygrad.llm.serve import LLMServer
+
+    cls.server = LLMServer(('127.0.0.1', 0), cls.mock_model, "threaded-model", cls.mock_tok, FallbackTemplate(cls.mock_tok), threaded=True)
+    cls.port = cls.server.server_address[1]
+    cls.server_thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+    cls.server_thread.start()
+    time.sleep(0.1)
+
+  @classmethod
+  def tearDownClass(cls):
+    cls.server.shutdown()
+    cls.server.server_close()
+
+  def _post(self, payload:dict, path:str="/v1/chat/completions") -> tuple[int, bytes]:
+    import urllib.request, urllib.error
+    req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", data=json.dumps(payload).encode(),
+                                 headers={"Content-Type": "application/json"})
+    try:
+      with urllib.request.urlopen(req, timeout=5) as resp: return resp.status, resp.read()
+    except urllib.error.HTTPError as e: return e.code, e.read()
+
+  def _wait_qsize(self, n:int, timeout:float=5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while self.server.waiting.qsize() < n:
+      if time.monotonic() > deadline: self.fail(f"waiting queue did not reach {n} (got {self.server.waiting.qsize()})")
+      time.sleep(0.01)
+
+  def test_serve_threads_flag_defaults_off_and_respects_context(self):
+    from tinygrad.helpers import Context
+    from tinygrad.llm.cli import FallbackTemplate
+    from tinygrad.llm.serve import LLMServer
+    s0 = LLMServer(('127.0.0.1', 0), self.mock_model, "m", self.mock_tok, FallbackTemplate(self.mock_tok))
+    try: self.assertFalse(s0.threaded)
+    finally: s0.server_close()
+    with Context(SERVE_THREADS=1):
+      s1 = LLMServer(('127.0.0.1', 0), self.mock_model, "m", self.mock_tok, FallbackTemplate(self.mock_tok))
+      try: self.assertTrue(s1.threaded)
+      finally: s1.server_close()
+
+  def test_models_answers_while_chat_blocked_and_single_worker_thread(self):
+    import urllib.request
+    started, release, seen_threads = threading.Event(), threading.Event(), []
+    def slow_gen(ids, **kwargs):
+      seen_threads.append(threading.get_ident())
+      started.set()
+      release.wait(timeout=5)
+      yield 300
+      yield 999
+    with patch.object(self.mock_model, "generate", side_effect=slow_gen):
+      res: dict = {}
+      t = threading.Thread(target=lambda: res.update(r=self._post({"model":"threaded-model", "messages":[{"role":"user", "content":"hi"}]})))
+      t.start()
+      self.assertTrue(started.wait(timeout=5))
+      # Probes must answer immediately while the single worker is blocked in slow_gen
+      with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/v1/models", timeout=2) as r1:
+        self.assertEqual(r1.status, 200)
+        self.assertEqual(json.loads(r1.read())["data"][0]["id"], "threaded-model")
+      with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/api/v1/models", timeout=2) as r2:
+        self.assertEqual(r2.status, 200)
+        self.assertEqual(json.loads(r2.read())["models"][0]["id"], "threaded-model")
+      code, _ = self._post({}, path="/api/v1/models/load")
+      self.assertEqual(code, 200)
+      release.set()
+      t.join(timeout=5)
+    self.assertEqual(res["r"][0], 200)
+    self.assertEqual(seen_threads, [self.server_thread.ident])
+
+  def test_disconnect_while_queued_skips_model(self):
+    import socket
+    started, release, ran = threading.Event(), threading.Event(), []
+    def tag_encode(s:str):
+      if "hold" in s: return [10, 11]
+      if "drop-me" in s: return [20, 21]
+      if "keep-me" in s: return [30, 31]
+      return [200, 201]
+    def gen(ids, **kwargs):
+      ran.append(ids[0])
+      if ids[0] == 10:
+        started.set()
+        release.wait(timeout=5)
+      yield 300 + ids[0]
+      yield 999
+    with patch.object(self.mock_tok, "encode", side_effect=tag_encode), patch.object(self.mock_model, "generate", side_effect=gen):
+      r1: dict = {}
+      t1 = threading.Thread(target=lambda: r1.update(r=self._post({"model":"threaded-model", "messages":[{"role":"user", "content":"hold"}]})))
+      t1.start()
+      self.assertTrue(started.wait(timeout=5))
+      # Request 2 enters the queue over a raw socket, then disconnects before Request 1 finishes
+      body2 = json.dumps({"model":"threaded-model", "messages":[{"role":"user", "content":"drop-me"}]}).encode()
+      sock = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+      sock.sendall(f"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+                   f"Content-Length: {len(body2)}\r\n\r\n".encode() + body2)
+      self._wait_qsize(1)
+      sock.close()
+      # Request 3 queues behind Request 2 and stays connected
+      r3: dict = {}
+      t3 = threading.Thread(target=lambda: r3.update(r=self._post({"model":"threaded-model", "messages":[{"role":"user", "content":"keep-me"}]})))
+      t3.start()
+      self._wait_qsize(2)
+      release.set()
+      t1.join(timeout=5)
+      t3.join(timeout=5)
+    self.assertEqual(r1["r"][0], 200)
+    self.assertEqual(r3["r"][0], 200)
+    self.assertEqual(json.loads(r3["r"][1])["choices"][0]["message"]["content"], "t330")
+    self.assertEqual(ran, [10, 30])
+
+  def test_fifo_ordering(self):
+    started, release, order = threading.Event(), threading.Event(), []
+    def tag_encode(s:str):
+      for idx in (1, 2, 3):
+        if f"req-{idx}" in s: return [idx, 100]
+      return [200, 201]
+    def gen(ids, **kwargs):
+      order.append(ids[0])
+      if ids[0] == 1:
+        started.set()
+        release.wait(timeout=5)
+      yield 400 + ids[0]
+      yield 999
+    with patch.object(self.mock_tok, "encode", side_effect=tag_encode), patch.object(self.mock_model, "generate", side_effect=gen):
+      results: dict[int, tuple[int, bytes]] = {}
+      def call(i:int): results[i] = self._post({"model":"threaded-model", "messages":[{"role":"user", "content":f"req-{i}"}]})
+      t1 = threading.Thread(target=call, args=(1,))
+      t1.start()
+      self.assertTrue(started.wait(timeout=5))
+      t2 = threading.Thread(target=call, args=(2,))
+      t2.start()
+      self._wait_qsize(1)
+      t3 = threading.Thread(target=call, args=(3,))
+      t3.start()
+      self._wait_qsize(2)
+      release.set()
+      for t in (t1, t2, t3): t.join(timeout=5)
+    self.assertEqual(order, [1, 2, 3])
+    for i in (1, 2, 3):
+      self.assertEqual(results[i][0], 200)
+      self.assertEqual(json.loads(results[i][1])["choices"][0]["message"]["content"], f"t{400 + i}")
+
+  def test_worker_exception_reaches_client_and_recovers(self):
+    # Pre-stream exception (get_start_pos fails before first chunk) -> HTTP 500 for both non-streaming and streaming
+    with patch.object(self.mock_model, "get_start_pos", side_effect=RuntimeError("boom-pre")):
+      for stream in (False, True):
+        code, body = self._post({"model":"threaded-model", "messages":[{"role":"user", "content":"x"}], "stream":stream})
+        self.assertEqual(code, 500)
+        self.assertIn("boom-pre", json.loads(body)["error"]["message"])
+    # Mid-stream exception (generate fails after role chunk): HTTP 500 for non-streaming, error frame for streaming
+    def fail_gen(ids, **kwargs):
+      if False: yield 0
+      raise RuntimeError("boom-mid")
+    with patch.object(self.mock_model, "generate", side_effect=fail_gen):
+      code, body = self._post({"model":"threaded-model", "messages":[{"role":"user", "content":"x"}], "stream":False})
+      self.assertEqual(code, 500)
+      self.assertIn("boom-mid", json.loads(body)["error"]["message"])
+      code_s, body_s = self._post({"model":"threaded-model", "messages":[{"role":"user", "content":"x"}], "stream":True})
+      self.assertEqual(code_s, 200)
+      self.assertIn(b"boom-mid", body_s)
+    # Worker loop must stay alive for the next request
+    code_ok, body_ok = self._post({"model":"threaded-model", "messages":[{"role":"user", "content":"ok"}]})
+    self.assertEqual(code_ok, 200)
+    self.assertEqual(json.loads(body_ok)["choices"][0]["message"]["content"], "t300")
+
+  def test_context_length_exceeded_threaded(self):
+    with patch.object(self.mock_tok, "encode", return_value=list(range(self.mock_model.max_context))):
+      for stream in (False, True):
+        code, body = self._post({"model":"threaded-model", "messages":[{"role":"user", "content":"long"}], "stream":stream})
+        self.assertEqual(code, 400)
+        self.assertEqual(json.loads(body)["error"]["code"], "context_length_exceeded")
+
+  def test_disconnect_mid_stream_interrupts_worker(self):
+    import socket
+    yielded_one, interrupted = threading.Event(), threading.Event()
+    def slow_tokens(ids, **kwargs):
+      try:
+        yield 300
+        yielded_one.set()
+        for _ in range(50):
+          time.sleep(0.05)
+          yield 301
+      finally:
+        interrupted.set()
+    with patch.object(self.mock_model, "generate", side_effect=slow_tokens):
+      body = json.dumps({"model":"threaded-model", "messages":[{"role":"user", "content":"stream"}], "stream":True}).encode()
+      sock = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+      sock.sendall(f"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+                   f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+      self.assertTrue(yielded_one.wait(timeout=5))
+      sock.recv(4096)
+      sock.close()
+      self.assertTrue(interrupted.wait(timeout=5))
+
+  def test_vision_encoder_runs_on_worker_thread(self):
+    import base64
+    import numpy as np
+    from tinygrad import Tensor
+    from tinygrad.llm.cli import FallbackTemplate
+    from tinygrad.llm.serve import LLMServer
+    vision_threads: list[int|None] = []
+    class FakeVision:
+      device = "CPU"
+      def __call__(self, patches, grid):
+        vision_threads.append(threading.get_ident())
+        return Tensor.zeros(1, 2)
+    tok = Mock()
+    tok.encode = Mock(side_effect=lambda s: [42] if s == "<|image_pad|>" else [10, 42, 11])
+    tok.decode = Mock(return_value="ok")
+    tok.stream_decoder = Mock(side_effect=lambda: (lambda tid=None: "v" if tid is not None else ""))
+    tok.preset, tok.bos_id, tok.eos_id, tok.eot_id = "qwen2", None, 999, None
+    tok.is_end = Mock(side_effect=lambda tid: tid == 999)
+    model = Mock()
+    model.max_context = 64
+    model.token_embd.weight.shape = (1000, 2)
+    model.get_start_pos = Mock(return_value=0)
+    model.generate = Mock(side_effect=lambda ids, **kwargs: iter([300, 999]))
+    srv = LLMServer(('127.0.0.1', 0), model, "v-model", tok, FallbackTemplate(tok), vision=FakeVision(), threaded=True)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    time.sleep(0.1)
+    try:
+      import urllib.request
+      url = "data:image/png;base64," + base64.b64encode(b"fake-png").decode()
+      payload = {"model":"v-model", "messages":[{"role":"user", "content":[{"type":"image_url", "image_url":{"url":url}},
+                                                                           {"type":"text", "text":"what?"}]}]}
+      with patch("tinygrad.llm.serve.load_image", return_value=(np.zeros((4, 3), dtype=np.float32), (1, 2, 2))):
+        req = urllib.request.Request(f"http://127.0.0.1:{srv.server_address[1]}/v1/chat/completions",
+                                     data=json.dumps(payload).encode(), headers={"Content-Type":"application/json"})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+          self.assertEqual(resp.status, 200)
+      self.assertEqual(vision_threads, [th.ident])
+    finally:
+      srv.shutdown()
+      srv.server_close()
+
 if __name__ == '__main__':
   unittest.main()
