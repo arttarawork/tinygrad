@@ -306,6 +306,10 @@ SPEC_LOOKUP_W = ContextVar("SPEC_LOOKUP_W", 0)
 # a confirmed copy run starts at lk_w, steps up to min(SPEC_LOOKUP_WMAX, chunk_size) after a full accept from the same source,
 # and resets back to lk_w on any partial accept or source change.
 SPEC_LOOKUP_WMAX = ContextVar("SPEC_LOOKUP_WMAX", 0)
+# AG.13b: consecutive full accepts at lk_w (same source) before widening to lk_wmax (1 = AG.13 default; 2 avoids widening on ~110-tok spans).
+SPEC_LOOKUP_WMAX_AFTER = ContextVar("SPEC_LOOKUP_WMAX_AFTER", 1)
+# AG.13b: cooldown in emitted tokens for a source distance banned after two consecutive m==0 tier-1 misses (0 = permanent for the turn).
+SPEC_LOOKUP_BAN_COOLDOWN = ContextVar("SPEC_LOOKUP_BAN_COOLDOWN", 0)
 
 class LookupIndex:
   """T4.152: {an `ngram`-token tuple -> the index just past its most recent occurrence in `tokens`}, extended incrementally as the
@@ -3060,12 +3064,13 @@ class Transformer:
     # end) that accepted nothing twice in a row.
     lk = LookupIndex(SPEC_LOOKUP_NGRAM.value) if SPEC_LOOKUP.value else None
     lk_backoff_until, lk_last_zero = 0, -1
-    lk_banned: set[int] = set()
+    lk_banned: dict[int, int] = {}
     lk_bufs: dict[tuple[int, str], Tensor] = {}
-    # tier 2 (wide): W (and optional adaptive ceiling Wmax, AG.13), plus consecutive accepted lookup drafts from one source distance
+    # tier 2 (wide): W (and optional adaptive ceiling Wmax, AG.13/AG.13b), plus consecutive accepted lookup drafts from one source distance
     lk_w = min(SPEC_LOOKUP_W.value or chunk_size, chunk_size)
     lk_wmax = min(SPEC_LOOKUP_WMAX.value, chunk_size) if SPEC_LOOKUP_WMAX.value > lk_w >= 2 else lk_w
-    lk_cur_w, lk_confirm, lk_conf, lk_conf_src = lk_w, SPEC_LOOKUP_CONFIRM.value, 0, -1
+    lk_wmax_after = max(1, SPEC_LOOKUP_WMAX_AFTER.value)
+    lk_cur_w, lk_full_streak, lk_confirm, lk_conf, lk_conf_src = lk_w, 0, SPEC_LOOKUP_CONFIRM.value, 0, -1
     try:
       while len(tokens) < self.max_context:
         if trace_on: iter_t0 = time.perf_counter()
@@ -3073,10 +3078,10 @@ class Transformer:
         cand: list[int] = []
         if lk is not None and len(tokens) >= lk_backoff_until and (k_lk := min(k, self.max_context - 1 - len(tokens))) > 0:
           j, cand = self._lookup_source(lk, tokens, max(k_lk, lk_cur_w - 1))
-          if not cand or (src := len(tokens) - j) in lk_banned:
-            cand, lk_cur_w = [], lk_w
+          if not cand or len(tokens) < lk_banned.get((src := len(tokens) - j), 0):
+            cand, lk_cur_w, lk_full_streak = [], lk_w, 0
           else:
-            if lk_cur_w > lk_w and src != lk_conf_src: lk_cur_w = lk_w
+            if src != lk_conf_src: lk_cur_w, lk_full_streak = lk_w, 0
             w_try = lk_cur_w if len(cand) >= lk_cur_w - 1 and len(tokens) + lk_cur_w <= self.max_context else lk_w
             if w_try >= 2 and len(cand) >= w_try - 1 and len(tokens) + w_try <= self.max_context and \
                (lk_confirm == 0 or (lk_conf >= lk_confirm and src == lk_conf_src)):
@@ -3109,8 +3114,12 @@ class Transformer:
                   redo = Tensor([ids[:m + 1] + [0] * (chunk_size - m - 1)], dtype="int32", device=dev).realize()
                   self(redo[:, :v_toks.bind(m + 1)], v_start_pos.bind(start_pos), temp_pf)
               self.spec_iter: tuple = (getattr(self, "spec_iter", (0, 0, 0))[0] + 1, w_try - 1, m, "wide")  # T4.149's counters, a wide batch
-              if m == w_try - 1: lk_conf, lk_conf_src, lk_cur_w = lk_conf + m, src, lk_wmax
-              else: lk_conf, lk_cur_w = 0, lk_w
+              if m == w_try - 1:
+                lk_conf, lk_conf_src = lk_conf + m, src
+                lk_full_streak += 1
+                if lk_full_streak >= lk_wmax_after: lk_cur_w = lk_wmax
+              else: lk_conf, lk_cur_w, lk_full_streak = 0, lk_w, 0
+              if m > 0: lk_last_zero = -1
               accepted = ids[1:1 + m] + [fin]
               start_pos += m + 1
               committed = tokens + accepted[:-1]
@@ -3219,11 +3228,13 @@ class Transformer:
         if cand:  # T4.152: a lookup iteration feeds neither SPEC_STATS nor AdaptiveK (k is the max for it)
           if m == 0:
             lk_backoff_until = len(tokens) + 1 + SPEC_LOOKUP_BACKOFF.value
-            if src == lk_last_zero: lk_banned.add(src)
+            if src == lk_last_zero:
+              cd = SPEC_LOOKUP_BAN_COOLDOWN.value
+              lk_banned[src] = (len(tokens) + 1 + cd) if cd > 0 else self.max_context + 1
           lk_last_zero = src if m == 0 else -1
           lk_conf, lk_conf_src = (lk_conf + m if src == lk_conf_src else m, src) if m == k_eff else (0, -1)
-          if lk_conf == 0: lk_cur_w = lk_w
-        else: lk_conf, lk_cur_w = 0, lk_w
+          if lk_conf == 0: lk_cur_w, lk_full_streak = lk_w, 0
+        else: lk_conf, lk_cur_w, lk_full_streak = 0, lk_w, 0
         if not cand and stats_on:
           accept_hist[m] = accept_hist.get(m, 0) + 1
           stats_iters += 1

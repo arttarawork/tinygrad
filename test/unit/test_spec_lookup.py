@@ -100,6 +100,27 @@ class TestLookupGreedy(unittest.TestCase):
     self.assertEqual(got, self.ref[:self.N])
     self.assertEqual(sum(len(si) > 3 for si in iters), 2, iters)
 
+  def test_ban_cooldown_expires_recovers_and_rebans_on_miss(self):
+    # AG.13b: SPEC_LOOKUP_BAN_COOLDOWN > 0 turns the turn-long ban into a token cooldown: recovers once the source matches again,
+    # and re-bans immediately on a single miss if the source is still stale.
+    calls = [0]
+    def recovering(toks, n):
+      calls[0] += 1
+      true = self.all[len(toks):len(toks) + n]
+      return len(toks) - 5, ([(t + 1) % VOCAB for t in true] if calls[0] <= 2 else true)
+    got, iters, _ = _lookup_run(VARIED_PROMPT, self.N, recovering, SPEC_LOOKUP_BAN_COOLDOWN=8)
+    self.assertEqual(got, self.ref[:self.N])
+    kinds = [(si[3] if len(si) > 3 else "mtp", si[2]) for si in iters]
+    self.assertEqual(kinds[:2], [("lookup", 0), ("lookup", 0)], kinds)
+    self.assertEqual(kinds[2][0], "mtp", kinds)  # cooled down after the two zeros
+    self.assertTrue(any(k == "lookup" and m == 3 for k, m in kinds[3:]), kinds)  # recovered after cooldown expired
+
+    def always_wrong(toks, n): return len(toks) - 5, [(t + 1) % VOCAB for t in self.all[len(toks):len(toks) + n]]
+    got2, iters2, _ = _lookup_run(VARIED_PROMPT, self.N, always_wrong, SPEC_LOOKUP_BAN_COOLDOWN=12)
+    self.assertEqual(got2, self.ref[:self.N])
+    n_lk = sum(len(si) > 3 for si in iters2)
+    self.assertTrue(2 < n_lk <= 5, f"expected throttled re-probes on stale source, got {n_lk}: {iters2}")
+
   def test_zero_accept_backs_off(self):
     got, iters, _ = _lookup_run(VARIED_PROMPT, self.N, self._oracle(0), SPEC_LOOKUP_BACKOFF=10)
     self.assertEqual(got, self.ref[:self.N])
@@ -445,6 +466,21 @@ class TestWide(unittest.TestCase):
     self.assertEqual(got, self.ref[:self.N])
     wide = [(si[1], si[2]) for si in iters if si[3:] == ("wide",)]
     self.assertEqual(wide[:5], [(3, 3), (7, 7), (7, 2), (3, 3), (7, 7)], iters)
+
+  def test_adaptive_width_wmax_after_two_requires_two_full_accepts(self):
+    # AG.13b: SPEC_LOOKUP_WMAX_AFTER=2 requires two consecutive full accepts at W=4 before widening to W=8,
+    # and resets the streak back to 0 on any partial accept.
+    step = [0]
+    def source(toks, n):
+      true = self.all[len(toks):len(toks) + n]
+      s = step[0]
+      step[0] += 1
+      if s == 3: return len(toks) - 5, true[:2] + [(t + 1) % VOCAB for t in true[2:]]
+      return len(toks) - 5, true
+    got, iters, _ = self._run(source, SPEC_LOOKUP_W=4, SPEC_LOOKUP_WMAX=8, SPEC_LOOKUP_WMAX_AFTER=2)
+    self.assertEqual(got, self.ref[:self.N])
+    wide = [(si[1], si[2]) for si in iters if si[3:] == ("wide",)]
+    self.assertEqual(wide[:6], [(3, 3), (3, 3), (7, 7), (7, 2), (3, 3), (3, 3)], iters)
 
   def test_adaptive_width_resets_on_source_change_and_short_tail_falls_back(self):
     # AG.13: (a) source distance change drops width back to base W; (b) short candidate tail (3 <= len < 7) falls back to W=4 wide.
