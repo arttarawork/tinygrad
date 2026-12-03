@@ -307,7 +307,9 @@ class LookupIndex:
   """T4.152: {an `ngram`-token tuple -> the index just past its most recent occurrence in `tokens`}, extended incrementally as the
   caller's list grows (append-only), O(1) amortised per token. The list's own suffix is indexed only once more tokens follow it, so
   a match is always an EARLIER occurrence (overlapping it is fine)."""
-  def __init__(self, ngram:int): self.ngram, self.ends, self.done = ngram, {}, ngram
+  def __init__(self, ngram:int):
+    self.ngram, self.done = ngram, ngram
+    self.ends: dict[tuple[int, ...], int] = {}
   def draft(self, tokens:list[int], max_len:int) -> tuple[int, list[int]]:
     """(j, tokens[j:j+max_len]) for the most recent earlier occurrence of tokens[-ngram:] ending at j; (-1, []) without one."""
     n = self.ngram
@@ -1830,8 +1832,9 @@ def lookup_accept_tensor(draft_ids:Tensor, p_logits:Tensor, temperature:float|Te
   m = accept.cast(dtypes.int32).contiguous().cumprod(-1).sum(-1).cast(dtypes.int32).contiguous()  # (B,)
   row = lp.gather(1, m.reshape(B, 1, 1).expand(B, 1, V)).squeeze(1)                        # (B,V): log p at row m
   # (B,1): d_m, or -1 after a full accept -- a masked sum, not a gather from a padded view (that one failed codegen verification on CPU)
-  rejected = ((Tensor.arange(k, dtype=dtypes.int32).reshape(1, k) == m.reshape(B, 1)).where(draft_ids + 1, 0).sum(-1, keepdim=True) - 1)
-  masked = (Tensor.arange(V, dtype=dtypes.int32).reshape(1, V) == rejected).where(float("-inf"), row)
+  at_m = Tensor.arange(k, dtype=dtypes.int32, device=m.device).reshape(1, k) == m.reshape(B, 1)
+  rejected = at_m.where(draft_ids + 1, 0).sum(-1, keepdim=True) - 1
+  masked = (Tensor.arange(V, dtype=dtypes.int32, device=row.device).reshape(1, V) == rejected).where(float("-inf"), row)
   draw = (masked + u_sample.maximum(1e-12).log().neg().log().neg()).argmax(-1, keepdim=True)
   return m, (masked.max(-1, keepdim=True) == float("-inf")).where(row.argmax(-1, keepdim=True), draw)
 
@@ -2299,7 +2302,7 @@ class Transformer:
       # families warmed above; the sampled one also compiles its one-hot q kernel here
       if SPEC_LOOKUP.value:
         for temperature in (0.0, 1.0):
-          self._lookup_source = lambda lk, toks, n: (1, [0] * n) if len(toks) == 3 else (-1, [])  # type: ignore[method-assign]
+          self._lookup_source = lambda lk, toks, n: (1, [0] * n) if len(toks) == 3 else (-1, [])  # type: ignore[method-assign,assignment]
           for _ in range(2): list(zip(range(3), self.speculative_generate([0, 0], k=spec_k, temperature=temperature)))
         del self._lookup_source
       # T4.152 tier 2: the wide iteration's graphs (the checkpoint, the accept per temperature) and eager kernels at width W, under
@@ -2314,7 +2317,7 @@ class Transformer:
             for n_ok in sorted({W - 1, 1, min(spec_k + 1, W - 1)}):
               def oracle(lk:LookupIndex, toks:list[int], n:int, n_ok:int=n_ok) -> tuple[int, list[int]]:
                 return (1, (ref[3:3 + n_ok] + [(t + 1) % vocab for t in ref[3 + n_ok:]])[:n]) if len(toks) == 3 else (-1, [])
-              self._lookup_source = oracle  # type: ignore[method-assign]
+              self._lookup_source = oracle  # type: ignore[method-assign,assignment]
               for _ in range(2): list(zip(range(n_ok + 3), self.speculative_generate([0, 0], k=spec_k, temperature=temperature)))
         del self._lookup_source
       self._cached_tokens = []  # those calls advanced the live state past what _cached_tokens describes: nothing may resume from it
@@ -2995,7 +2998,7 @@ class Transformer:
               else:
                 redo = Tensor([ids[:m + 1] + [0] * (chunk_size - m - 1)], dtype="int32", device=dev).realize()
                 self(redo[:, :v_toks.bind(m + 1)], v_start_pos.bind(start_pos), temp_pf)
-            self.spec_iter = (getattr(self, "spec_iter", (0, 0, 0))[0] + 1, lk_w - 1, m, "wide")  # T4.149's counters, a wide batch
+            self.spec_iter: tuple = (getattr(self, "spec_iter", (0, 0, 0))[0] + 1, lk_w - 1, m, "wide")  # T4.149's counters, a wide batch
             lk_conf = lk_conf + m if m == lk_w - 1 else 0
             accepted = ids[1:1 + m] + [fin]
             start_pos += m + 1
@@ -3042,7 +3045,7 @@ class Transformer:
             buf = chunk if buf.device == chunk.device else Tensor([[tokens[-1]] + cand], dtype=buf.dtype, device=buf.device).realize()
             if not greedy:
               ds = [Tensor([[[d]]], dtype=dtypes.int32, device=q.device) for d, q in zip(cand, q_logits)]
-              Tensor.realize(*(q_logits := tuple((Tensor.arange(q.shape[-1], dtype=dtypes.int32).reshape(1, 1, -1) == d)
+              Tensor.realize(*(q_logits := tuple((Tensor.arange(q.shape[-1], dtype=dtypes.int32, device=q.device).reshape(1, 1, -1) == d)
                                                  .where(0.0, float("-inf")).cast(q.dtype).contiguous() for d, q in zip(ds, q_logits))))
         else: chunk, buf, q_logits = tok_last, tok_last.to(dev).realize(), ()  # the max_context boundary: one plain step (once per request)
         if trace_on: draft_ms = (time.perf_counter() - draft_t0) * 1000
