@@ -538,5 +538,96 @@ class TestWide(unittest.TestCase):
         if temperature == 0.0: self.assertEqual(got, self.ref[:24])
         self.assertEqual((set(model.spec_jit), set(model.jit)), keys)
 
+class TestLookupShadow(unittest.TestCase):
+  """AG.14: normalized prompt shadow views in LookupIndex and lazy wiring in speculative_generate."""
+
+  def test_priority_order_and_negative_src_continuity(self):
+    # Prompt has [10, 11, 12, 99] (raw match for [10, 11, 12] -> 99);
+    # old priority view has [10, 11, 12, 70, 71]; new priority view has [10, 11, 12, 80, 81, 82, 83, 10, 11, 12, 89];
+    # fallback view has [30, 31, 32, 60, 61] (not in prompt) and [10, 11, 12, 50] (must lose to raw prompt).
+    prompt = [10, 11, 12, 99, 20, 21, 22, 98]
+    p_old = [10, 11, 12, 70, 71]
+    p_new = [10, 11, 12, 80, 81, 10, 11, 12, 82, 83, 84, 10, 11, 12, 89]
+    f_view = [30, 31, 32, 60, 61, 62, 10, 11, 12, 50]
+    lk = LookupIndex(3, prompt_len=len(prompt), priority_views=[p_old, p_new], fallback_views=[f_view])
+
+    # 1) Newest priority view beats both older priority view and raw prompt (note: last occurrence in p_new is -> [89])
+    toks = prompt + [10, 11, 12]
+    j, cand = lk.draft(toks, 4)
+    src = len(toks) - j
+    self.assertLess(src, -1)
+    self.assertEqual(cand, [89])
+
+    # 2) Active pref_src stays locked onto the exact continuation offset even across a repeated n-gram later in the same view!
+    toks2 = prompt + [10, 11, 12, 80, 81]
+    lk2 = LookupIndex(3, prompt_len=len(prompt), priority_views=[p_new])
+    # First match [12, 80, 81] -> uniquely at index 5 in p_new, followed by [10, 11, 12, 82, 83, 84]
+    j1, c1 = lk2.draft(toks2, 4)
+    s1 = len(toks2) - j1
+    self.assertLess(s1, -1)
+    self.assertEqual(c1, [10, 11, 12, 82])
+    # Advance by 3 tokens so suffix is [10, 11, 12] (which ALSO appears later in p_new before 89!): pref_src must keep us at 82, 83, 84!
+    toks2.extend([10, 11, 12])
+    lk2.pref_src = s1
+    j2, c2 = lk2.draft(toks2, 3)
+    self.assertEqual(len(toks2) - j2, s1)
+    self.assertEqual(c2, [82, 83, 84])
+
+    # 3) Generated output (`j_main >= prompt_len`) beats priority_views when no pref_src is active
+    lk.pref_src = -1
+    toks_out = prompt + [10, 11, 12, 44, 45, 10, 11, 12]
+    jo, co = lk.draft(toks_out, 3)
+    self.assertGreaterEqual(jo, len(prompt))
+    self.assertEqual(co, [44, 45, 10])
+
+    # 4) Raw prompt beats fallback_views; fallback_views consulted only on raw miss
+    lk_fb = LookupIndex(3, prompt_len=len(prompt), fallback_views=[f_view])
+    jr, cr = lk_fb.draft(prompt + [10, 11, 12], 3)
+    self.assertEqual(jr, 3)
+    self.assertEqual(cr, [99, 20, 21])
+    jf, cf = lk_fb.draft(prompt + [30, 31, 32], 3)
+    self.assertLess(len(prompt) + 3 - jf, -1)
+    self.assertEqual(cf, [60, 61, 62])
+
+  def test_speculative_generate_shadow_lazy_and_wide(self):
+    ref = _ref(VARIED_PROMPT, 44)
+    for is_priority in (True, False):
+      with self.subTest(is_priority=is_priority):
+        # Default SPEC_LOOKUP_SHADOW=0: callable is never invoked, output matches ref
+        calls_off = [0]
+        def build_off():
+          calls_off[0] += 1
+          return ([ref], []) if is_priority else ([], [ref])
+        model_off = _load_gdn_varied()
+        with Context(SPEC_LOOKUP=1, SPEC_LOOKUP_SHADOW=0, SPEC_LOOKUP_NGRAM=2, SPEC_LOOKUP_CONFIRM=6,
+                     SPEC_LOOKUP_W=4, SPEC_LOOKUP_WMAX=8, SPEC_LOOKUP_BACKOFF=0, GDN_CHUNK=8):
+          gen_off = model_off.speculative_generate(list(VARIED_PROMPT), k=3, temperature=0.0, lookup_views=build_off)
+          got_off = [v for _, v in zip(range(40), gen_off)]
+          gen_off.close()
+        self.assertEqual(got_off, ref[:40])
+        self.assertEqual(calls_off[0], 0)
+
+        # SPEC_LOOKUP_SHADOW=1: callable invoked lazily AFTER token 0 (TTFT), drives tier-1 + tier-2 wide full accepts
+        calls_on = [0]
+        def build_on():
+          calls_on[0] += 1
+          return ([ref], []) if is_priority else ([], [ref])
+        model_on = _load_gdn_varied()
+        iters = []
+        with Context(SPEC_LOOKUP=1, SPEC_LOOKUP_SHADOW=1, SPEC_LOOKUP_NGRAM=2, SPEC_LOOKUP_CONFIRM=6,
+                     SPEC_LOOKUP_W=4, SPEC_LOOKUP_WMAX=8, SPEC_LOOKUP_BACKOFF=0, GDN_CHUNK=8):
+          gen_on = model_on.speculative_generate(list(VARIED_PROMPT), k=3, temperature=0.0, lookup_views=build_on)
+          first = next(gen_on)
+          self.assertEqual(calls_on[0], 0, "lookup_views must not run before token 0 (TTFT)")
+          got_on = [first]
+          for _ in range(39):
+            got_on.append(next(gen_on))
+            if (si := getattr(model_on, "spec_iter", None)) is not None and (not iters or iters[-1] is not si): iters.append(si)
+          gen_on.close()
+        self.assertEqual(calls_on[0], 1)
+        self.assertEqual(got_on, ref[:40])
+        wide = [(si[1], si[2]) for si in iters if si[3:] == ("wide",)]
+        self.assertTrue(any(d == 7 and m == 7 for d, m in wide), f"expected escalated W=8 full accept from shadow view, got {iters}")
+
 if __name__ == "__main__":
   unittest.main()

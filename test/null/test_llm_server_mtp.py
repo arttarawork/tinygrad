@@ -131,5 +131,104 @@ class TestLLMServerMTPFallback(unittest.TestCase):
     mock_model.generate.assert_called_once()
     mock_model.speculative_generate.assert_not_called()
 
+class TestLookupShadowViews(unittest.TestCase):
+  """AG.14: serve.py normalized shadow-view extraction and lazy wiring into speculative_generate."""
+
+  def test_extract_hermes_tool_json_matches_raw_code_byte_for_byte(self):
+    import json
+    from tinygrad.llm.serve import _extract_shadow_texts
+    raw = "\n".join(f"def fn_{i}(x):\n  return x + {i}" for i in range(12))
+    guttered = "\n".join(f"{i}|{line}" for i, line in enumerate(raw.splitlines(), 1))
+    tool_json = json.dumps({"content": guttered, "total_lines": 24, "file_size": len(raw)}, ensure_ascii=False)
+    msgs = [
+      {"role": "user", "content": "Read foo.py"},
+      {"role": "tool", "content": tool_json},
+      {"role": "tool", "content": '{"ok": true}'},  # tiny status response must not evict file view
+      {"role": "user", "content": "Patch fn_1 using JSON or XML"},
+    ]
+    p_texts, f_texts = _extract_shadow_texts(msgs)
+    self.assertEqual(p_texts, [raw])
+    self.assertEqual(f_texts, [])
+
+  def test_extract_tool_caps_ordering_and_raw_guttered_tool(self):
+    import json
+    from tinygrad.llm.serve import _extract_shadow_texts
+    # 10 tool messages -> capped at last 8, returned oldest-first (index 2..9)
+    msgs = [{"role": "tool", "content": json.dumps({"content": f"file_{i}\n" + ("a" * 80) + "\nend"})} for i in range(10)]
+    p_texts, f_texts = _extract_shadow_texts(msgs)
+    self.assertEqual(len(p_texts), 8)
+    self.assertTrue(p_texts[0].startswith("file_2\n") and p_texts[-1].startswith("file_9\n"))
+    self.assertEqual(f_texts, [])
+
+    # 64 KB total char budget cap
+    big = "x\n" * 20000  # 40 KB
+    msgs_big = [{"role": "tool", "content": json.dumps({"content": big})},
+                {"role": "tool", "content": json.dumps({"content": big})}]
+    p_big, _ = _extract_shadow_texts(msgs_big)
+    self.assertLessEqual(sum(len(t) for t in p_big), 65536)
+
+    # Non-JSON raw guttered tool output
+    raw = "alpha = 1\nbeta = 2\n" + ("gamma = 3\n" * 10)
+    guttered = "\n".join(f"{i}|{l}" for i, l in enumerate(raw.splitlines(), 1))
+    p_raw, _ = _extract_shadow_texts([{"role": "tool", "content": guttered}])
+    self.assertEqual(p_raw, ["\n".join(raw.splitlines())])
+
+  def test_extract_fallback_json_escaped_user_message(self):
+    import json
+    from tinygrad.llm.serve import _extract_shadow_texts
+    code = "\n".join(f"line_{i} = \"val_{i}\"" for i in range(25))
+    # Plain coding prompt without 'json' -> empty (zero overhead)
+    self.assertEqual(_extract_shadow_texts([{"role": "user", "content": f"Rewrite:\n{code}"}]), ([], []))
+    # Prompt mentioning JSON -> fallback JSON-escaped view
+    prompt = f"```python\n{code}\n```\nReturn a JSON object with edits."
+    p_texts, f_texts = _extract_shadow_texts([{"role": "user", "content": prompt}])
+    self.assertEqual(p_texts, [])
+    self.assertEqual(f_texts, [json.dumps(prompt, ensure_ascii=False)[1:-1]])
+
+  def test_make_lookup_views_off_lazy_and_cached(self):
+    import json
+    from tinygrad.helpers import Context
+    from tinygrad.llm.serve import _make_lookup_views
+    raw = "\n".join(f"row_{i} = {i}" for i in range(12))
+    msgs = [{"role": "tool", "content": json.dumps({"content": raw})}]
+    tok = Mock()
+    tok.encode = Mock(side_effect=lambda s: [len(s), 1, 2])
+    with Context(SPEC_LOOKUP_SHADOW=0):
+      self.assertIsNone(_make_lookup_views(msgs, tok))
+    with Context(SPEC_LOOKUP_SHADOW=1):
+      self.assertIsNone(_make_lookup_views([{"role": "user", "content": "Explain the sky."}], tok))
+      builder = _make_lookup_views(msgs, tok)
+      self.assertIsNotNone(builder)
+      tok.encode.assert_not_called()  # lazy: zero tokenization before first token
+      assert builder is not None
+      v1 = builder()
+      v2 = builder()
+      self.assertEqual(v1, ([[len(raw), 1, 2]], []))
+      self.assertIs(v1, v2)
+      tok.encode.assert_called_once_with(raw)
+
+  def test_run_model_passes_lazy_lookup_views_under_flag(self):
+    import json
+    from tinygrad.helpers import Context
+    from tinygrad.llm.serve import Handler
+    raw = "\n".join(f"def f{i}(): return {i}" for i in range(10))
+    guttered = "\n".join(f"{i}|{l}" for i, l in enumerate(raw.splitlines(), 1))
+    msgs = [{"role": "user", "content": "Read a.py"}, {"role": "tool", "content": json.dumps({"content": guttered})}]
+    server, mock_model = TestLLMServerMTPFallback._make_server(mtp=True, mtp_head=Mock())
+    server.tok.encode.reset_mock()
+    with Context(SPEC_LOOKUP_SHADOW=0):
+      list(Handler.run_model(Mock(server=server), [200, 201, 202], "test", messages=msgs))
+      self.assertNotIn("lookup_views", mock_model.speculative_generate.call_args.kwargs)
+    mock_model.speculative_generate.reset_mock()
+    server.tok.encode.reset_mock()
+    with Context(SPEC_LOOKUP_SHADOW=1):
+      list(Handler.run_model(Mock(server=server), [200, 201, 202], "test", messages=msgs))
+      lv = mock_model.speculative_generate.call_args.kwargs.get("lookup_views")
+      self.assertTrue(callable(lv))
+      server.tok.encode.assert_not_called()
+      pviews, fviews = lv()
+      self.assertEqual((pviews, fviews), ([[200, 201, 202]], []))
+      server.tok.encode.assert_called_once_with(raw)
+
 if __name__ == '__main__':
   unittest.main()

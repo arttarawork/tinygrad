@@ -5,7 +5,8 @@ from tinygrad import Device, Tensor
 from tinygrad.device import LRUAllocator
 from tinygrad.helpers import ContextVar, DEBUG, colored, getenv, stderr_log
 from tinygrad.llm.image import DEFAULT_MAX_PIXELS, hash_ids, image_hash, n_visual_tokens, preprocess
-from tinygrad.llm.model import SPEC_ADAPTIVE_K, STATE_CACHE_DEVICE, VisionInput, snapshot_matches, snapshot_nbytes, snapshot_nbytes_for
+from tinygrad.llm.model import SPEC_ADAPTIVE_K, SPEC_LOOKUP_SHADOW, STATE_CACHE_DEVICE, VisionInput, \
+  snapshot_matches, snapshot_nbytes, snapshot_nbytes_for
 from tinygrad.viz.serve import TCPServerWithReuse, HTTPRequestHandler, filter_keys
 if TYPE_CHECKING:
   import numpy as np
@@ -35,11 +36,85 @@ def spec_note(stats:dict, phase:str, drafted:int, accepted:int, kind:str|None=No
     h[str(accepted)] = h.get(str(accepted), 0) + 1
   stats["by_phase"] = stats.pop("by_phase")  # keep it last
 
+_SHADOW_MAX_TOOL_MSGS = 8
+_SHADOW_MAX_CHARS = 65536
+_SHADOW_FALLBACK_CHARS = 32768
+_GUTTER_RE = re.compile(r"(?m)^\d+\|")
+
+def _has_gutter(s:str) -> bool:
+  it = _GUTTER_RE.finditer(s)
+  return next(it, None) is not None and next(it, None) is not None
+
+def _extract_json_strings(obj:typing.Any, out:list[str]) -> None:
+  if isinstance(obj, str):
+    if len(obj) >= 64 and "\n" in obj: out.append(obj)
+  elif isinstance(obj, dict):
+    for v in obj.values(): _extract_json_strings(v, out)
+  elif isinstance(obj, list):
+    for v in obj: _extract_json_strings(v, out)
+
+def _extract_shadow_texts(messages:list[dict]) -> tuple[list[str], list[str]]:
+  """AG.14: extract (priority_texts, fallback_texts) for SPEC_LOOKUP_SHADOW.
+  Priority views: normalized (JSON-unescaped, N|-gutter-stripped) multi-line strings from the last <=8 non-trivial tool
+  messages (<=64 KB total), returned oldest-first so LookupIndex searches newest-first.
+  Fallback views: when no priority view was extracted and 'json' appears in the last 4 messages, a JSON-escaped view of
+  the most recent multi-line user message (<=32 KB), consulted by LookupIndex only on raw prompt misses."""
+  p_rev: list[str] = []
+  budget, seen_tools = _SHADOW_MAX_CHARS, 0
+  for m in reversed(messages):
+    if m.get("role") != "tool": continue
+    content = m.get("content")
+    if not isinstance(content, str) or len(content) < 64: continue
+    seen_tools += 1
+    if seen_tools > _SHADOW_MAX_TOOL_MSGS or budget < 64: break
+    s = content.strip()
+    msg_texts: list[str] = []
+    if s and s[0] in '{["':
+      try: parsed = json.loads(s)
+      except json.JSONDecodeError: parsed = None
+      if parsed is not None:
+        strs: list[str] = []
+        _extract_json_strings(parsed, strs)
+        for text in strs:
+          if _has_gutter(text): text = _GUTTER_RE.sub("", text)
+          msg_texts.append(text)
+    if not msg_texts and "\n" in content and _has_gutter(content):
+      msg_texts.append(_GUTTER_RE.sub("", content))
+    for text in reversed(msg_texts):
+      if budget < 64: break
+      if len(text) > budget: text = text[:budget]
+      if len(text) >= 64 and "\n" in text:
+        p_rev.append(text)
+        budget -= len(text)
+  p_texts = list(reversed(p_rev))
+  f_texts: list[str] = []
+  if not p_texts and any(isinstance(c := m.get("content"), str) and "json" in c.lower() for m in messages[-4:]):
+    for m in reversed(messages):
+      if m.get("role") == "user" and isinstance(c := m.get("content"), str) and len(c) >= 256 and "\n" in c:
+        f_texts.append(json.dumps(c[-_SHADOW_FALLBACK_CHARS:], ensure_ascii=False)[1:-1])
+        break
+  return p_texts, f_texts
+
+def _make_lookup_views(messages:list[dict]|None, tok:SimpleTokenizer) \
+    -> typing.Callable[[], tuple[list[list[int]], list[list[int]]]]|None:
+  if not SPEC_LOOKUP_SHADOW.value or not messages: return None
+  p_texts, f_texts = _extract_shadow_texts(messages)
+  if not p_texts and not f_texts: return None
+  cached: tuple[list[list[int]], list[list[int]]]|None = None
+  def _build() -> tuple[list[list[int]], list[list[int]]]:
+    nonlocal cached
+    if cached is None: cached = ([tok.encode(t) for t in p_texts], [tok.encode(t) for t in f_texts])
+    return cached
+  return _build
+
 def spec_k_for(server, prompt_len:int) -> int: return SPEC_TOKENS_SHORT if SPEC_TOKENS_SHORT and prompt_len < SPEC_SHORT_CONTEXT else server.spec_k
-def _spec_gen(model:Transformer, server:LLMServer, ids:list[int], temperature:float):
+def _spec_gen(model:Transformer, server:LLMServer, ids:list[int], temperature:float,
+              lookup_views:typing.Callable[[], tuple[list[list[int]], list[list[int]]]]|None=None):
   k_init = spec_k_for(server, len(ids))
-  if SPEC_ADAPTIVE_K.value: return model.speculative_generate(ids, k=max(server.spec_k, SPEC_TOKENS_SHORT), temperature=temperature, k_init=k_init)
-  return model.speculative_generate(ids, k=k_init, temperature=temperature)
+  kw: dict[str, typing.Any] = {"lookup_views": lookup_views} if lookup_views is not None else {}
+  if SPEC_ADAPTIVE_K.value:
+    return model.speculative_generate(ids, k=max(server.spec_k, SPEC_TOKENS_SHORT), temperature=temperature, k_init=k_init, **kw)
+  return model.speculative_generate(ids, k=k_init, temperature=temperature, **kw)
 # T4.132: --mtp speculates only while the request's prompt is shorter than this many tokens (0 = always). It was 65536 while VERIFY's
 # attention ran the 16-row prefill kernel (1.04x plain at 131k); T4.134 put VERIFY on the split-KV decode kernel: k=2 on the card
 # (10-30) 1.63x plain at 2k, 1.60x at 20k, 1.46x at 131k -- no cap.
@@ -593,7 +668,8 @@ class Handler(HTTPRequestHandler):
     # let this turn's own output leak into next turn's splice_ids prev_ids (doubling it) and into inject()'s
     # resumed prompt (doubling everything generated before the nudge/budget hit). A copy keeps `ids` the pure
     # prompt for the rest of this function; cli.py's generate() callers still rely on the mutation and are untouched.
-    gen = _spec_gen(model, self.server, list(ids), temperature) if use_spec \
+    lookup_views = _make_lookup_views(messages, tok) if use_spec else None
+    gen = _spec_gen(model, self.server, list(ids), temperature, lookup_views=lookup_views) if use_spec \
       else model.generate(list(ids), temperature=0.0 if vision is not None else temperature, vision=vision, presence_penalty=presence_penalty)
       # T5.5: image requests are greedy -- only the greedy vision jit family is warmed (each extra prefill family costs
       # ~0.78 GB on the 3090, see model.VISION_CHUNK)
@@ -613,7 +689,7 @@ class Handler(HTTPRequestHandler):
             yield chunk({field:delta})
         # T4.92: presence_penalty carries over -- generate() resets its own mask per call, so without this an active
         # penalty would silently vanish for the rest of the response after a loop-breaker/think-budget injection.
-        gen = _spec_gen(model, self.server, ids + out, temperature) if use_spec else \
+        gen = _spec_gen(model, self.server, ids + out, temperature, lookup_views=lookup_views) if use_spec else \
           model.generate(ids + out, temperature=0.0 if vision is not None else temperature, vision=vision, presence_penalty=presence_penalty)
         it = iter(gen)
       loops, nudges = (LoopDetector(LOOP_REPEATS) if LOOP_REPEATS else None), 0
