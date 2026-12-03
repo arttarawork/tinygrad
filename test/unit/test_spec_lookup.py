@@ -431,5 +431,76 @@ class TestWide(unittest.TestCase):
           if temperature == 0.0: self.assertEqual(got, self.ref[:20])
           self.assertEqual((set(model.spec_jit), set(model.jit)), keys)  # nothing new captured on the request
 
+  def test_adaptive_width_escalates_on_full_accept_and_resets_on_partial(self):
+    # AG.13: W=4 -> full accept -> W=8 -> full accept -> W=8 -> partial (m=2) -> resets to W=4 -> full accept -> W=8
+    step = [0]
+    def source(toks, n):
+      true = self.all[len(toks):len(toks) + n]
+      s = step[0]
+      step[0] += 1
+      # On call 2 (third wide iter, which is at W=8), force a mismatch at draft index 2
+      if s == 2: return len(toks) - 5, true[:2] + [(t + 1) % VOCAB for t in true[2:]]
+      return len(toks) - 5, true
+    got, iters, _ = self._run(source, SPEC_LOOKUP_W=4, SPEC_LOOKUP_WMAX=8)
+    self.assertEqual(got, self.ref[:self.N])
+    wide = [(si[1], si[2]) for si in iters if si[3:] == ("wide",)]
+    self.assertEqual(wide[:5], [(3, 3), (7, 7), (7, 2), (3, 3), (7, 7)], iters)
+
+  def test_adaptive_width_resets_on_source_change_and_short_tail_falls_back(self):
+    # AG.13: (a) source distance change drops width back to base W; (b) short candidate tail (3 <= len < 7) falls back to W=4 wide.
+    step = [0]
+    def source_change(toks, n):
+      true = self.all[len(toks):len(toks) + n]
+      s = step[0]
+      step[0] += 1
+      dist = 5 if s == 0 else 9  # source changes right after first full accept at W=4
+      return len(toks) - dist, true
+    got, iters, _ = self._run(source_change, SPEC_LOOKUP_W=4, SPEC_LOOKUP_WMAX=8)
+    self.assertEqual(got, self.ref[:self.N])
+    wide = [(si[1], si[2]) for si in iters if si[3:] == ("wide",)]
+    self.assertEqual(wide[:3], [(3, 3), (3, 3), (7, 7)], iters)
+
+    step2 = [0]
+    def short_tail(toks, n):
+      true = self.all[len(toks):len(toks) + n]
+      s = step2[0]
+      step2[0] += 1
+      # On iter 1 (escalated to W=8), return only 4 candidates (< 7, >= 3): must fall back to W=4 wide, not tier-1
+      return len(toks) - 5, (true[:4] if s == 1 else true)
+    got2, iters2, _ = self._run(short_tail, SPEC_LOOKUP_W=4, SPEC_LOOKUP_WMAX=8)
+    self.assertEqual(got2, self.ref[:self.N])
+    wide2 = [(si[1], si[2]) for si in iters2 if si[3:] == ("wide",)]
+    self.assertEqual(wide2[:3], [(3, 3), (3, 3), (7, 7)], iters2)
+
+  def test_adaptive_width_disabled_when_wmax_zero(self):
+    got, iters, _ = self._run(self._oracle(W - 1, dist=5), SPEC_LOOKUP_W=4, SPEC_LOOKUP_WMAX=0)
+    self.assertEqual(got, self.ref[:self.N])
+    wide = [si for si in iters if si[3:] == ("wide",)]
+    self.assertGreaterEqual(len(wide), 4)
+    self.assertTrue(all(si[1] == 3 for si in wide), iters)
+
+  def test_warmup_covers_adaptive_wide_widths(self):
+    # AG.13: warmup() with SPEC_LOOKUP_W=4, SPEC_LOOKUP_WMAX=8 captures both ("lookup_accept", 4/8, True/False);
+    # an adaptive request traversing 4 -> 8 -> partial -> 4 captures nothing new (greedy and sampled).
+    model = _load_gdn_varied()
+    with Context(SPEC_LOOKUP=1, SPEC_LOOKUP_W=4, SPEC_LOOKUP_WMAX=8, GDN_CHUNK=W, PREFILL_CHUNK=W):
+      model.warmup(spec_k=3)
+      keys = set(model.spec_jit), set(model.jit)
+      want = {("lookup_ckpt",)} | {("lookup_accept", ww, g) for ww in (4, W) for g in (True, False)}
+      self.assertTrue(want <= keys[0], keys[0])
+      self.assertNotIn("_lookup_source", vars(model))
+      for temperature in (0.0, 1.0):
+        step = [0]
+        def src(toks, n, step=step):
+          true = (self.all[len(toks):len(toks) + n] + [0] * n)[:n]
+          s = step[0]
+          step[0] += 1
+          if s == 2: return len(toks) - 5, true[:2] + [(t + 1) % VOCAB for t in true[2:]]
+          return len(toks) - 5, true
+        got, _, _ = _lookup_run(VARIED_PROMPT, 24, src, temperature=temperature, model=model,
+                                SPEC_LOOKUP_W=4, SPEC_LOOKUP_WMAX=8, SPEC_LOOKUP_CONFIRM=0, GDN_CHUNK=W)
+        if temperature == 0.0: self.assertEqual(got, self.ref[:24])
+        self.assertEqual((set(model.spec_jit), set(model.jit)), keys)
+
 if __name__ == "__main__":
   unittest.main()

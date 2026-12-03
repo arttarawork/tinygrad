@@ -302,6 +302,10 @@ SPEC_LOOKUP_BACKOFF = ContextVar("SPEC_LOOKUP_BACKOFF", 16)
 # (W = SPEC_LOOKUP_W, 0 = the prefill chunk width). 0 = no confirmation needed (tests, warmup).
 SPEC_LOOKUP_CONFIRM = ContextVar("SPEC_LOOKUP_CONFIRM", 32)
 SPEC_LOOKUP_W = ContextVar("SPEC_LOOKUP_W", 0)
+# AG.13: adaptive tier-2 width ceiling (0 = disabled, fixed SPEC_LOOKUP_W as before). When > lk_w (e.g. W=64, WMAX=128),
+# a confirmed copy run starts at lk_w, steps up to min(SPEC_LOOKUP_WMAX, chunk_size) after a full accept from the same source,
+# and resets back to lk_w on any partial accept or source change.
+SPEC_LOOKUP_WMAX = ContextVar("SPEC_LOOKUP_WMAX", 0)
 
 class LookupIndex:
   """T4.152: {an `ngram`-token tuple -> the index just past its most recent occurrence in `tokens`}, extended incrementally as the
@@ -2337,26 +2341,30 @@ class Transformer:
         for _ in range(2): self._spec_replay(("adopt",), self._adopt_step, UOp.variable("spec_m", 0, GDN_DECODE_TOKENS - 2).bind(0))
       # T4.152 / AG.11a: warm tier-1 lookup iterations for every width 1..spec_k and both temperatures, capturing ("accept_lookup", kk+1)
       if SPEC_LOOKUP.value:
-        with Context(SPEC_LOOKUP_W=1):
+        with Context(SPEC_LOOKUP_W=1, SPEC_LOOKUP_WMAX=0):
           for temperature in (0.0, 1.0):
             for kk in range(1, spec_k + 1):
               self._lookup_source = lambda lk, toks, n: (1, [0] * n) if len(toks) == 3 else (-1, [])  # type: ignore[method-assign,assignment]
               for _ in range(2): list(zip(range(3), self.speculative_generate([0, 0], k=kk, temperature=temperature)))
         del self._lookup_source
-      # T4.152 tier 2: the wide iteration's graphs (the checkpoint, the accept per temperature) and eager kernels at width W, under
-      # SPEC_LOOKUP_CONFIRM=0: a full accept, a partial one redone through VERIFY and one redone through the prefill family, per
-      # temperature, each run twice, then an MTP iteration. The drafts are the model's own greedy continuation (a patched
-      # _lookup_source), so the greedy runs really accept W-1 / 1 / spec_k+1 drafts.
+      # T4.152 / AG.13 tier 2: the wide iteration's graphs (the checkpoint, the accept per temperature) and eager kernels at width W
+      # (and Wmax when SPEC_LOOKUP_WMAX > W), under SPEC_LOOKUP_CONFIRM=0: a full accept, a partial one redone through VERIFY and one
+      # redone through the prefill family, per temperature, each run twice, then an MTP iteration. The drafts are the model's own
+      # greedy continuation (a patched _lookup_source), so the greedy runs really accept ww-1 / 1 / spec_k+1 drafts.
       if SPEC_LOOKUP.value and (W := min(SPEC_LOOKUP_W.value or self._spec_chunk(None), self._spec_chunk(None))) >= 2:
-        ref = [0, 0] + [v for _, v in zip(range(W + 2), self.generate([0, 0], temperature=0.0))]
+        chunk_w = self._spec_chunk(None)
+        Wmax = min(SPEC_LOOKUP_WMAX.value, chunk_w) if SPEC_LOOKUP_WMAX.value > W else W
+        widths = [W] if Wmax == W else [W, Wmax]
+        ref = [0, 0] + [v for _, v in zip(range(Wmax + 2), self.generate([0, 0], temperature=0.0))]
         vocab = self.output.out_features
-        with Context(SPEC_LOOKUP_CONFIRM=0):
-          for temperature in (0.0, 1.0):
-            for n_ok in sorted({W - 1, 1, min(spec_k + 1, W - 1)}):
-              def oracle(lk:LookupIndex, toks:list[int], n:int, n_ok:int=n_ok) -> tuple[int, list[int]]:
-                return (1, (ref[3:3 + n_ok] + [(t + 1) % vocab for t in ref[3 + n_ok:]])[:n]) if len(toks) == 3 else (-1, [])
-              self._lookup_source = oracle  # type: ignore[method-assign,assignment]
-              for _ in range(2): list(zip(range(n_ok + 3), self.speculative_generate([0, 0], k=spec_k, temperature=temperature)))
+        for ww in widths:
+          with Context(SPEC_LOOKUP_W=ww, SPEC_LOOKUP_WMAX=0, SPEC_LOOKUP_CONFIRM=0):
+            for temperature in (0.0, 1.0):
+              for n_ok in sorted({ww - 1, 1, min(spec_k + 1, ww - 1)}):
+                def oracle(lk:LookupIndex, toks:list[int], n:int, n_ok:int=n_ok) -> tuple[int, list[int]]:
+                  return (1, (ref[3:3 + n_ok] + [(t + 1) % vocab for t in ref[3 + n_ok:]])[:n]) if len(toks) == 3 else (-1, [])
+                self._lookup_source = oracle  # type: ignore[method-assign,assignment]
+                for _ in range(2): list(zip(range(n_ok + 3), self.speculative_generate([0, 0], k=spec_k, temperature=temperature)))
         del self._lookup_source
       self._cached_tokens = []  # those calls advanced the live state past what _cached_tokens describes: nothing may resume from it
       # T4.66g: unlike the main model's own blocks above (whose warmup residue in cache_kv/recurrent_state
@@ -3054,61 +3062,66 @@ class Transformer:
     lk_backoff_until, lk_last_zero = 0, -1
     lk_banned: set[int] = set()
     lk_bufs: dict[tuple[int, str], Tensor] = {}
-    # tier 2 (wide): W, and the run of consecutive accepted lookup drafts from one source distance (lk_conf drafts from lk_conf_src)
-    lk_w, lk_confirm, lk_conf, lk_conf_src = min(SPEC_LOOKUP_W.value or chunk_size, chunk_size), SPEC_LOOKUP_CONFIRM.value, 0, -1
+    # tier 2 (wide): W (and optional adaptive ceiling Wmax, AG.13), plus consecutive accepted lookup drafts from one source distance
+    lk_w = min(SPEC_LOOKUP_W.value or chunk_size, chunk_size)
+    lk_wmax = min(SPEC_LOOKUP_WMAX.value, chunk_size) if SPEC_LOOKUP_WMAX.value > lk_w >= 2 else lk_w
+    lk_cur_w, lk_confirm, lk_conf, lk_conf_src = lk_w, SPEC_LOOKUP_CONFIRM.value, 0, -1
     try:
       while len(tokens) < self.max_context:
         if trace_on: iter_t0 = time.perf_counter()
         k_eff = min(adapt.k if adapt is not None else k, self.max_context - 1 - len(tokens))
         cand: list[int] = []
         if lk is not None and len(tokens) >= lk_backoff_until and (k_lk := min(k, self.max_context - 1 - len(tokens))) > 0:
-          j, cand = self._lookup_source(lk, tokens, max(k_lk, lk_w - 1))
-          if not cand or (src := len(tokens) - j) in lk_banned: cand = []
-          elif lk_w >= 2 and len(cand) >= lk_w - 1 and len(tokens) + lk_w <= self.max_context and \
-               (lk_confirm == 0 or (lk_conf >= lk_confirm and src == lk_conf_src)):
-            # (T4.152 tier 2) WIDE: [anchor, d_1..d_{W-1}] at start_pos..start_pos+W-1 in ONE forward through the prompt-prefill family,
-            # unchanged (its symbolic width bound to W, the input padded to the chunk like a prompt tail), which already returns every
-            # row's pre-norm hidden; the head + accept test is its own graph (_lookup_accept_step). GDN state: checkpointed before
-            # (spec_track slot 0); a partial accept restores it and REDOes the m+1 accepted inputs (T4.66d) -- through VERIFY(m+1) when
-            # that width is a warmed one, else the prefill family. Attention KV past the accepted rows needs nothing (SPEC_NOTES.md
-            # section 2). The MTP cache is filled here, eagerly, from the W rows (the next prefill replay overwrites them): slot t gets
-            # (h_{t-1}, token t) for t = start_pos.., h_{start_pos-1} = h_last; slots past the accepted ones hold rejected pairs, which
-            # the next draft chain or fill rewrites before anything attends to them (a draft at p writes slot p first).
-            ids = [tokens[-1]] + cand[:lk_w - 1]
-            h_last.realize()  # after the prompt it is a lazy copy of a prefill-family output, which the wide forward overwrites
-            if self.has_recurrent_block:
-              for b in self.blk:
-                if isinstance(b, GatedDeltaNetBlock): b._init_spec_track(self.spec_slots)
-              self._spec_replay(("lookup_ckpt",), self._lookup_ckpt_step)
-            ids_t = Tensor([ids + [0] * (chunk_size - lk_w)], dtype="int32", device=dev).realize()
-            _, hidden = cast(tuple[Tensor, Tensor], self(ids_t[:, :v_toks.bind(lk_w)], v_start_pos.bind(start_pos), temp_pf))
-            hrows = fresh_copy(hidden[:, :lk_w]).realize()  # the accept's input, a buffer of its own
-            self.mtp_head.prefill(self, h_last.cat(hrows[:, :lk_w - 1], dim=1), ids, start_pos, v_mtp_toks, v_mtp_pos)
-            rb, tok_last, h_last = cast(tuple[Tensor, Tensor, Tensor], self._spec_replay(("lookup_accept", lk_w, greedy),
-                                        functools.partial(self._lookup_accept_step, greedy), hrows, ids_t, temp_t))
-            m, fin = cast(list[int], rb.tolist())  # THE sync
-            spec_check_ids([fin], vocab, f"wide start_pos={start_pos} m={m}")
-            assert 0 <= m <= lk_w - 1, f"{m=} {lk_w=}"
-            if m < lk_w - 1 and self.has_recurrent_block:
-              self._spec_replay(("adopt",), self._adopt_step, v_adopt.bind(0))  # the checkpoint back
-              if m <= k:
-                self(Tensor([ids[:m + 1]], dtype="int32", device=dev).realize(), v_start_pos.bind(start_pos), None, spec=True)
-              else:
-                redo = Tensor([ids[:m + 1] + [0] * (chunk_size - m - 1)], dtype="int32", device=dev).realize()
-                self(redo[:, :v_toks.bind(m + 1)], v_start_pos.bind(start_pos), temp_pf)
-            self.spec_iter: tuple = (getattr(self, "spec_iter", (0, 0, 0))[0] + 1, lk_w - 1, m, "wide")  # T4.149's counters, a wide batch
-            lk_conf = lk_conf + m if m == lk_w - 1 else 0
-            accepted = ids[1:1 + m] + [fin]
-            start_pos += m + 1
-            committed = tokens + accepted[:-1]
-            for v in accepted:
-              tokens.append(v)
-              self._cached_tokens = committed
-              yield tokens[-1]
-            continue
+          j, cand = self._lookup_source(lk, tokens, max(k_lk, lk_cur_w - 1))
+          if not cand or (src := len(tokens) - j) in lk_banned:
+            cand, lk_cur_w = [], lk_w
           else:
-            cand = cand[:k_lk]
-            k_eff = len(cand)
+            if lk_cur_w > lk_w and src != lk_conf_src: lk_cur_w = lk_w
+            w_try = lk_cur_w if len(cand) >= lk_cur_w - 1 and len(tokens) + lk_cur_w <= self.max_context else lk_w
+            if w_try >= 2 and len(cand) >= w_try - 1 and len(tokens) + w_try <= self.max_context and \
+               (lk_confirm == 0 or (lk_conf >= lk_confirm and src == lk_conf_src)):
+              # (T4.152/AG.13 tier 2) WIDE: [anchor, d_1..d_{w_try-1}] at start_pos..start_pos+w_try-1 in ONE forward through the
+              # prompt-prefill family, unchanged (symbolic width bound to w_try), returning every row's pre-norm hidden; the head +
+              # accept test is its own graph (_lookup_accept_step). GDN state: checkpointed before (spec_track slot 0); a partial
+              # accept restores it and REDOes the m+1 accepted inputs (T4.66d) -- through VERIFY(m+1) when warmed, else the prefill
+              # family. Attention KV past accepted rows needs nothing (SPEC_NOTES.md section 2). MTP cache is filled eagerly from
+              # the w_try rows; slots past accepted ones are rewritten before anything attends to them.
+              ids = [tokens[-1]] + cand[:w_try - 1]
+              h_last.realize()  # after the prompt it is a lazy copy of a prefill-family output, which the wide forward overwrites
+              if self.has_recurrent_block:
+                for b in self.blk:
+                  if isinstance(b, GatedDeltaNetBlock): b._init_spec_track(self.spec_slots)
+                self._spec_replay(("lookup_ckpt",), self._lookup_ckpt_step)
+              ids_t = Tensor([ids + [0] * (chunk_size - w_try)], dtype="int32", device=dev).realize()
+              _, hidden = cast(tuple[Tensor, Tensor], self(ids_t[:, :v_toks.bind(w_try)], v_start_pos.bind(start_pos), temp_pf))
+              hrows = fresh_copy(hidden[:, :w_try]).realize()  # the accept's input, a buffer of its own
+              self.mtp_head.prefill(self, h_last.cat(hrows[:, :w_try - 1], dim=1), ids, start_pos, v_mtp_toks, v_mtp_pos)
+              rb, tok_last, h_last = cast(tuple[Tensor, Tensor, Tensor], self._spec_replay(("lookup_accept", w_try, greedy),
+                                          functools.partial(self._lookup_accept_step, greedy), hrows, ids_t, temp_t))
+              m, fin = cast(list[int], rb.tolist())  # THE sync
+              spec_check_ids([fin], vocab, f"wide start_pos={start_pos} m={m}")
+              assert 0 <= m <= w_try - 1, f"{m=} {w_try=}"
+              if m < w_try - 1 and self.has_recurrent_block:
+                self._spec_replay(("adopt",), self._adopt_step, v_adopt.bind(0))  # the checkpoint back
+                if m <= k:
+                  self(Tensor([ids[:m + 1]], dtype="int32", device=dev).realize(), v_start_pos.bind(start_pos), None, spec=True)
+                else:
+                  redo = Tensor([ids[:m + 1] + [0] * (chunk_size - m - 1)], dtype="int32", device=dev).realize()
+                  self(redo[:, :v_toks.bind(m + 1)], v_start_pos.bind(start_pos), temp_pf)
+              self.spec_iter: tuple = (getattr(self, "spec_iter", (0, 0, 0))[0] + 1, w_try - 1, m, "wide")  # T4.149's counters, a wide batch
+              if m == w_try - 1: lk_conf, lk_conf_src, lk_cur_w = lk_conf + m, src, lk_wmax
+              else: lk_conf, lk_cur_w = 0, lk_w
+              accepted = ids[1:1 + m] + [fin]
+              start_pos += m + 1
+              committed = tokens + accepted[:-1]
+              for v in accepted:
+                tokens.append(v)
+                self._cached_tokens = committed
+                yield tokens[-1]
+              continue
+            else:
+              cand = cand[:k_lk]
+              k_eff = len(cand)
 
         # (a) DRAFT: chain the MTP step k_eff times. Step 0 takes h_last (the main model's hidden at start_pos-1, the one
         # anchor into its context); T4.136: under SPEC_CHAIN_H=1 (default) every later step takes the previous step's own
@@ -3209,7 +3222,8 @@ class Transformer:
             if src == lk_last_zero: lk_banned.add(src)
           lk_last_zero = src if m == 0 else -1
           lk_conf, lk_conf_src = (lk_conf + m if src == lk_conf_src else m, src) if m == k_eff else (0, -1)
-        else: lk_conf = 0
+          if lk_conf == 0: lk_cur_w = lk_w
+        else: lk_conf, lk_cur_w = 0, lk_w
         if not cand and stats_on:
           accept_hist[m] = accept_hist.get(m, 0) + 1
           stats_iters += 1
