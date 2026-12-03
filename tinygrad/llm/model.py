@@ -2440,7 +2440,7 @@ class Transformer:
       # attend to) is unchanged.
       for attr in ("cache_kv", "cache_k"):
         if hasattr(self.mtp_head.block, attr): (c:=getattr(self.mtp_head.block, attr)).assign(Tensor.zeros_like(c)).realize()
-    if self.has_recurrent_block and SNAPSHOT_GDN_JIT.value:
+    if SNAPSHOT_GDN_JIT.value and any(isinstance(b, GatedDeltaNetBlock) for b in self.blk):
       # AG.12: capture the GDN staging graph during warmup so the first real request does not pay capture
       assert not self._gdn_stage_busy, "warmup: snapshot_gdn staging pool is in use"
       for _ in range(2): self._spec_replay(("snapshot_gdn",), self._snapshot_gdn_step)
@@ -2523,7 +2523,7 @@ class Transformer:
     during generation and are copied to STATE_CACHE_DEVICE after the reply finishes by finish_snapshot()."""
     pos = len(self._cached_tokens)
     gdn: dict[int, dict[str, Tensor]]
-    if self.has_recurrent_block and SNAPSHOT_GDN_JIT.value:
+    if SNAPSHOT_GDN_JIT.value and any(isinstance(b, GatedDeltaNetBlock) for b in self.blk):
       assert not self._gdn_stage_busy, "snapshot_gdn: staging pool is already in use"
       try: vals = cast(tuple[Tensor, ...], self._spec_replay(("snapshot_gdn",), self._snapshot_gdn_step))
       except MemoryError:
