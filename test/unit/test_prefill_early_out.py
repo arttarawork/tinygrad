@@ -10,7 +10,7 @@ Covers Claude's review items:
 - End-to-end served path (`generate()` / `speculative_generate()` multi-chunk with short tail, JIT=1 vs JIT=0, switch on vs off),
   27B-style quantized block schedule check, and NaN-poisoned stale-row safety on downstream fused norm/act kernels.
 """
-import ctypes, functools, pickle, re, sys, unittest
+import ctypes, functools, itertools, pickle, re, sys, unittest
 from unittest import mock
 import numpy as np
 from tinygrad import Context, Tensor, TinyJit, UOp, dtypes, nn
@@ -462,6 +462,162 @@ class TestGdnScanEarlyOut(unittest.TestCase):
     self.assertIn("toks", {v.expr for v in info.vars})
     self.assertIsNotNone(re.search(r"< (?:toks|data\d+_);", src))
     self.assertNotIn("< 128;", src)
+
+class TestGqaAttnEarlyOut(unittest.TestCase):
+  """AG.9 Stage 1c (bit 4): symbolic `toks` mgroup early-out in flash_prefill_gqa_nv."""
+
+  def _gqa_sink(self, dtype, N:int, M:int, warps:int, keys:int, int8:int, use_toks:bool):
+    from tinygrad.llm.kernels import nv_attn
+    B, H, KVH, D = 1, 24, 4, 256
+    chunks = min(nv_attn.PREFILL_CHUNKS * 32 // max(M, 32), N // nv_attn.BLOCK_N)
+    sp, vt = UOp.variable("start_pos", 0, N - M), UOp.variable("toks", 1, M)
+    kv = Tensor.empty(2, B, KVH, N, D // 2 if dtype == dtypes.uint8 else D, dtype=dtype).uop
+    sc = Tensor.empty(2, B, KVH, N, D // 32, dtype=dtypes.float16).uop if dtype != dtypes.float16 else None
+    srcs = [Tensor.empty(B, H, M, chunks, D, dtype=dtypes.float32).uop, Tensor.empty(B, H, M, chunks, 2, dtype=dtypes.float32).uop,
+            Tensor.empty(B, H, M, D, dtype=dtypes.float16).uop, kv] + ([sc] if sc is not None else []) + ([Tensor(vt).uop] if use_toks else [])
+    params = [UOp.placeholder_like(s, slot=i) for i, s in enumerate(srcs)]
+    if dtype == dtypes.uint8: params[3] = UOp.placeholder((2, B, KVH, N, D // 8), dtypes.uint32, slot=3)
+    return nv_attn._prefill_gqa_kernel(*params, valid_kv_len=sp + (vt if use_toks else M), q_start=sp, max_kv_len=N,
+                                       warps=warps, keys=keys, int8=int8, toks=vt if use_toks else None)
+
+  def test_gqa_default_off_byte_identical_and_sm86_render(self):
+    from tinygrad.llm.kernels import nv_attn
+    # 27B sm_86 render pins: blockIdx.x = mgroup (1..6), blockIdx.y = B*H_KV*group_count, threadIdx.x = 32, threadIdx.y = 8
+    for dtype, int8 in ((dtypes.uint8, 1), (dtypes.uint8, 0), (dtypes.float16, 0)):
+      with self.subTest(dtype=dtype, int8=int8):
+        info, src = _lower_sm86(self._gqa_sink(dtype, 262144, 128, 8, 32, int8, use_toks=True))
+        self.assertLess(len(pickle.dumps(info)), 2_000_000)
+        self.assertEqual({v.expr for v in info.vars}, {"toks", "start_pos"})
+        self.assertIn("int gidx0 = blockIdx.x; /* ((toks+15>>4)*3+3>>2) */", src)
+        self.assertIn("int gidx1 = blockIdx.y;", src)
+        self.assertIn("int lidx0 = threadIdx.x; /* 32 */", src)
+        self.assertIn("int lidx1 = threadIdx.y; /* 8 */", src)
+        gx, gy, gz = info.global_size
+        self.assertEqual(gz, 1)
+        self.assertEqual([sym_infer(gx, {"start_pos": 65536, "toks": t}) for t in (1, 16, 17, 32, 43, 64, 103, 128)],
+                         [1, 1, 2, 2, 3, 3, 6, 6])
+        self.assertEqual((sym_infer(gy, {"start_pos": 0, "toks": 43}), sym_infer(gy, {"start_pos": 65536, "toks": 43})), (4, 64))
+
+    # Dispatch gate: bits without bit 4 (0, 1, 2, 3) and concrete T stay byte-identical
+    kv = Tensor.zeros(2, 1, 4, 256, 128, dtype=dtypes.uint8).contiguous().realize()
+    sc = Tensor.ones(2, 1, 4, 256, 8, dtype=dtypes.float16).contiguous().realize()
+    q_full = Tensor.ones(1, 24, 128, 256, dtype=dtypes.float16).realize()
+    vt, sp = UOp.variable("toks", 1, 128), UOp.variable("start_pos", 0, 127)
+    def gqa_sink(flag:int, q_in:Tensor, valid):
+      with Context(NV_ATTN_WMMA=1, NV_ATTN_GQA=1, NV_ATTN_GQA_INT8=1, NV_PREFILL_EARLY_OUT=flag):
+        out = nv_attn.nv_prefill_attention(q_in, kv, sc, valid, sp.bind(10))
+      return next(u.src[0] for u in out.uop.toposort() if u.op is Ops.CALL and u.src[0].op is Ops.SINK
+                  and u.src[0].arg.name == "flash_prefill_gqa_nv")
+    tk = vt.bind(24)
+    ref = gqa_sink(0, q_full[:, :, :tk], sp.bind(10) + tk)
+    for mask in (0, 1, 2, 3): self.assertIs(gqa_sink(mask, q_full[:, :, :tk], sp.bind(10) + tk), ref)
+    self.assertIs(gqa_sink(4, q_full, sp.bind(10) + 128), gqa_sink(0, q_full, sp.bind(10) + 128))
+    self.assertIsNot(gqa_sink(4, q_full[:, :, :tk], sp.bind(10) + tk), ref)
+    self.assertIs(gqa_sink(7, q_full[:, :, :tk], sp.bind(10) + tk), gqa_sink(4, q_full[:, :, :tk], sp.bind(10) + tk))
+
+  def test_gqa_int8_early_out_zero_spills_on_nvrtc_lane(self):
+    # STOP condition 1: sm_86 cubin stays <= 255 regs and 0 B spill stack with symbolic toks
+    from test.unit.test_llm_nv_attn import _cubin_regs_stack
+    for keys in (32, 16):
+      with self.subTest(keys=keys):
+        _, src = _lower_sm86(self._gqa_sink(dtypes.uint8, 262144, 128, 8, keys, int8=1, use_toks=True))
+        regs, stack = _cubin_regs_stack(self, src)
+        self.assertLessEqual(regs, 255)
+        self.assertEqual(stack, 0)
+
+  @unittest.skipIf(sys.version_info < (3, 12), "the PYTHON emulator has no float16 before 3.12")
+  def test_gqa_early_out_matches_off_and_numpy_on_python_emulator(self):
+    # Exercises partial live_mgroups (surplus warps running rows >= toks), pre-merge partial[:, :, :T] slice,
+    # both int8=1 (int4 cache) and int8=0 (fp16 cache), and single-@TinyJit replay across varied widths.
+    from test.unit.test_llm_nv_attn import TestPrefillGQAKernel, TestPrefillKernel, _dequant_int4_np, _q8_round_np
+    from tinygrad.llm.kernels import nv_attn
+    rng = np.random.default_rng(19)
+    B, Hq, KVH, Dh, N, M = 1, 6, 1, 64, 256, 64  # G=6, 24 m-tiles; warps=8 -> 3 mgroups (1/2/3 live)
+    q_start = 93
+    q_np = (rng.standard_normal((B, Hq, M, Dh)) * 0.5).astype(np.float16)
+    raw_u8 = rng.integers(0, 256, size=(2, B, KVH, N, Dh // 2), dtype=np.uint8)
+    sc_np = rng.uniform(0.02, 0.2, size=(2, B, KVH, N, Dh // 32)).astype(np.float16)
+    kv_f16_np = (rng.standard_normal((2, B, KVH, N, Dh)) * 0.5).astype(np.float16)
+
+    q_t = Tensor(q_np, device="PYTHON").realize()
+    kv_u8, sc_t = Tensor(raw_u8, device="PYTHON").realize(), Tensor(sc_np, device="PYTHON").realize()
+    kv_f16 = Tensor(kv_f16_np, device="PYTHON").realize()
+    kvd_int4 = _dequant_int4_np(raw_u8[:, 0], sc_np[:, 0], Dh)
+    vt, vsp = UOp.variable("toks", 1, M), UOp.variable("start_pos", 0, N - M)
+
+    # Emulated warp shuffle for _prefill_gqa_kernel (clamped for CHECK_OOB=1, matching test_llm_nv_attn._emulated_shfl)
+    from tinygrad.dtype import AddrSpace
+    shfl_slot = itertools.count(300)
+    def _emulated_shfl_xor(val:UOp, off:int, maximum:bool=False) -> UOp:
+      lane, warp = UOp.range(nv_attn.WARP_SIZE, -1, AxisType.WARP), UOp.range(8, 1, AxisType.LOCAL)
+      buf = UOp.placeholder((8 * 32,), dtypes.float32, slot=next(shfl_slot), addrspace=AddrSpace.LOCAL)
+      partner = (warp * 32 + (lane ^ off)).maximum(0).minimum(8 * 32 - 1)
+      other = buf.after(buf[warp * 32 + lane].store(val))[partner].load()
+      return val.maximum(other) if maximum else val + other
+    _ = TestPrefillGQAKernel  # imported for reference consistency
+
+    with mock.patch.object(nv_attn, "_shfl_xor", _emulated_shfl_xor), \
+         mock.patch.object(nv_attn, "_prefill_gqa_kernel", nv_attn._prefill_gqa_kernel.__wrapped__):
+      for dtype, kv_t, scale_t, int8, kv_ref in (
+          (dtypes.uint8, kv_u8, sc_t, 1, kvd_int4),
+          (dtypes.float16, kv_f16, None, 0, kv_f16_np[:, 0].astype(np.float64))):
+        for tk_val in (1, 16, 17, 43, 64):
+          with self.subTest(dtype=dtype, int8=int8, toks=tk_val):
+            tk, sp = vt.bind(tk_val), vsp.bind(q_start)
+            with Context(NV_ATTN_WMMA=1, NV_ATTN_GQA=1, NV_ATTN_GQA_WARPS=8, NV_ATTN_GQA_KEYS=32, NV_ATTN_GQA_INT8=int8,
+                         NV_PREFILL_EARLY_OUT=0):
+              ref_off = nv_attn.nv_prefill_attention(q_t[:, :, :tk], kv_t, scale_t, sp + tk, sp)[:, :, :tk_val].numpy()[0]
+            with Context(NV_ATTN_WMMA=1, NV_ATTN_GQA=1, NV_ATTN_GQA_WARPS=8, NV_ATTN_GQA_KEYS=32, NV_ATTN_GQA_INT8=int8,
+                         NV_PREFILL_EARLY_OUT=4):
+              got_on = nv_attn.nv_prefill_attention(q_t[:, :, :tk], kv_t, scale_t, sp + tk, sp)[:, :, :tk_val].numpy()[0]
+            self.assertFalse(np.isnan(got_on).any())
+            np.testing.assert_array_equal(got_on, ref_off)
+            q_ref = _q8_round_np(q_np[0, :, :tk_val].astype(np.float32)) if int8 else q_np[0, :, :tk_val]
+            ref_np = TestPrefillKernel._reference(self, q_ref, kv_ref, q_start + tk_val, q_start)
+            np.testing.assert_allclose(got_on, ref_np, rtol=2e-3, atol=2e-3 * max(1.0, float(np.abs(kv_ref[1]).max())))
+
+      # Single captured @TinyJit replayed across 64 -> 64 -> 15 -> 64 -> 1 -> 24 -> 43 -> 64 (int8=1)
+      @TinyJit
+      def jit_attn(q_sl:Tensor, sp:UOp, tk:UOp) -> Tensor:
+        with Context(NV_ATTN_WMMA=1, NV_ATTN_GQA=1, NV_ATTN_GQA_WARPS=8, NV_ATTN_GQA_KEYS=32, NV_ATTN_GQA_INT8=1, NV_PREFILL_EARLY_OUT=4):
+          return nv_attn.nv_prefill_attention(q_sl, kv_u8, sc_t, sp + tk, sp).realize()
+
+      for step, tk_val in enumerate((64, 64, 15, 64, 1, 24, 43, 64)):
+        tk, sp = vt.bind(tk_val), vsp.bind(q_start)
+        got = jit_attn(q_t[:, :, :tk], sp, tk)[:, :, :tk_val].numpy()[0]
+        if step >= 2: self.assertIsNotNone(jit_attn.captured)
+        ref_np = TestPrefillKernel._reference(self, _q8_round_np(q_np[0, :, :tk_val].astype(np.float32)), kvd_int4, q_start + tk_val, q_start)
+        self.assertFalse(np.isnan(got).any())
+        np.testing.assert_allclose(got, ref_np, rtol=2e-3, atol=2e-3 * max(1.0, float(np.abs(kvd_int4[1]).max())))
+
+  def test_27b_attention_block_schedule_uses_symbolic_gqa_and_imma(self):
+    from test.unit.test_llm_nv_gdn_prep import _lazy_f16, nv_gates_open, q4_0_linear
+    from tinygrad.llm import model
+    dim, hidden, chunk = 5120, 17408, 128
+    cfg = TransformerConfig(num_blocks=1, dim=dim, hidden_dim=hidden, n_heads=24, n_kv_heads=4, norm_eps=1e-6, vocab_size=32, head_dim=256,
+                            rope_theta=1e7, rope_dim=64, v_head_dim=256, max_context=4096, qk_norm=256, attn_output_gate=True)
+    blk = TransformerBlock(cfg)
+    blk.attn_q, blk.attn_k, blk.attn_v = q4_0_linear(dim, 2 * 24 * 256, 0), q4_0_linear(dim, 4 * 256, 1), q4_0_linear(dim, 4 * 256, 2)
+    blk.attn_output = q4_0_linear(24 * 256, dim, 3)
+    blk.ffn_gate, blk.ffn_up, blk.ffn_down = q4_0_linear(dim, hidden, 4), q4_0_linear(dim, hidden, 5), q4_0_linear(hidden, dim, 6)
+    blk.attn_norm.weight, blk.ffn_norm.weight = _lazy_f16((dim,), 7), _lazy_f16((dim,), 8)
+    blk.attn_q_norm.weight, blk.attn_k_norm.weight = _lazy_f16((256,), 9), _lazy_f16((256,), 10)
+    with nv_gates_open(): blk.prepare_nv_norms()
+    x = Tensor.randn(1, chunk, dim).realize()
+    v_toks, v_sp = UOp.variable("toks", 1, chunk), UOp.variable("start_pos", 0, cfg.max_context - 1)
+    xin, sp = x[:, :v_toks.bind(24)], v_sp.bind(256)
+    with mock.patch.dict("os.environ", {"KV_INT4": "1"}):
+      blk._init_state(xin)
+      Tensor.realize(blk.cache_kv, blk.cache_kv_scale, blk.freqs_cis)
+    with nv_gates_open(), mock.patch.object(model, "nv_decode_attention_ok", lambda *a: True), \
+         Context(NV_CUSTOM_ATTN=1, NV_ATTN_WMMA=1, NV_ATTN_GQA=1, NV_ATTN_GQA_INT8=1, NV_PREFILL_EARLY_OUT=5):
+      linear, _ = blk(xin, sp).linear_with_vars()
+    gqa_asts = [call.src[0] for call in linear.src if call.op is Ops.CALL and isinstance(call.src[0].arg, KernelInfo)
+                and call.src[0].arg.name == "flash_prefill_gqa_nv"]
+    self.assertEqual(len(gqa_asts), 1)
+    info, _ = _lower_sm86(gqa_asts[0])
+    gx = info.global_size[0]
+    self.assertEqual([sym_infer(gx, {"start_pos": 256, "toks": t}) for t in (16, 24, 43, 128)], [1, 2, 3, 6])
 
 if __name__ == "__main__":
   unittest.main()

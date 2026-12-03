@@ -29,8 +29,8 @@ from tinygrad import Tensor, UOp
 from tinygrad.dtype import AddrSpace, dtypes
 from tinygrad.helpers import ContextVar
 from tinygrad.uop.ops import AxisType, KernelInfo, Ops, resolve
-from tinygrad.llm.kernels.amd import _unbind
-from tinygrad.llm.kernels.nv import warp_reduce, _nv_device_ok
+from tinygrad.llm.kernels.amd import _unbind, kernel_var
+from tinygrad.llm.kernels.nv import warp_reduce, _nv_device_ok, NV_PREFILL_EARLY_OUT
 
 NV_CUSTOM_ATTN = ContextVar("NV_CUSTOM_ATTN", 0)
 NV_ATTN_QROWS = ContextVar("NV_ATTN_QROWS", 1)  # T4.107b: query rows per prefill block (register budget vs K/V re-reads; tune on the card)
@@ -733,8 +733,8 @@ def _kv_halves(cache_kv:UOp, sc:UOp|None, kv:int, b:UOp, h:UOp, key:UOp, d0:UOp,
   return out
 
 @functools.cache
-def _prefill_gqa_kernel(out:UOp, stats:UOp, q:UOp, cache_kv:UOp, *scale:UOp, valid_kv_len:int|UOp, q_start:int|UOp, max_kv_len:int,
-                        warps:int, keys:int, int8:int=0) -> UOp:
+def _prefill_gqa_kernel(out:UOp, stats:UOp, q:UOp, cache_kv:UOp, *extra:UOp, valid_kv_len:int|UOp, q_start:int|UOp, max_kv_len:int,
+                        warps:int, keys:int, int8:int=0, toks:UOp|None=None) -> UOp:
   """_prefill_wmma_kernel's contract and arithmetic (m16n8k16, fp32 online softmax per row, P kept in registers as the P.V A operand)
   with the K/V work shared across the GQA group. The G query heads of a kv head x the chunk's rows are G*T/16 query m-tiles; a block
   = `warps` of them (one warp each) x a chunk slot. Per `keys`-key tile, every thread of the block dequantises a share of the tile
@@ -769,7 +769,7 @@ def _prefill_gqa_kernel(out:UOp, stats:UOp, q:UOp, cache_kv:UOp, *scale:UOp, val
   contiguous bytes, a broadcast). sm_86 cubin (nvrtc lane, model geometry 8 warps x 32 keys, chunk 128 or 32): 255 registers, 0 B
   spill stack, 1566 SASS instructions per key-tile iteration (fp16 S: 247 + 0, 1354)."""
   valid_kv_len, q_start = _unbind(valid_kv_len), _unbind(q_start)
-  sc = scale[0] if scale else None
+  sc = extra[0] if (extra and cache_kv.dtype != dtypes.float16) else None
   _, B, H_KV, N, _ = cast(tuple[int, int, int, int, int], cache_kv.shape)
   _, H, M, D = cast(tuple[int, int, int, int], q.shape)
   G, chunks, W, KT = H // H_KV, cast(int, out.shape[3]), warps, keys
@@ -780,10 +780,22 @@ def _prefill_gqa_kernel(out:UOp, stats:UOp, q:UOp, cache_kv:UOp, *scale:UOp, val
   valid_chunks = (valid_kv_len + BLOCK_N - 1) // BLOCK_N
   group_count = min(valid_chunks, chunks) if isinstance(valid_chunks, int) else valid_chunks.minimum(chunks)
   mgroups = mtiles // W
-  block = UOp.range(B * H_KV * group_count * mgroups, 0, AxisType.GLOBAL)
-  # the m-groups of one (kv head, slot) are ADJACENT blocks: launched together they stream the same K/V tiles, so the group's
-  # 2nd..12th reads (model geometry: 48 m-tiles / 4 warps) hit L2 instead of DRAM (T4.113 ordered the slots fastest)
-  block_rest, mgroup = block // mgroups, block % mgroups
+  if toks is None:
+    block = UOp.range(B * H_KV * group_count * mgroups, 0, AxisType.GLOBAL)
+    # the m-groups of one (kv head, slot) are ADJACENT blocks: launched together they stream the same K/V tiles, so the group's
+    # 2nd..12th reads (model geometry: 48 m-tiles / 4 warps) hit L2 instead of DRAM (T4.113 ordered the slots fastest)
+    block_rest, mgroup = block // mgroups, block % mgroups
+    reg_deps: tuple[UOp, ...] = (block,)
+  else:
+    # AG.9 (bit 4): split mgroup onto its own GLOBAL axis (id 2 > 0 -> blockIdx.x, preserving adjacent L2 K/V sharing) sized to
+    # ceil(G * ceil(toks / 16) / W) <= mgroups. Surplus warps in the last live mgroup stay strictly in-bounds (< M, keys < valid_kv_len)
+    # and the caller slices partial/stats to [:T] before _merge_partials. Removes prologue div/mod mgroups -> 0 extra loop regs.
+    toks_u = _unbind(toks)
+    live_mgroups = (G * ((toks_u + WMMA_M - 1) // WMMA_M) + W - 1) // W
+    block = UOp.range(B * H_KV * group_count, 0, AxisType.GLOBAL)
+    block_rest = block
+    mgroup = UOp.range(live_mgroups, 2, AxisType.GLOBAL)
+    reg_deps = (block, mgroup)
   bh, block_n = block_rest // group_count, block_rest % group_count
   b, kv_head = bh // H_KV, bh % H_KV
   warp, lane = UOp.range(W, 1, AxisType.LOCAL), UOp.range(WARP_SIZE, -1, AxisType.WARP)
@@ -811,8 +823,8 @@ def _prefill_gqa_kernel(out:UOp, stats:UOp, q:UOp, cache_kv:UOp, *scale:UOp, val
     # Q's A fragments for all k-steps, once per block (registers): a0 a1 = row g, cols 2t/+1; a2 a3 = row g+8; a4..a7 = cols +8/+9
     afrags = [UOp.stack(*(q[b, q_head, rows[r], ks * WMMA_K + 2 * t + c8 + c].load().cast(dtypes.float16)
                           for c8 in (0, 8) for r in (0, 1) for c in (0, 1))) for ks in range(KS)]
-  o_acc = tuple(_reg((4,), 10 + n, 0, block) for n in range(OT))
-  row_max, row_sum = _reg((2,), 1, SENTINEL, block), _reg((2,), 2, 0, block)
+  o_acc = tuple(_reg((4,), 10 + n, 0, *reg_deps) for n in range(OT))
+  row_max, row_sum = _reg((2,), 1, SENTINEL, *reg_deps), _reg((2,), 2, 0, *reg_deps)
   if int8:  # T4.148: the int8 K tile as uint32 words (b0, b1 per lane slot) + the K scales in fp32
     k_tile = UOp.placeholder((KT * D // 4,), dtypes.uint32, slot=100, addrspace=AddrSpace.LOCAL)
     ks_tile = UOp.placeholder((KT * BLKS,), dtypes.float, slot=102, addrspace=AddrSpace.LOCAL)
@@ -936,7 +948,8 @@ def _prefill_gqa_kernel(out:UOp, stats:UOp, q:UOp, cache_kv:UOp, *scale:UOp, val
   # decode/T4.107b kernels' NATURAL-domain max -- so store m / LOG2E (the T4.113 kernel stores its exp2-domain max unconverted,
   # which that merge mis-weighs whenever a row's live slots have different maxes; emulator-checked, see test_llm_nv_attn)
   out_stores += [stats[b, stats_head, rows[r], block_n, i].store(x) for r in range(2) for i, x in enumerate((row_max[r].load() / LOG2E, sums[r]))]
-  return UOp.group(*out_stores).end(block, warp, lane).sink(arg=KernelInfo(name="flash_prefill_gqa_nv", opts_to_apply=()))
+  end_ranges = (block, warp, lane) if toks is None else (mgroup, block, warp, lane)
+  return UOp.group(*out_stores).end(*end_ranges).sink(arg=KernelInfo(name="flash_prefill_gqa_nv", opts_to_apply=()))
 
 def _gqa_geometry(H:int, H_KV:int, T_pad:int, D:int, int4:bool=False) -> dict[str, int]|None:
   """T4.130: the shared-tile kernel's shape from the NV_ATTN_GQA_* knobs (read here, never inside the cached builder), or None (-> the
@@ -974,16 +987,24 @@ def nv_prefill_attention(q:Tensor, cache_kv:Tensor, cache_kv_scale:Tensor|None, 
   partial = Tensor.empty(B, H, T_pad, chunks, D, dtype="float32", device=q.device)
   stats = Tensor.empty(B, H, T_pad, chunks, 2, dtype="float32", device=q.device)
   srcs = (partial, stats, q.contiguous(), cache_kv) + ((cache_kv_scale,) if cache_kv_scale is not None else ())
+  early = False
   if wmma and (gqa := _gqa_geometry(cast(int, H), cast(int, cache_kv.shape[2]), T_pad, cast(int, D), cache_kv.dtype == dtypes.uint8)) is not None:
     # T4.130: Tensor.custom_kernel's call by hand so the int4 cache's parameter can be uint32 words over the same uint8 buffer (a
     # kernel argument is a pointer: no view, no copy -- a Tensor-level bitcast of the stored cache schedules a full copy)
-    params = [UOp.placeholder_like(s.uop, slot=i) for i, s in enumerate(srcs)]
+    mtiles = (cast(int, H) // cast(int, cache_kv.shape[2])) * (T_pad // WMMA_M)
+    if bool(NV_PREFILL_EARLY_OUT.value & 4) and isinstance(T, UOp) and T.is_bound_var and mtiles > gqa["warps"]:
+      early = True
+      tk: UOp|None = kernel_var(T.src[0])
+      call_srcs = srcs + (Tensor(T),)
+    else: tk, call_srcs = None, srcs
+    params = [UOp.placeholder_like(s.uop, slot=i) for i, s in enumerate(call_srcs)]
     if cache_kv.dtype == dtypes.uint8: params[3] = UOp.placeholder((*cache_kv.shape[:-1], cast(int, cache_kv.shape[-1]) // 4), dtypes.uint32, slot=3)
-    kernel = _prefill_gqa_kernel(*params, valid_kv_len=valid_kv_len, q_start=q_start, max_kv_len=N, **gqa).call(*(s.uop for s in srcs))
+    kernel = _prefill_gqa_kernel(*params, valid_kv_len=valid_kv_len, q_start=q_start, max_kv_len=N, toks=tk, **gqa).call(*(s.uop for s in call_srcs))
     partial, stats = Tensor(partial.uop.after(kernel)), Tensor(stats.uop.after(kernel))
   else:
     if wmma: fxn = functools.partial(_prefill_wmma_kernel, valid_kv_len=valid_kv_len, q_start=q_start, max_kv_len=N, d_split=d_split)
     else: fxn = functools.partial(_prefill_partial_kernel, valid_kv_len=valid_kv_len, q_start=q_start, max_kv_len=N, q_rows=q_rows, lanes=lanes)
     partial, stats = Tensor.custom_kernel(*srcs, fxn=fxn)[:2]
+  if early: return _merge_partials(partial[:, :, :T], stats[:, :, :T], valid_kv_len)
   out = _merge_partials(partial, stats, valid_kv_len)
   return out if resolve(T == T_pad) else out[:, :, :T]
