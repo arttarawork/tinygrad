@@ -2,7 +2,7 @@ import random, unittest
 import numpy as np
 from tinygrad import Tensor
 from tinygrad.helpers import Context
-from tinygrad.llm.model import LookupIndex, lookup_draft, spec_accept_tensor
+from tinygrad.llm.model import LookupIndex, lookup_draft, spec_accept_tensor, lookup_accept_tensor
 from test.unit.test_spec_decode import _load_gdn_varied, VARIED_PROMPT
 
 # T4.152: prompt lookup (SPEC_LOOKUP) in speculative_generate. Models: test_spec_decode.py's _load_gdn_varied (GDN + attention blocks,
@@ -176,6 +176,117 @@ class TestLookupWarmup(unittest.TestCase):
       got, iters, _ = _lookup_run(VARIED_PROMPT, 20, lambda t, n: (0, all_ids[len(t):len(t) + n]), temperature=temperature, model=model)
       if temperature == 0.0: self.assertEqual(got, ref)
       self.assertEqual((set(model.spec_jit), set(model.jit)), keys)  # nothing new captured on the request
+
+# tier 2 (wide). CPU caps a GDN model's prefill chunk at 1 (gdn_chunk_for), so these run under GDN_CHUNK=W: the wide verify, its REDO
+# and the prompt prefill share that one symbolic-width family, as on the card.
+W = 8
+
+class TestLookupAcceptTensor(unittest.TestCase):
+  def test_marginal_matches_p_for_right_and_wrong_draft(self):
+    p = [0.40, 0.10, 0.20, 0.05, 0.25]
+    B = 20000
+    logits = Tensor(np.log(np.array([p, [0.2] * 5], dtype=np.float32))).unsqueeze(0).expand(B, 2, 5)
+    for seed, d in ((1, 0), (2, 3)):
+      Tensor.manual_seed(seed)
+      m, final = lookup_accept_tensor(Tensor.full((B, 1), d, dtype="int32"), logits, 1.0, Tensor.rand(B, 1), Tensor.rand(B, 5))
+      acc = m.numpy() == 1
+      emitted = np.where(acc, d, final.numpy()[:, 0])
+      np.testing.assert_allclose(np.bincount(emitted, minlength=5) / B, p, atol=0.02)
+      np.testing.assert_allclose(acc.mean(), p[d], atol=0.02)
+      self.assertFalse((final.numpy()[~acc, 0] == d).any())
+
+  def test_full_accept_samples_the_bonus_row_and_a_certain_draft_never_nans(self):
+    logits = Tensor(np.log(np.array([[1.0, 1e-30, 1e-30], [0.1, 0.1, 0.8]], dtype=np.float32))).unsqueeze(0)
+    m, final = lookup_accept_tensor(Tensor([[0]], dtype="int32"), logits, 1.0, Tensor([[0.5]]), Tensor([[0.5, 0.5, 0.5]]))
+    self.assertEqual((m.tolist(), final.tolist()), ([1], [[2]]))
+    # p(d) == 1 after the min_p cut, rejected by a uniform of exactly 1: the masked row is all -inf -> its argmax, not garbage
+    m, final = lookup_accept_tensor(Tensor([[0]], dtype="int32"), logits, 1.0, Tensor([[1.0 + 1e-6]]), Tensor([[0.5, 0.5, 0.5]]), min_p=0.5)
+    self.assertEqual((m.tolist(), final.tolist()), ([0], [[0]]))
+
+class TestWide(unittest.TestCase):
+  N = 40
+
+  @classmethod
+  def setUpClass(cls):
+    cls.ref = _ref(VARIED_PROMPT, cls.N + 2 * W)
+    cls.all = list(VARIED_PROMPT) + cls.ref
+
+  def _oracle(self, n_ok:int, every:bool=True, dist:int|None=None):
+    calls = []
+    def source(toks, n):
+      if not every and calls: return -1, []
+      calls.append(len(toks))
+      true = self.all[len(toks):len(toks) + n]
+      return (0 if dist is None else len(toks) - dist), true[:n_ok] + [(t + 1) % VOCAB for t in true[n_ok:]]
+    return source
+
+  def _run(self, source, **ctx): return _lookup_run(VARIED_PROMPT, self.N, source, **{"GDN_CHUNK": W, "SPEC_LOOKUP_CONFIRM": 0, **ctx})
+
+  def test_full_accept_every_iteration(self):
+    got, iters, _ = self._run(self._oracle(W - 1))
+    self.assertEqual(got, self.ref[:self.N])
+    wide = [si for si in iters if si[3:] == ("wide",)]
+    self.assertGreaterEqual(len(wide), 4)  # several replays of the jitted wide path, not just its capture
+    self.assertTrue(all(si[2] == W - 1 for si in wide), iters)
+
+  def test_partial_accepts(self):
+    # m = 0, a VERIFY(m+1) redo (m <= k = 3), a prefill-family redo (m > k)
+    for n_ok in (0, 2, 5):
+      got, iters, _ = self._run(self._oracle(n_ok))
+      self.assertEqual(got, self.ref[:self.N], f"{n_ok=}")
+      wide = [si for si in iters if si[3:] == ("wide",)]
+      self.assertGreaterEqual(len(wide), 3, f"{n_ok=}")
+      self.assertTrue(all(si[2] == n_ok for si in wide), f"{n_ok=} {iters}")
+
+  def test_wide_only_after_a_confirmed_run(self):
+    got, iters, _ = self._run(self._oracle(W - 1, dist=5), SPEC_LOOKUP_CONFIRM=6)
+    self.assertEqual(got, self.ref[:self.N])
+    kinds = [si[3] for si in iters]
+    self.assertEqual(kinds[:3], ["lookup", "lookup", "wide"], iters)  # 3 + 3 accepted lookup drafts from distance 5 confirm it
+
+  def test_wide_then_mtp_fills_the_mtp_cache(self):
+    # one wide full accept, then MTP iterations: the MTP block's cache over the wide positions equals a pure MTP run's
+    got, iters, model = self._run(self._oracle(W - 1, every=False))
+    self.assertEqual(got, self.ref[:self.N])
+    self.assertEqual(iters[0][3:], ("wide",))
+    self.assertGreater(len(iters), 3)
+    base = _load_gdn_varied()
+    with Context(GDN_CHUNK=W):
+      gen = base.speculative_generate(list(VARIED_PROMPT), k=3)
+      self.assertEqual([v for _, v in zip(range(self.N), gen)], got)
+      gen.close()
+    lo, hi = len(VARIED_PROMPT), len(VARIED_PROMPT) + W
+    a, b = (x.mtp_head.block.cache_kv[:, :, :, lo:hi].float().numpy() for x in (model, base))
+    self.assertGreater(np.abs(b).max(), 0.1)
+    np.testing.assert_allclose(a, b, atol=2e-2, rtol=2e-2)
+
+  def test_sampled_wide_leaves_the_state_of_its_tokens(self):
+    Tensor.manual_seed(4)
+    model = _load_gdn_varied()
+    toks = list(VARIED_PROMPT)
+    model._lookup_source = lambda lk, t, n: (0, (self.all[len(t):len(t) + n] + [0] * n)[:n])
+    with Context(SPEC_LOOKUP=1, SPEC_LOOKUP_BACKOFF=0, SPEC_LOOKUP_CONFIRM=0, GDN_CHUNK=W):
+      gen = model.speculative_generate(toks, k=3, temperature=1.0)
+      first = [v for _, v in zip(range(20), gen)]
+      self.assertEqual(model.spec_iter[3:], ("wide",))
+      gen.close()
+    self.assertTrue(all(0 <= v < VOCAB for v in first))
+    more = [v for _, v in zip(range(5), model.generate(toks, temperature=0.0))]
+    fresh = [v for _, v in zip(range(5), _load_gdn_varied().generate(list(VARIED_PROMPT) + first, temperature=0.0))]
+    self.assertEqual(more, fresh)
+
+  def test_warmup_covers_a_wide_request(self):
+    model = _load_gdn_varied()
+    with Context(SPEC_LOOKUP=1, GDN_CHUNK=W, PREFILL_CHUNK=W):
+      model.warmup(spec_k=3)
+      keys = set(model.spec_jit), set(model.jit)
+      self.assertTrue({("lookup_ckpt",), ("lookup_accept", W, True), ("lookup_accept", W, False)} <= keys[0], keys[0])
+      self.assertNotIn("_lookup_source", vars(model))
+      for temperature in (0.0, 1.0):
+        for n_ok in (W - 1, 2, 5):
+          got, _, _ = _lookup_run(VARIED_PROMPT, 20, self._oracle(n_ok), temperature=temperature, model=model, SPEC_LOOKUP_CONFIRM=0)
+          if temperature == 0.0: self.assertEqual(got, self.ref[:20])
+          self.assertEqual((set(model.spec_jit), set(model.jit)), keys)  # nothing new captured on the request
 
 if __name__ == "__main__":
   unittest.main()

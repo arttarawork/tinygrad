@@ -21,7 +21,7 @@ from tinygrad.llm.kernels.nv_attn_prep import NV_ATTN_PREP, attn_prep, attn_prep
 from tinygrad.llm.kernels.nv_sample import nv_sample, nv_sample_ok
 from tinygrad.llm.gguf import gguf_load, ggml_data_to_tensor
 from tinygrad.uop.ops import resolve, Ops
-from tinygrad.helpers import ContextVar, DEBUG, GlobalCounters
+from tinygrad.helpers import Context, ContextVar, DEBUG, GlobalCounters
 import traceback
 
 # T4.55: prefill chunk width for recurrent models on devices without a fused scan kernel (see generate). 0 = auto: 32 on the GPU
@@ -297,6 +297,11 @@ SPEC_ADAPTIVE_HYST = ContextVar("SPEC_ADAPTIVE_HYST", 0.015)
 SPEC_LOOKUP = ContextVar("SPEC_LOOKUP", 0)
 SPEC_LOOKUP_NGRAM = ContextVar("SPEC_LOOKUP_NGRAM", 6)
 SPEC_LOOKUP_BACKOFF = ContextVar("SPEC_LOOKUP_BACKOFF", 16)
+# T4.152 tier 2: once the lookup iterations have accepted >= SPEC_LOOKUP_CONFIRM consecutive drafts from one source (one distance back)
+# and at least W-1 candidates remain, the iteration verifies [anchor, W-1 candidates] in ONE forward through the prompt-prefill family
+# (W = SPEC_LOOKUP_W, 0 = the prefill chunk width). 0 = no confirmation needed (tests, warmup).
+SPEC_LOOKUP_CONFIRM = ContextVar("SPEC_LOOKUP_CONFIRM", 32)
+SPEC_LOOKUP_W = ContextVar("SPEC_LOOKUP_W", 0)
 
 class LookupIndex:
   """T4.152: {an `ngram`-token tuple -> the index just past its most recent occurrence in `tokens`}, extended incrementally as the
@@ -1808,6 +1813,28 @@ def spec_accept_tensor(draft_ids:Tensor, q_logits:Tensor, p_logits:Tensor, tempe
   # on CPU (tinygrad, 10-29) -- materialized first, the ids are right (TestSpecAcceptTensor pins the resample distribution)
   return m, correction.contiguous().cat(bonus.contiguous(), dim=-1)
 
+def lookup_accept_tensor(draft_ids:Tensor, p_logits:Tensor, temperature:float|Tensor, u_accept:Tensor, u_sample:Tensor,
+                         min_p:float=0.0) -> tuple[Tensor, Tensor]:
+  """T4.152: spec_accept_tensor for a DETERMINISTIC draft (q = 1 on each draft id: prompt lookup's), without a q tensor and with one
+  sampled row. Accept draft i with probability p_i(d_i) (u <= p, in logs); at the first rejection m emit a sample from p_m with d_m
+  zeroed and renormalised (= normalize(max(0, p - q))), after a full accept a sample from the bonus row p_k -- the Leviathan proof with
+  q one-hot, so the emitted marginal is p, MIN_P cut as generate()'s. A row whose only mass was d (p(d) == 1, rejected only by a
+  uniform rounding to 1) falls back to its argmax. draft_ids (B,k), p_logits (B,k+1,V), u_accept (B,k), u_sample (B,V) -> m (B,),
+  final (B,1)."""
+  B, k, V = cast(int, draft_ids.shape[0]), cast(int, draft_ids.shape[1]), cast(int, p_logits.shape[-1])
+  scaled = p_logits / temperature
+  if min_p > 0: scaled = (scaled >= scaled.max(-1, keepdim=True) + math.log(min_p)).where(scaled, float("-inf"))
+  lp = scaled.log_softmax(-1)                                                              # (B,k+1,V)
+  accept = u_accept.maximum(1e-12).log() <= lp[:, :k].gather(-1, draft_ids.unsqueeze(-1)).squeeze(-1)
+  # .contiguous() before the cumprod: the draft gather fused into cumprod's padded window indexed draft_ids out of bounds (CPU, k=7)
+  m = accept.cast(dtypes.int32).contiguous().cumprod(-1).sum(-1).cast(dtypes.int32).contiguous()  # (B,)
+  row = lp.gather(1, m.reshape(B, 1, 1).expand(B, 1, V)).squeeze(1)                        # (B,V): log p at row m
+  # (B,1): d_m, or -1 after a full accept -- a masked sum, not a gather from a padded view (that one failed codegen verification on CPU)
+  rejected = ((Tensor.arange(k, dtype=dtypes.int32).reshape(1, k) == m.reshape(B, 1)).where(draft_ids + 1, 0).sum(-1, keepdim=True) - 1)
+  masked = (Tensor.arange(V, dtype=dtypes.int32).reshape(1, V) == rejected).where(float("-inf"), row)
+  draw = (masked + u_sample.maximum(1e-12).log().neg().log().neg()).argmax(-1, keepdim=True)
+  return m, (masked.max(-1, keepdim=True) == float("-inf")).where(row.argmax(-1, keepdim=True), draw)
+
 MIN_P = getenv("MIN_P", 0.0)  # T4.85: min-p tail cut for sampled decoding (0 = off, byte-identical to the plain Gumbel-max sampler)
 # T4.145 (10-31): the draft draws at temperature * SPEC_DRAFT_TEMP_SCALE (1.0 = the target's temperature) and hands the accept logits / scale,
 # so the q the accept normalizes at `temperature` is exactly the draw's distribution -- the Leviathan test holds for ANY q, only the accept
@@ -2275,6 +2302,21 @@ class Transformer:
           self._lookup_source = lambda lk, toks, n: (1, [0] * n) if len(toks) == 3 else (-1, [])  # type: ignore[method-assign]
           for _ in range(2): list(zip(range(3), self.speculative_generate([0, 0], k=spec_k, temperature=temperature)))
         del self._lookup_source
+      # T4.152 tier 2: the wide iteration's graphs (the checkpoint, the accept per temperature) and eager kernels at width W, under
+      # SPEC_LOOKUP_CONFIRM=0: a full accept, a partial one redone through VERIFY and one redone through the prefill family, per
+      # temperature, each run twice, then an MTP iteration. The drafts are the model's own greedy continuation (a patched
+      # _lookup_source), so the greedy runs really accept W-1 / 1 / spec_k+1 drafts.
+      if SPEC_LOOKUP.value and (W := min(SPEC_LOOKUP_W.value or (c := self._spec_chunk(None)), c)) >= 2:
+        ref = [0, 0] + [v for _, v in zip(range(W + 2), self.generate([0, 0], temperature=0.0))]
+        vocab = self.output.out_features
+        with Context(SPEC_LOOKUP_CONFIRM=0):
+          for temperature in (0.0, 1.0):
+            for n_ok in sorted({W - 1, 1, min(spec_k + 1, W - 1)}):
+              def oracle(lk:LookupIndex, toks:list[int], n:int, n_ok:int=n_ok) -> tuple[int, list[int]]:
+                return (1, (ref[3:3 + n_ok] + [(t + 1) % vocab for t in ref[3 + n_ok:]])[:n]) if len(toks) == 3 else (-1, [])
+              self._lookup_source = oracle  # type: ignore[method-assign]
+              for _ in range(2): list(zip(range(n_ok + 3), self.speculative_generate([0, 0], k=spec_k, temperature=temperature)))
+        del self._lookup_source
       self._cached_tokens = []  # those calls advanced the live state past what _cached_tokens describes: nothing may resume from it
       # T4.66g: unlike the main model's own blocks above (whose warmup residue in cache_kv/recurrent_state
       # is harmless -- a real request's own prefill legitimately rewrites position 0 onward before ever
@@ -2684,6 +2726,7 @@ class Transformer:
         if isinstance(b, GatedDeltaNetBlock): b.spec_track = None
       for key in [key for key in self.jit if key[3] and isinstance(key[2], int) and key[2] < 0]: del self.jit[key]
       self.spec_jit.pop(("adopt",), None)
+      self.spec_jit.pop(("lookup_ckpt",), None)  # T4.152: its slot 0 too
     self.spec_slots = k
 
   def _adopt_step(self, m:UOp) -> None:
@@ -2691,6 +2734,31 @@ class Transformer:
     left after token m). One graph for every m (a bound Variable)."""
     Tensor.realize(*(x for b in self.blk if isinstance(b, GatedDeltaNetBlock) and b.spec_track is not None
                      for x in (b.conv_state.assign(b.spec_track[0][m]), b.recurrent_state.assign(b.spec_track[1][m]))))
+
+  def _lookup_ckpt_step(self) -> None:
+    """T4.152: a wide iteration's GDN CHECKPOINT (T4.66d's) into spec_track slot 0 -- free between iterations (VERIFY writes the slots
+    and the adopt reads them inside one iteration), so no extra memory; the restore is the adopt replay at m = 0."""
+    Tensor.realize(*(x for b in self.blk if isinstance(b, GatedDeltaNetBlock) and b.spec_track is not None
+                     for x in (b.spec_track[0][0].assign(b.conv_state), b.spec_track[1][0].assign(b.recurrent_state))))
+
+  def _lookup_accept_step(self, greedy:bool, hidden:Tensor, ids:Tensor, temp:Tensor) -> tuple[Tensor, ...]:
+    """T4.152: a wide iteration's accept test as one graph. hidden (1,W,D): the prefill family's pre-norm hidden for the input
+    [anchor, d_1..d_{W-1}] -- the head runs here, the family itself is unchanged; ids (1,>=W) that input. Greedy: m = the longest
+    prefix with argmax(row i) == d_{i+1}, final = argmax(row m); sampled: lookup_accept_tensor. Returns the readback [m, final], the next
+    anchor (1,1) and the hidden at row m (1,1,D), the next draft chain's h_last."""
+    W, D = cast(int, hidden.shape[1]), cast(int, hidden.shape[-1])
+    logits = self.output(nv_fused_norm(self.output_norm, self.nv_output_norm_weight, hidden, self.output))  # (1,W,vocab)
+    drafts = ids[:, 1:W].to(logits.device)
+    if greedy:
+      am = logits.argmax(-1).cast(dtypes.int32)
+      m_t = (am[:, :W-1] == drafts).cast(dtypes.int32).contiguous().cumprod(-1).sum(-1).cast(dtypes.int32).contiguous()  # see lookup_accept_tensor
+      final = am.gather(1, m_t.reshape(1, 1))
+    else:
+      m_t, final = lookup_accept_tensor(drafts, logits, temp, Tensor.rand(1, W - 1, device=cast(str, logits.device)),
+                                        Tensor.rand(1, cast(int, logits.shape[-1]), device=cast(str, logits.device)), min_p=MIN_P)
+    anchor = final.cast(dtypes.int32).reshape(1, 1).contiguous()
+    h_next = hidden.gather(1, m_t.to(hidden.device).reshape(1, 1, 1).expand(1, 1, D)).contiguous()
+    return m_t.reshape(1).cat(anchor.reshape(1)).contiguous(), anchor, h_next
 
   def _lookup_source(self, lk:LookupIndex, tokens:list[int], n:int) -> tuple[int, list[int]]:
     """T4.152: the lookup iterations' draft source -- the prompt-lookup index; tests and warmup patch it on the instance"""
@@ -2885,15 +2953,61 @@ class Transformer:
     lk = LookupIndex(SPEC_LOOKUP_NGRAM.value) if SPEC_LOOKUP.value else None
     lk_backoff_until, lk_last_zero = 0, -1
     lk_banned: set[int] = set()
+    # tier 2 (wide): W, and the run of consecutive accepted lookup drafts from one source distance (lk_conf drafts from lk_conf_src)
+    lk_w, lk_confirm, lk_conf, lk_conf_src = min(SPEC_LOOKUP_W.value or chunk_size, chunk_size), SPEC_LOOKUP_CONFIRM.value, 0, -1
     try:
       while len(tokens) < self.max_context:
         if trace_on: iter_t0 = time.perf_counter()
         k_eff = min(adapt.k if adapt is not None else k, self.max_context - 1 - len(tokens))
         cand: list[int] = []
         if lk is not None and len(tokens) >= lk_backoff_until and (k_lk := min(k, self.max_context - 1 - len(tokens))) > 0:
-          j, cand = self._lookup_source(lk, tokens, k_lk)
-          if cand and (src := len(tokens) - j) not in lk_banned: k_eff = len(cand)
-          else: cand = []
+          j, cand = self._lookup_source(lk, tokens, max(k_lk, lk_w - 1))
+          if not cand or (src := len(tokens) - j) in lk_banned: cand = []
+          elif lk_w >= 2 and len(cand) >= lk_w - 1 and len(tokens) + lk_w <= self.max_context and \
+               (lk_confirm == 0 or (lk_conf >= lk_confirm and src == lk_conf_src)):
+            # (T4.152 tier 2) WIDE: [anchor, d_1..d_{W-1}] at start_pos..start_pos+W-1 in ONE forward through the prompt-prefill family,
+            # unchanged (its symbolic width bound to W, the input padded to the chunk like a prompt tail), which already returns every
+            # row's pre-norm hidden; the head + accept test is its own graph (_lookup_accept_step). GDN state: checkpointed before
+            # (spec_track slot 0); a partial accept restores it and REDOes the m+1 accepted inputs (T4.66d) -- through VERIFY(m+1) when
+            # that width is a warmed one, else the prefill family. Attention KV past the accepted rows needs nothing (SPEC_NOTES.md
+            # section 2). The MTP cache is filled here, eagerly, from the W rows (the next prefill replay overwrites them): slot t gets
+            # (h_{t-1}, token t) for t = start_pos.., h_{start_pos-1} = h_last; slots past the accepted ones hold rejected pairs, which
+            # the next draft chain or fill rewrites before anything attends to them (a draft at p writes slot p first).
+            ids = [tokens[-1]] + cand[:lk_w - 1]
+            h_last.realize()  # after the prompt it is a lazy copy of a prefill-family output, which the wide forward overwrites
+            if self.has_recurrent_block:
+              for b in self.blk:
+                if isinstance(b, GatedDeltaNetBlock): b._init_spec_track(self.spec_slots)
+              self._spec_replay(("lookup_ckpt",), self._lookup_ckpt_step)
+            ids_t = Tensor([ids + [0] * (chunk_size - lk_w)], dtype="int32", device=dev).realize()
+            _, hidden = cast(tuple[Tensor, Tensor], self(ids_t[:, :v_toks.bind(lk_w)], v_start_pos.bind(start_pos), temp_pf))
+            hrows = fresh_copy(hidden[:, :lk_w]).realize()  # the accept's input, a buffer of its own
+            self.mtp_head.prefill(self, h_last.cat(hrows[:, :lk_w - 1], dim=1), ids, start_pos, v_mtp_toks, v_mtp_pos)
+            rb, tok_last, h_last = cast(tuple[Tensor, Tensor, Tensor], self._spec_replay(("lookup_accept", lk_w, greedy),
+                                        functools.partial(self._lookup_accept_step, greedy), hrows, ids_t, temp_t))
+            m, fin = cast(list[int], rb.tolist())  # THE sync
+            spec_check_ids([fin], vocab, f"wide start_pos={start_pos} m={m}")
+            assert 0 <= m <= lk_w - 1, f"{m=} {lk_w=}"
+            if m < lk_w - 1 and self.has_recurrent_block:
+              self._spec_replay(("adopt",), self._adopt_step, v_adopt.bind(0))  # the checkpoint back
+              if m <= k:
+                self(Tensor([ids[:m + 1]], dtype="int32", device=dev).realize(), v_start_pos.bind(start_pos), None, spec=True)
+              else:
+                redo = Tensor([ids[:m + 1] + [0] * (chunk_size - m - 1)], dtype="int32", device=dev).realize()
+                self(redo[:, :v_toks.bind(m + 1)], v_start_pos.bind(start_pos), temp_pf)
+            self.spec_iter = (getattr(self, "spec_iter", (0, 0, 0))[0] + 1, lk_w - 1, m, "wide")  # T4.149's counters, a wide batch
+            lk_conf = lk_conf + m if m == lk_w - 1 else 0
+            accepted = ids[1:1 + m] + [fin]
+            start_pos += m + 1
+            committed = tokens + accepted[:-1]
+            for v in accepted:
+              tokens.append(v)
+              self._cached_tokens = committed
+              yield tokens[-1]
+            continue
+          else:
+            cand = cand[:k_lk]
+            k_eff = len(cand)
 
         # (a) DRAFT: chain the MTP step k_eff times. Step 0 takes h_last (the main model's hidden at start_pos-1, the one
         # anchor into its context); T4.136: under SPEC_CHAIN_H=1 (default) every later step takes the previous step's own
@@ -2988,7 +3102,9 @@ class Transformer:
             lk_backoff_until = len(tokens) + 1 + SPEC_LOOKUP_BACKOFF.value
             if src == lk_last_zero: lk_banned.add(src)
           lk_last_zero = src if m == 0 else -1
-        elif stats_on:
+          lk_conf, lk_conf_src = (lk_conf + m if src == lk_conf_src else m, src) if m == k_eff else (0, -1)
+        else: lk_conf = 0
+        if not cand and stats_on:
           accept_hist[m] = accept_hist.get(m, 0) + 1
           stats_iters += 1
           stats_drafted += k_eff
