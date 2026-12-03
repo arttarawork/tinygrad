@@ -290,6 +290,29 @@ SPEC_K_COST = ContextVar("SPEC_K_COST", "27.6+6.0,30.5+10.0,33.0+16.5")
 SPEC_ADAPTIVE_DECAY = ContextVar("SPEC_ADAPTIVE_DECAY", 0.85)
 SPEC_ADAPTIVE_HYST = ContextVar("SPEC_ADAPTIVE_HYST", 0.015)
 
+# T4.152: prompt lookup in speculative_generate, behind SPEC_LOOKUP=0 (default: no lookup, every graph as before). When the last
+# SPEC_LOOKUP_NGRAM emitted tokens occurred earlier in prompt + output, the up-to-k tokens that followed that occurrence are the
+# iteration's drafts instead of the MTP chain's. A lookup iteration that accepts no draft hands the next SPEC_LOOKUP_BACKOFF emitted
+# tokens back to the chain.
+SPEC_LOOKUP = ContextVar("SPEC_LOOKUP", 0)
+SPEC_LOOKUP_NGRAM = ContextVar("SPEC_LOOKUP_NGRAM", 6)
+SPEC_LOOKUP_BACKOFF = ContextVar("SPEC_LOOKUP_BACKOFF", 16)
+
+class LookupIndex:
+  """T4.152: {an `ngram`-token tuple -> the index just past its most recent occurrence in `tokens`}, extended incrementally as the
+  caller's list grows (append-only), O(1) amortised per token. The list's own suffix is indexed only once more tokens follow it, so
+  a match is always an EARLIER occurrence (overlapping it is fine)."""
+  def __init__(self, ngram:int): self.ngram, self.ends, self.done = ngram, {}, ngram
+  def draft(self, tokens:list[int], max_len:int) -> tuple[int, list[int]]:
+    """(j, tokens[j:j+max_len]) for the most recent earlier occurrence of tokens[-ngram:] ending at j; (-1, []) without one."""
+    n = self.ngram
+    for e in range(self.done, len(tokens)): self.ends[tuple(tokens[e - n:e])] = e
+    self.done = max(self.done, len(tokens))
+    j = self.ends.get(tuple(tokens[-n:]), -1) if len(tokens) > n else -1
+    return (j, tokens[j:j + max_len]) if j >= 0 else (-1, [])
+
+def lookup_draft(tokens:list[int], ngram:int, max_len:int) -> list[int]: return LookupIndex(ngram).draft(tokens, max_len)[1]
+
 def parse_spec_k_cost(spec:str) -> tuple[tuple[float, float], ...]:
   """Parse SPEC_K_COST ('c0+c_ctx,...' for k=1,2,3...) into ((c0, c_ctx), ...) ms pairs."""
   out: list[tuple[float, float]] = []
@@ -2245,6 +2268,13 @@ class Transformer:
       # T4.132: the partial-accept adopt family (spec_track slot -> live GDN state; the VERIFY drives above made spec_track)
       if self.has_recurrent_block:
         for _ in range(2): self._spec_replay(("adopt",), self._adopt_step, UOp.variable("spec_m", 0, GDN_DECODE_TOKENS - 2).bind(0))
+      # T4.152: a lookup iteration per temperature (the drafts from a patched _lookup_source): it replays the chain / VERIFY / accept
+      # families warmed above; the sampled one also compiles its one-hot q kernel here
+      if SPEC_LOOKUP.value:
+        for temperature in (0.0, 1.0):
+          self._lookup_source = lambda lk, toks, n: (1, [0] * n) if len(toks) == 3 else (-1, [])  # type: ignore[method-assign]
+          for _ in range(2): list(zip(range(3), self.speculative_generate([0, 0], k=spec_k, temperature=temperature)))
+        del self._lookup_source
       self._cached_tokens = []  # those calls advanced the live state past what _cached_tokens describes: nothing may resume from it
       # T4.66g: unlike the main model's own blocks above (whose warmup residue in cache_kv/recurrent_state
       # is harmless -- a real request's own prefill legitimately rewrites position 0 onward before ever
@@ -2662,6 +2692,17 @@ class Transformer:
     Tensor.realize(*(x for b in self.blk if isinstance(b, GatedDeltaNetBlock) and b.spec_track is not None
                      for x in (b.conv_state.assign(b.spec_track[0][m]), b.recurrent_state.assign(b.spec_track[1][m]))))
 
+  def _lookup_source(self, lk:LookupIndex, tokens:list[int], n:int) -> tuple[int, list[int]]:
+    """T4.152: the lookup iterations' draft source -- the prompt-lookup index; tests and warmup patch it on the instance"""
+    return lk.draft(tokens, n)
+
+  def _spec_chunk(self, chunk_size:int|None) -> int:
+    # T4.132: chunk_size None resolves to PREFILL_CHUNK like generate() (T4.124a); T4.55: the same recurrent-chunk cap generate() applies
+    chunk_size = chunk_size or PREFILL_CHUNK.value
+    if self.has_recurrent_block and not amd_custom_kernels_supported(self.token_embd.weight.device):
+      chunk_size = min(chunk_size, gdn_chunk_for(self.token_embd.weight.device))
+    return chunk_size
+
   def _spec_replay(self, key:tuple, fxn:Callable, *args, prune:bool=False):
     """T4.132: speculative_generate's graphs, one TinyJit per key in self.spec_jit, each captured on its FIRST call (the prefill families'
     T4.128 rule: an eager first call schedules every intermediate unplanned at once -- the card's memory peak). prune=True runs the first
@@ -2722,12 +2763,10 @@ class Transformer:
     greedy = temperature <= 0
     # T4.132: chunk_size None resolves to PREFILL_CHUNK like generate() (T4.124a) -- the server's prefill chunk, so a --mtp
     # request's prompt prefills in the same chunks (and the same warmed spec prefill family) as a plain one; explicit widths
-    # (mtp_bench.py, tests) are unchanged.
-    chunk_size = chunk_size or PREFILL_CHUNK.value
-    # T4.55: same recurrent-chunk cap generate() applies (see there). T4.132: exactly generate()'s width (no more widening to k+1, which
-    # only the old MTP rewrite through the prefill family needed), so the prompt prefill replays generate()'s own family.
-    if self.has_recurrent_block and not amd_custom_kernels_supported(self.token_embd.weight.device):
-      chunk_size = min(chunk_size, gdn_chunk_for(self.token_embd.weight.device))
+    # (mtp_bench.py, tests) are unchanged. T4.55: same recurrent-chunk cap generate() applies (see there). T4.132: exactly generate()'s
+    # width (no more widening to k+1, which only the old MTP rewrite through the prefill family needed), so the prompt prefill replays
+    # generate()'s own family.
+    chunk_size = self._spec_chunk(chunk_size)
     dev = self.blk[0].device
     # T4.66f: where the DRAFT chain's own tokens live -- MTPHead.draft's return is always forced onto
     # owner.output.weight.device (see its own last line), so draft_tensors below is ALWAYS this device,
@@ -2840,10 +2879,21 @@ class Transformer:
     trace_iter = 0
     debug_on = bool(SPEC_DEBUG.value)  # T4.132: see SPEC_DEBUG
     adapt = AdaptiveK(k, k_init=k_init) if SPEC_ADAPTIVE_K.value and k > 1 else None
+    # T4.152: prompt lookup (SPEC_LOOKUP): when the last SPEC_LOOKUP_NGRAM tokens occurred earlier in prompt + output, the tokens that
+    # followed are this iteration's drafts instead of the MTP chain's (see below). `lk_banned`: lookup distances (len(tokens) - match
+    # end) that accepted nothing twice in a row.
+    lk = LookupIndex(SPEC_LOOKUP_NGRAM.value) if SPEC_LOOKUP.value else None
+    lk_backoff_until, lk_last_zero = 0, -1
+    lk_banned: set[int] = set()
     try:
       while len(tokens) < self.max_context:
         if trace_on: iter_t0 = time.perf_counter()
         k_eff = min(adapt.k if adapt is not None else k, self.max_context - 1 - len(tokens))
+        cand: list[int] = []
+        if lk is not None and len(tokens) >= lk_backoff_until and (k_lk := min(k, self.max_context - 1 - len(tokens))) > 0:
+          j, cand = self._lookup_source(lk, tokens, k_lk)
+          if cand and (src := len(tokens) - j) not in lk_banned: k_eff = len(cand)
+          else: cand = []
 
         # (a) DRAFT: chain the MTP step k_eff times. Step 0 takes h_last (the main model's hidden at start_pos-1, the one
         # anchor into its context); T4.136: under SPEC_CHAIN_H=1 (default) every later step takes the previous step's own
@@ -2869,6 +2919,17 @@ class Transformer:
           if "draft" in vars(self.mtp_head): Tensor.realize(*(drafted := self._draft_chain(h_last, tok_last, temp_t, *pos)))
           else: drafted = cast(tuple[Tensor, ...], self._spec_replay(("chain", k_eff), self._draft_chain, h_last, tok_last, temp_t, *pos))
           chunk, buf, q_logits = drafted[0], drafted[1], drafted[2:] if not greedy else ()  # greedy reads no q
+          if cand:
+            # T4.152: the lookup's tokens replace the chain's drafts in VERIFY and the accept test. The chain still runs (~2 ms on the
+            # card): its step 0 writes the MTP cache slot start_pos and the accept rewrites slots start_pos+1.. from VERIFY's hidden
+            # and these tokens, so the MTP cache stays exactly as after a normal iteration -- no catch-up. Sampled: the draft is
+            # deterministic, q = 1 on it (-inf elsewhere), so spec_accept_tensor accepts it with p(d) and resamples from p minus d.
+            chunk = Tensor([[tokens[-1]] + cand], dtype=chunk.dtype, device=chunk.device).realize()
+            buf = chunk if buf.device == chunk.device else Tensor([[tokens[-1]] + cand], dtype=buf.dtype, device=buf.device).realize()
+            if not greedy:
+              ds = [Tensor([[[d]]], dtype=dtypes.int32, device=q.device) for d, q in zip(cand, q_logits)]
+              Tensor.realize(*(q_logits := tuple((Tensor.arange(q.shape[-1], dtype=dtypes.int32).reshape(1, 1, -1) == d)
+                                                 .where(0.0, float("-inf")).cast(q.dtype).contiguous() for d, q in zip(ds, q_logits))))
         else: chunk, buf, q_logits = tok_last, tok_last.to(dev).realize(), ()  # the max_context boundary: one plain step (once per request)
         if trace_on: draft_ms = (time.perf_counter() - draft_t0) * 1000
 
@@ -2921,8 +2982,13 @@ class Transformer:
         if trace_on: state_assign_ms = (time.perf_counter() - assign_t0) * 1000
 
         # T4.149: (iteration counter, drafts, accepted drafts) of the batch about to be yielded -- serve.py reads it for usage.spec
-        self.spec_iter = (getattr(self, "spec_iter", (0, 0, 0))[0] + 1, k_eff, m)
-        if stats_on:
+        self.spec_iter = (getattr(self, "spec_iter", (0, 0, 0))[0] + 1, k_eff, m) + (("lookup",) if cand else ())
+        if cand:  # T4.152: a lookup iteration feeds neither SPEC_STATS nor AdaptiveK (k is the max for it)
+          if m == 0:
+            lk_backoff_until = len(tokens) + 1 + SPEC_LOOKUP_BACKOFF.value
+            if src == lk_last_zero: lk_banned.add(src)
+          lk_last_zero = src if m == 0 else -1
+        elif stats_on:
           accept_hist[m] = accept_hist.get(m, 0) + 1
           stats_iters += 1
           stats_drafted += k_eff
@@ -2937,7 +3003,7 @@ class Transformer:
                 f"state_assign_ms={state_assign_ms:.2f} total_ms={total_ms:.2f}")
 
         start_pos += m + 1
-        if adapt is not None: adapt.update(k_eff, m, start_pos)
+        if adapt is not None and not cand: adapt.update(k_eff, m, start_pos)
         # T4.132: the state is committed through accepted[:-1] BEFORE the first yield (VERIFY fed the drafts d0..d_{m-1};
         # accepted[-1] is the model's own prediction, not fed yet) and _cached_tokens says so at once -- not tokens[:-1] per
         # yield, which a caller stopping at a stop token inside this batch (serve.py's is_end) would read as "the state is

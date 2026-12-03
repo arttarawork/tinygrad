@@ -20,9 +20,15 @@ SPEC_TOKENS = getenv("SPEC_TOKENS", 3)
 # with the T4.142 32k draft head: k=3 vs k=2 is 82.9 vs 78.7 tok/s at 2k and 72.6 vs 66.8 at 20k, but 55.8 vs 59.8 at 131k (VERIFY(4)'s
 # attention grows with the fill and fewer drafts get accepted there). Read per call, so tests can patch them; warmup captures max(k).
 SPEC_TOKENS_SHORT, SPEC_SHORT_CONTEXT = getenv("SPEC_TOKENS_SHORT", 0), getenv("SPEC_SHORT_CONTEXT", 65536)
-def spec_note(stats:dict, phase:str, drafted:int, accepted:int) -> None:
+def spec_note(stats:dict, phase:str, drafted:int, accepted:int, kind:str|None=None) -> None:
   # T4.149: one speculative iteration into usage.spec -- totals, the accept-length histogram (slot j survived in every iteration with
   # accepted > j) and the same per output phase (the StreamRouter mode of the batch's first token: reasoning / content / tool)
+  # T4.152: a prompt-lookup iteration (kind "lookup", or "wide") counts into <kind>_iters / _drafted / _accepted instead, no histogram
+  if kind is not None:
+    for d in (stats, stats.setdefault("by_phase", {}).setdefault(phase, {})):
+      for key, v in (("iters", 1), ("drafted", drafted), ("accepted", accepted)): d[f"{kind}_{key}"] = d.get(f"{kind}_{key}", 0) + v
+    stats["by_phase"] = stats.pop("by_phase")
+    return
   for d in (stats, stats.setdefault("by_phase", {}).setdefault(phase, {})):
     d["iters"], d["drafted"], d["accepted"] = d.get("iters", 0) + 1, d.get("drafted", 0) + drafted, d.get("accepted", 0) + accepted
     h = d.setdefault("accept_len_hist", {})
@@ -616,7 +622,7 @@ class Handler(HTTPRequestHandler):
       while (next_id := next(it, None)) is not None:
         if use_spec and isinstance(si := getattr(model, "spec_iter", None), tuple) and si[0] != spec_seen:  # T4.149: new batch starts here
           spec_seen = si[0]
-          spec_note(spec_stats, router.mode, si[1], si[2])
+          spec_note(spec_stats, router.mode, si[1], si[2], si[3] if len(si) > 3 else None)
         if len(out) == 0:
           stderr_log(f"prefill:{(prompt_tokens-cache_start_pos)/((pt:=time.perf_counter())-st):4.0f} tok/s  {colored('--', 'BLACK')}  ")
           # T4.67: prefill for `ids` just completed (model._cached_tokens now covers exactly `ids` -- same
