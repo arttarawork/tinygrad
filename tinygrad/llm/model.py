@@ -36,6 +36,11 @@ GDN_CHUNK = ContextVar("GDN_CHUNK", 0)
 # kernel (nv_attn.py, gated on MAX_PREFILL_ROWS below) both stay linear in chunk width; gdn_chunk_for below gates that.
 # generate()/prefill_only() fall back to this whenever their own caller doesn't pass an explicit chunk_size.
 PREFILL_CHUNK = ContextVar("PREFILL_CHUNK", 32)
+# AG.15a: optional secondary short-chunk prefill JIT family for tail chunks (and wide partial-accept redos) with
+# 2 <= n_toks <= short_chunk (0 = disabled, byte-identical to pre-AG.15a; e.g. 32 on NV with PREFILL_CHUNK=128).
+# Automatically selects IMMA token_tile=32, 4x smaller prefill glue, and 4x finer nv_prefill_attention split-KV
+# with zero kernel edits, aliasing the larger prefill family's shared arena when warmed second under JIT_SHARED_ARENA=1.
+PREFILL_SHORT_CHUNK = ContextVar("PREFILL_SHORT_CHUNK", 0)
 # T5.5: prefill chunk width for IMAGE prompts. The image-prompt jit family is a second capture whose planned arena is the attention
 # score pipeline (2 x (B,H,T,Tk_max) fp32 after T5.6) -- it scales with the chunk width, and on the pooled qwen3.6-35B @192k every
 # extra prefill family costs ~0.78 GB of the 3090's headroom at width 32. 16 halves that for the few hundred visual tokens of a request.
@@ -2372,10 +2377,23 @@ class Transformer:
       model.nv_output_norm_weight = model.output_norm.weight.float().contiguous().realize()  # T4.125b: as prepare_nv_norms
     return model, kv
 
+  def _short_chunk(self, chunk_size:int, vision:VisionInput|None=None, presence_penalty:float=0.0) -> int:
+    """AG.15a: secondary short-chunk prefill width (0 = disabled). Requires 2 <= sc < chunk_size, text-only, no penalty,
+    and 16-alignment on NV so IMMA/WMMA always cover it without falling back to generic matmul."""
+    sc = PREFILL_SHORT_CHUNK.value
+    if sc < 2 or sc >= chunk_size or vision is not None or presence_penalty > 0: return 0
+    if nv_custom_kernels_supported(self.blk[0].device) and sc % 16 != 0: return 0
+    return sc
+
   def warmup(self, vision:bool=False, spec_k:int=3):
     # warm both the greedy and sampled jit pairs, so a request doesn't pay a mid-request capture for whichever it hits first
     for temperature in (0.0, 1.0):
       for _ in range(2): list(zip(range(2), self.generate([0], temperature=temperature)))
+    if self.mtp_head is None and self._short_chunk(self._spec_chunk(None)):
+      # AG.15a: warm full chunk_size before short_chunk so JIT_SHARED_ARENA aliases the larger arena (0 MB extra arena VRAM)
+      with Context(PREFILL_SHORT_CHUNK=0):
+        for _ in range(2): list(zip(range(1), self.generate([0, 0], temperature=0.0)))
+      for _ in range(2): list(zip(range(1), self.generate([0, 0], temperature=0.0)))
     # T4.66e: the above only ever calls generate() -- speculative_generate's own keys (VERIFY's and its spec_jit graphs; T4.132: its
     # prompt prefill replays generate()'s families just warmed above, no spec=True prefill family exists) were otherwise first captured at
     # REQUEST time (the T4.65 gap SPEC_PROFILE_NOTES.md/SPEC_FIXES_NOTES.md both flagged, recommended fix in
@@ -2394,9 +2412,14 @@ class Transformer:
       # T4.132: both temperatures, like generate()'s loop above -- the draft-chain families serve both, the accept family is per
       # (n, greedy) -- and every k_eff 1..spec_k (each its own chain/VERIFY/accept family; k_eff < k near max_context): each run's
       # first iteration is one full chain + VERIFY + accept, the second run captures them.
-      for temperature in (0.0, 1.0):
-        for kk in range(1, spec_k + 1):
-          for _ in range(2): list(zip(range(2), self.speculative_generate([0, 0], k=kk, temperature=temperature)))
+      # AG.15a: warm the full chunk_size prefill family FIRST (under PREFILL_SHORT_CHUNK=0) so JIT_SHARED_ARENA allocates the
+      # larger arena first and the secondary short-chunk prefill family below aliases it (0 MB extra arena VRAM).
+      with Context(PREFILL_SHORT_CHUNK=0):
+        for temperature in (0.0, 1.0):
+          for kk in range(1, spec_k + 1):
+            for _ in range(2): list(zip(range(2), self.speculative_generate([0, 0], k=kk, temperature=temperature)))
+      if self._short_chunk(self._spec_chunk(None)):
+        for _ in range(2): list(zip(range(1), self.speculative_generate([0, 0], k=1, temperature=0.0)))
       # T4.132: VERIFY is one concrete-width family per width 1..spec_k+1 (k_eff+1); width 1 (k_eff == 0, the max_context boundary)
       # isn't reached by the runs above -- drive every width directly, twice. spec_k is the server's SPEC_TOKENS (cli.py), clamped.
       v_sp = UOp.variable("start_pos", 0, self.max_context - 1)
@@ -2720,6 +2743,8 @@ class Transformer:
     if plan is not None:
       v_rope_start = UOp.variable("rope_start", 0, self.max_context-1)
       self._rope_delta = plan.delta
+    short_chunk = self._short_chunk(chunk_size, vision=vision, presence_penalty=presence_penalty) if plan is None else 0
+    v_toks_s = UOp.variable("toks", 1, short_chunk) if short_chunk else None
     # T2.5: a sampled token already chains device-side -- `out` feeds the next step's input directly (below),
     # no host round-trip needed for the compute itself. .item() was only ever needed for host bookkeeping/
     # streaming (tokens list, _cached_tokens, yield). So launch up to `drain_every` decode steps back-to-back
@@ -2732,7 +2757,8 @@ class Transformer:
     virtual_len = len(tokens)
     while virtual_len < self.max_context:
       n_toks = min(chunk_size, virtual_len - start_pos)
-      sp, nt = v_start_pos.bind(start_pos), v_toks.bind(n_toks)
+      vt = v_toks_s if (v_toks_s is not None and 2 <= n_toks <= short_chunk) else v_toks
+      sp, nt = v_start_pos.bind(start_pos), vt.bind(n_toks)
       inp = t[:, sp:sp+nt] if start_pos < prompt_len or out is None else out
       if plan is None: res = self(inp, sp, temp, presence_penalty=penalty)
       elif start_pos < prompt_len:
@@ -3063,7 +3089,10 @@ class Transformer:
     v_draft_pos = [UOp.variable(f"draft_pos_{i}", 0, self.max_context - 1) for i in range(k)]
     # T4.66l: the MTP block's own prefill width and slot Variables (see MTPHead.prefill): one precompiled trace serves every
     # prompt-chunk width 1..chunk_size. T4.132: mtp_pos is also the accept replay's rewrite slot (_accept_step, a concrete width).
+    short_chunk = self._short_chunk(chunk_size)
+    v_toks_s = UOp.variable("toks", 1, short_chunk) if short_chunk else None
     v_mtp_toks, v_mtp_pos = UOp.variable("mtp_toks", 1, chunk_size), UOp.variable("mtp_pos", 0, self.max_context - 1)
+    v_mtp_toks_s = UOp.variable("mtp_toks", 1, short_chunk) if short_chunk else None
     v_adopt = UOp.variable("spec_m", 0, GDN_DECODE_TOKENS - 2)  # T4.132: the accepted-draft count a partial accept adopts (_adopt_step)
 
     # --- prefill: generate()'s own chunking loop (same v_start_pos/v_toks vars, same zero-padded token buffer, same get_start_pos
@@ -3084,7 +3113,9 @@ class Transformer:
     h_last: Tensor|None = None
     while start_pos < prompt_len:
       n_toks = min(chunk_size, prompt_len - start_pos)
-      sp, nt = v_start_pos.bind(start_pos), v_toks.bind(n_toks)
+      use_short = v_toks_s is not None and 2 <= n_toks <= short_chunk
+      c_use, vt = (short_chunk, cast(UOp, v_toks_s)) if use_short else (chunk_size, v_toks)
+      sp, nt = v_start_pos.bind(start_pos), vt.bind(n_toks)
       tok_pf, hidden = cast(tuple[Tensor, Tensor], self(t[:, sp:sp + nt], sp, temp_pf))
       if start_pos + n_toks >= prompt_len:
         # T4.66h: index the last REAL position with the host-known `n_toks` (positive slice), never `-1:` -- a replayed family's
@@ -3096,8 +3127,9 @@ class Transformer:
       # chunk's replay of the same family overwrites `hidden` (same device queue).
       n_mtp = min(n_toks, prompt_len - 1 - start_pos)
       if n_mtp > 0:
-        # AG.8: pass the full chunk-wide hidden view so every tail width 1..chunk_size reuses one fresh_copy kernel
-        self.mtp_head.prefill(self, hidden[:, :chunk_size], tokens[start_pos + 1:start_pos + 1 + n_mtp], start_pos + 1, v_mtp_toks, v_mtp_pos)
+        # AG.8/AG.15a: pass the full chunk-wide hidden view so every tail width 1..c_use reuses one fresh_copy kernel
+        v_mt = cast(UOp, v_mtp_toks_s) if use_short else v_mtp_toks
+        self.mtp_head.prefill(self, hidden[:, :c_use], tokens[start_pos + 1:start_pos + 1 + n_mtp], start_pos + 1, v_mt, v_mtp_pos)
       start_pos += n_toks
     # get_start_pos always returns < prompt_len, so the loop above always runs >=1 time; the assert is only for mypy's narrowing.
     assert tok_last is not None and h_last is not None
@@ -3180,8 +3212,10 @@ class Transformer:
                 if m <= k:
                   self(Tensor([ids[:m + 1]], dtype="int32", device=dev).realize(), v_start_pos.bind(start_pos), None, spec=True)
                 else:
-                  redo = Tensor([ids[:m + 1] + [0] * (chunk_size - m - 1)], dtype="int32", device=dev).realize()
-                  self(redo[:, :v_toks.bind(m + 1)], v_start_pos.bind(start_pos), temp_pf)
+                  use_s = v_toks_s is not None and m + 1 <= short_chunk
+                  c_r, vt_r = (short_chunk, cast(UOp, v_toks_s)) if use_s else (chunk_size, v_toks)
+                  redo = Tensor([ids[:m + 1] + [0] * (c_r - m - 1)], dtype="int32", device=dev).realize()
+                  self(redo[:, :vt_r.bind(m + 1)], v_start_pos.bind(start_pos), temp_pf)
               self.spec_iter: tuple = (getattr(self, "spec_iter", (0, 0, 0))[0] + 1, w_try - 1, m, "wide")  # T4.149's counters, a wide batch
               if m == w_try - 1:
                 lk_conf, lk_conf_src = lk_conf + m, src
