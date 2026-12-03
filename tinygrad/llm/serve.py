@@ -566,6 +566,7 @@ class Handler(HTTPRequestHandler):
     out: list[int] = []
     finish_reason = "stop"
     st = pt = time.perf_counter()
+    prefill_ms: float|None = None
     dec = tok.stream_decoder()
     router = StreamRouter(reasoning)
     slog = StreamLog(p, f"{model_name} in:{cache_start_pos}+{len(ids)-cache_start_pos}{img_field}") if (p := os.environ.get("STREAM_LOG")) else None
@@ -624,7 +625,8 @@ class Handler(HTTPRequestHandler):
           spec_seen = si[0]
           spec_note(spec_stats, router.mode, si[1], si[2], si[3] if len(si) > 3 else None)
         if len(out) == 0:
-          stderr_log(f"prefill:{(prompt_tokens-cache_start_pos)/((pt:=time.perf_counter())-st):4.0f} tok/s  {colored('--', 'BLACK')}  ")
+          prefill_ms = ((pt := time.perf_counter()) - st) * 1e3
+          stderr_log(f"prefill:{(prompt_tokens-cache_start_pos)/(pt-st):4.0f} tok/s ({prefill_ms:.1f} ms)  {colored('--', 'BLACK')}  ")
           # T4.67: prefill for `ids` just completed (model._cached_tokens now covers exactly `ids` -- same
           # boundary generate()/speculative_generate() themselves just set) -- park it for a later session.
           # T4.96: `boundary` (this request didn't extend the live cache) pins it; a tool-loop step's snapshot is second tier.
@@ -693,9 +695,11 @@ class Handler(HTTPRequestHandler):
           turns.append(self.server.last)
       yield {"choices": [{"index":0, "delta":{},"finish_reason":finish_reason}], **tmpl}
       if include_usage:
+        details: dict[str, typing.Any] = {"cached_tokens": cached_tokens}
+        if prefill_ms is not None: details["prefill_ms"] = round(prefill_ms, 2)
         yield {"choices": [], "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": len(out),
                                         "total_tokens": prompt_tokens + len(out),
-                                        "prompt_tokens_details": {"cached_tokens": cached_tokens},
+                                        "prompt_tokens_details": details,
                                         **({"spec": spec_stats} if spec_stats else {})}, **tmpl}
       log_stats()
     except GeneratorExit:

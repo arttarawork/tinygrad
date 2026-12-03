@@ -79,6 +79,8 @@ class TestLLMServer(unittest.TestCase):
     self.assertEqual(last_chunk.usage.completion_tokens, 2)
     self.assertEqual(last_chunk.usage.total_tokens, 5)
     self.assertEqual(last_chunk.usage.prompt_tokens_details.cached_tokens, 2)
+    self.assertIsInstance(last_chunk.usage.prompt_tokens_details.prefill_ms, float)
+    self.assertGreaterEqual(last_chunk.usage.prompt_tokens_details.prefill_ms, 0.0)
 
   def test_multi_turn_conversation(self):
     stream = self.client.chat.completions.create(
@@ -152,6 +154,40 @@ class TestLLMServer(unittest.TestCase):
     self.assertIsNotNone(resp.usage.prompt_tokens)
     self.assertIsNotNone(resp.usage.completion_tokens)
     self.assertEqual(resp.usage.prompt_tokens_details.cached_tokens, 2)
+    self.assertIsInstance(resp.usage.prompt_tokens_details.prefill_ms, float)
+    self.assertGreaterEqual(resp.usage.prompt_tokens_details.prefill_ms, 0.0)
+
+  def test_prefill_ms_logged_and_in_usage(self):
+    clock = [10.0]
+    def timed_gen(tokens):
+      def _gen(ids, **kwargs):
+        clock[0] += 0.123456
+        for i, tok in enumerate(tokens):
+          if i > 0: clock[0] += 0.5  # decode time after first token must not leak into prefill_ms
+          yield tok
+      return _gen
+    for label, tokens, max_toks, expect_ms in (("normal", (300, 301, 999), None, 123.46),
+                                               ("max_tokens_1", (300, 301, 999), 1, 123.46),
+                                               ("immediate_eos", (999,), None, 123.46),
+                                               ("empty", (), None, None)):
+      with self.subTest(case=label):
+        clock[0] = 10.0
+        with patch.object(self.mock_model, "generate", side_effect=timed_gen(tokens)), \
+             patch.object(self.mock_model, "get_start_pos", return_value=1), \
+             patch("tinygrad.llm.serve.time.perf_counter", side_effect=lambda: clock[0]), \
+             patch("tinygrad.llm.serve.stderr_log") as log, \
+             patch("tinygrad.llm.serve.colored", side_effect=lambda text, color: text):
+          chunks = list(self.server.RequestHandlerClass.run_model(
+            Mock(server=self.server), [200, 201, 202], "test", include_usage=True, max_tokens=max_toks))
+        details = chunks[-1]["usage"]["prompt_tokens_details"]
+        self.assertEqual(details["cached_tokens"], 1)
+        logs = "".join(c.args[0] for c in log.call_args_list)
+        if expect_ms is None:
+          self.assertNotIn("prefill_ms", details)
+          self.assertNotIn("prefill:", logs)
+        else:
+          self.assertEqual(details["prefill_ms"], expect_ms)
+          self.assertIn("prefill:  16 tok/s (123.5 ms)", logs)
 
   def test_context_length_error(self):
     from openai import BadRequestError
@@ -493,7 +529,9 @@ class TestLLMServerThreaded(unittest.TestCase):
     self.assertEqual(order, [1, 2, 3])
     for i in (1, 2, 3):
       self.assertEqual(results[i][0], 200)
-      self.assertEqual(json.loads(results[i][1])["choices"][0]["message"]["content"], f"t{400 + i}")
+      body = json.loads(results[i][1])
+      self.assertEqual(body["choices"][0]["message"]["content"], f"t{400 + i}")
+      self.assertIsInstance(body["usage"]["prompt_tokens_details"]["prefill_ms"], float)
 
   def test_worker_exception_reaches_client_and_recovers(self):
     # Pre-stream exception (get_start_pos fails before first chunk) -> HTTP 500 for both non-streaming and streaming
