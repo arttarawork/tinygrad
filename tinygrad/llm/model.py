@@ -1749,7 +1749,8 @@ class MTPHead:
 
   def prefill(self, owner:Transformer, h:Tensor, tok_next:list[int], start_pos:int, v_toks:UOp, v_pos:UOp) -> None:
     """T4.66l: fill `block`'s KV cache for T consecutive MTP steps at once -- what draft() does for one step, minus
-    the head. h: (1,T,dim) the main model's pre-output_norm hidden at positions p..p+T-1; tok_next: the T tokens
+    the head. h: (1,T,dim) or (1,bound,dim) (AG.8: full-width chunk buffer, avoiding a distinct pad kernel per tail T)
+    holding the main model's pre-output_norm hidden at positions p..p+T-1 in rows 0..T-1; tok_next: the T tokens
     actually at positions p+1..p+T; start_pos = p+1, the cache slot of the first step (draft()'s own
     convention: the step whose inputs are (h_t, tok_{t+1}) lives in slot t+1 -- slot 0 is never written). This is the
     context the nextn block was trained to attend over; before T4.66l the prompt slots stayed all-zero (P zero keys
@@ -1757,16 +1758,18 @@ class MTPHead:
     realize it only for the K/V store it carries. T is symbolic (v_toks, bounded by the prefill chunk width; v_pos
     bounds the slot) so every width 1..bound replays ONE precompiled trace -- the same reason draft() takes a
     Variable start_pos (see there); the pad below is what gives the symbolic slice a concrete buffer to view.
-    h's shape must be concrete: callers slice a replayed key's frozen output with host-known widths (`[:, :n]`,
-    T4.66h/j) before passing it here. Both symbolic-width views are shrinks of CONTIGUOUS concrete buffers -- the
-    main prefill's own `tokens.contiguous()` pattern (Transformer.__call__): a pad folded straight into a
+    h's shape must be concrete: callers slice a replayed key's frozen output with host-known widths (`[:, :n]` or
+    `[:, :bound]`, T4.66h/j) before passing it here. Both symbolic-width views are shrinks of CONTIGUOUS concrete
+    buffers -- the main prefill's own `tokens.contiguous()` pattern (Transformer.__call__): a pad folded straight into a
     symbolic-range kernel is a gated load the range simplifier rejects (codegen/simplify.py mark_gated, `.val` on
-    the bound PARAM -- reproduced on the very first norm kernel), so h's pad is materialized by its own concrete
-    copy kernel first (one small kernel per distinct T) and the token row is built padded on the host."""
-    B, T, D = int(h.shape[0]), int(h.shape[1]), int(h.shape[2])
-    assert B == 1 and len(tok_next) == T, f"{B=} {len(tok_next)=} {T=}"
-    bound, dev = cast(int, v_toks.vmax), self.block.device
-    hs = fresh_copy(h.to(dev).float().pad_to((B, bound, D)))[:, :v_toks.bind(T)]
+    the bound PARAM -- reproduced on the very first norm kernel), so h is materialized into a concrete (1, bound, D)
+    buffer first (one shared copy kernel when h is already bound-wide; a pad+copy when h is T-wide) and the token row
+    is built padded on the host."""
+    B, h_len, D = int(h.shape[0]), int(h.shape[1]), int(h.shape[2])
+    T, bound, dev = len(tok_next), cast(int, v_toks.vmax), self.block.device
+    assert B == 1 and 1 <= T <= h_len <= bound and h_len in (T, bound), f"{B=} {h_len=} {T=} {bound=}"
+    h_full = h.to(dev).float() if h_len == bound else h.to(dev).float().pad_to((B, bound, D))
+    hs = fresh_copy(h_full)[:, :v_toks.bind(T)]
     ts = Tensor([tok_next + [0] * (bound - T)], dtype="int32", device=dev)[:, :v_toks.bind(T)]
     # T4.132: the block's precompiled trace was re-run in python on every call (the 27B's full-accept state_assign_ms, ~0.5 s on the
     # card); one TinyJit per `bound` replays it -- the two symbolic views above are its inputs (shrinks of realized buffers, the
@@ -2940,7 +2943,8 @@ class Transformer:
       # chunk's replay of the same family overwrites `hidden` (same device queue).
       n_mtp = min(n_toks, prompt_len - 1 - start_pos)
       if n_mtp > 0:
-        self.mtp_head.prefill(self, hidden[:, :n_mtp], tokens[start_pos + 1:start_pos + 1 + n_mtp], start_pos + 1, v_mtp_toks, v_mtp_pos)
+        # AG.8: pass the full chunk-wide hidden view so every tail width 1..chunk_size reuses one fresh_copy kernel
+        self.mtp_head.prefill(self, hidden[:, :chunk_size], tokens[start_pos + 1:start_pos + 1 + n_mtp], start_pos + 1, v_mtp_toks, v_mtp_pos)
       start_pos += n_toks
     # get_start_pos always returns < prompt_len, so the loop above always runs >=1 time; the assert is only for mypy's narrowing.
     assert tok_last is not None and h_last is not None

@@ -90,5 +90,44 @@ class TestStage0EndToEndParity(unittest.TestCase):
     self.assertEqual(got_gen, ref)
     self.assertEqual(got_spec, ref)
 
+  def test_mtp_prefill_full_width_matches_sliced_and_reuses_one_copy_kernel(self):
+    from tinygrad.codegen import to_program_cache
+    chunk = 8
+    m_full, m_ref = _tiny_model(1), _tiny_model(1)
+    v_t, v_p = UOp.variable("mtp_toks", 1, chunk), UOp.variable("mtp_pos", 0, TINY_CFG.max_context - 1)
+    h_buf = Tensor.randn(1, chunk, TINY_CFG.dim, device="CPU").realize()
+    # warm the single full-width copy + mtp_prefill TinyJit (call 0 eager + call 1 capture)
+    m_full.mtp_head.prefill(m_full, h_buf, [1], 1, v_t, v_p)
+    m_full.mtp_head.prefill(m_full, h_buf, [1, 2], 1, v_t, v_p)
+    m_ref.mtp_head.prefill(m_ref, h_buf[:, :1], [1], 1, v_t, v_p)
+    m_ref.mtp_head.prefill(m_ref, h_buf[:, :2], [1, 2], 1, v_t, v_p)
+    for T in (3, 5, 7, 8):
+      tok_next = [(i + 1) % TINY_CFG.vocab_size for i in range(T)]
+      before = len(to_program_cache)
+      m_full.mtp_head.prefill(m_full, h_buf, tok_next, 1, v_t, v_p)
+      # no new concrete pad+copy kernel compiled for any distinct tail width T
+      self.assertEqual(len(to_program_cache), before, f"new program compiled at tail width {T=}")
+      m_ref.mtp_head.prefill(m_ref, h_buf[:, :T], tok_next, 1, v_t, v_p)
+      ca = m_full.mtp_head.block.cache_kv[:, :, :, 1:1 + T, :].float().numpy()
+      cb = m_ref.mtp_head.block.cache_kv[:, :, :, 1:1 + T, :].float().numpy()
+      np.testing.assert_array_equal(ca, cb, err_msg=f"cache_kv mismatch at {T=}")
+
+  def test_speculative_generate_varied_tail_widths_jit0_and_jit1(self):
+    # exercises hidden[:, :chunk_size] across distinct tail widths under both JIT=1 (warmed) and JIT=0 (eager)
+    with Context(GDN_CHUNK=8):
+      m_jit = _tiny_model(2)
+      m_jit.warmup(spec_k=2)
+      for prompt in ([1, 2], [1, 2, 3, 4], [1, 2, 3, 4, 5, 6, 7], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]):
+        with self.subTest(prompt_len=len(prompt)):
+          got = [v for _, v in zip(range(5), m_jit.speculative_generate(list(prompt), k=2, chunk_size=8, temperature=0.0))]
+          with Context(JIT=0):
+            m_eager = _tiny_model(2)
+            ref = [v for _, v in zip(range(5), m_eager.speculative_generate(list(prompt), k=2, chunk_size=8, temperature=0.0))]
+          self.assertEqual(got, ref)
+          # MTP cache slots 1..len(prompt)-1 must match eager too
+          ca = m_jit.mtp_head.block.cache_kv[:, :, :, 1:len(prompt), :].float().numpy()
+          cb = m_eager.mtp_head.block.cache_kv[:, :, :, 1:len(prompt), :].float().numpy()
+          np.testing.assert_allclose(ca, cb, rtol=1e-4, atol=1e-5)
+
 if __name__ == "__main__":
   unittest.main()
