@@ -3100,7 +3100,7 @@ class Transformer:
           row = [tokens[-1]] + cand
           chunk = _lookup_row(lk_bufs, row, out_dev)
           buf = chunk if dev == out_dev else _lookup_row(lk_bufs, row, dev)
-          q_logits = ()
+          q_logits: tuple[Tensor, ...] = ()
         elif k_eff:
           pos = [v_draft_pos[i].bind(start_pos + i) for i in range(k_eff)]
           if "draft" in vars(self.mtp_head): Tensor.realize(*(drafted := self._draft_chain(h_last, tok_last, temp_t, *pos)))
