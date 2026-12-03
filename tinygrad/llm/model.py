@@ -2329,7 +2329,7 @@ class Transformer:
       # SPEC_LOOKUP_CONFIRM=0: a full accept, a partial one redone through VERIFY and one redone through the prefill family, per
       # temperature, each run twice, then an MTP iteration. The drafts are the model's own greedy continuation (a patched
       # _lookup_source), so the greedy runs really accept W-1 / 1 / spec_k+1 drafts.
-      if SPEC_LOOKUP.value and (W := min(SPEC_LOOKUP_W.value or (c := self._spec_chunk(None)), c)) >= 2:
+      if SPEC_LOOKUP.value and (W := min(SPEC_LOOKUP_W.value or self._spec_chunk(None), self._spec_chunk(None))) >= 2:
         ref = [0, 0] + [v for _, v in zip(range(W + 2), self.generate([0, 0], temperature=0.0))]
         vocab = self.output.out_features
         with Context(SPEC_LOOKUP_CONFIRM=0):
