@@ -1896,6 +1896,9 @@ def sample_logits(logits:Tensor, temperature:Tensor, min_p:float=0.0) -> Tensor:
 # On the pooled map the METAL share IS host memory already, so keep STATE_CACHE_MB modest (2048) there too --
 # only an all-on-card layout (every block on one discrete GPU) has host RAM to spare for a much bigger cap.
 STATE_CACHE_DEVICE = getenv("STATE_CACHE_DEVICE", "")
+# AG.12: capture snapshot_gdn()'s on-device GDN clones as a single TinyJit into a reusable staging pool (~150 MB at 27B),
+# avoiding ~64 ms of per-request eager scheduling between prefill and the first token; set 0 to fall back to eager clones.
+SNAPSHOT_GDN_JIT = ContextVar("SNAPSHOT_GDN_JIT", 1)
 
 class Transformer:
   def __init__(self, config:TransformerConfig, device_map:str|dict[int|str,str]|None=None):
@@ -1967,6 +1970,7 @@ class Transformer:
     # the prompt's MTP cache fill (MTPHead.prefill) -- kept apart from self.jit, whose keys are Transformer.__call__'s families
     self.spec_jit: dict[tuple, Callable[..., Tensor|tuple[Tensor, ...]|None]] = {}
     self.spec_slots = 0  # T4.132: GatedDeltaNetBlock.spec_track's slot count, see _spec_track_slots
+    self._gdn_stage_busy: bool = False  # AG.12: guards ("snapshot_gdn",) reusable output pool against overlapping callers
 
   def forward(self, tokens:Tensor, start_pos:int|UOp, temperature:Tensor|None, spec:bool=False, rope_start:int|UOp|None=None,
               vis_e:Tensor|None=None, vis_m:Tensor|None=None, vis_pos:Tensor|None=None,
@@ -2378,6 +2382,10 @@ class Transformer:
       # attend to) is unchanged.
       for attr in ("cache_kv", "cache_k"):
         if hasattr(self.mtp_head.block, attr): (c:=getattr(self.mtp_head.block, attr)).assign(Tensor.zeros_like(c)).realize()
+    if self.has_recurrent_block and SNAPSHOT_GDN_JIT.value:
+      # AG.12: capture the GDN staging graph during warmup so the first real request does not pay capture
+      assert not self._gdn_stage_busy, "warmup: snapshot_gdn staging pool is in use"
+      for _ in range(2): self._spec_replay(("snapshot_gdn",), self._snapshot_gdn_step)
     if vision:
       # T5.3: the image-prompt family too (chunked prefill with the side inputs, then decode with rope_start) -- a 2-chunk dummy prompt
       # carrying one 4-token span (grid (1, 4, 4) merges to 2x2), so the first real image request replays instead of capturing
@@ -2440,12 +2448,34 @@ class Transformer:
     if (mtp := [snap[key] for key in ("mtp_cache_kv", "mtp_cache_kv_scale") if key in snap]): Tensor.realize(*mtp)
     return snap
 
+  def _snapshot_gdn_step(self) -> tuple[Tensor, ...]:
+    """AG.12: copy every GDN block's conv/recurrent state into the captured ("snapshot_gdn",) reusable output pool."""
+    return tuple(x for b in self.blk if isinstance(b, GatedDeltaNetBlock) for x in (b.conv_state.clone(), b.recurrent_state.clone()))
+
+  def release_staged_snapshot(self, staged:dict) -> None:
+    """AG.12: drop staged GDN dict references and mark the reusable ("snapshot_gdn",) pool free (idempotent)."""
+    if isinstance(gdn := staged.get("gdn"), dict): gdn.clear()
+    if staged.pop("_pooled", False): self._gdn_stage_busy = False
+
   def snapshot_gdn(self) -> dict:
-    """AG.7 (STATE_CACHE_DEFER): stage mutable boundary state (every GDN block's conv/recurrent state, plus boundary
-    tokens/pos/rope_delta) on each block's own live device (~150 MB on NV, fast). Attention/MLA/MTP KV slices [0:pos]
-    are append-only during generation and are copied to STATE_CACHE_DEVICE after the reply finishes by finish_snapshot()."""
+    """AG.7/AG.12 (STATE_CACHE_DEFER): stage mutable boundary state (every GDN block's conv/recurrent state, plus boundary
+    tokens/pos/rope_delta) on each block's own live device (~150 MB on NV). Under SNAPSHOT_GDN_JIT=1 (default) the clones
+    replay a captured TinyJit into a single reusable staging pool guarded by _gdn_stage_busy; finish_snapshot() or
+    release_staged_snapshot() must run before the next snapshot_gdn(). Attention/MLA/MTP KV slices [0:pos] are append-only
+    during generation and are copied to STATE_CACHE_DEVICE after the reply finishes by finish_snapshot()."""
     pos = len(self._cached_tokens)
-    gdn: dict[int, dict[str, Tensor]] = {}
+    gdn: dict[int, dict[str, Tensor]]
+    if self.has_recurrent_block and SNAPSHOT_GDN_JIT.value:
+      assert not self._gdn_stage_busy, "snapshot_gdn: staging pool is already in use"
+      try: vals = cast(tuple[Tensor, ...], self._spec_replay(("snapshot_gdn",), self._snapshot_gdn_step))
+      except MemoryError:
+        self.spec_jit.pop(("snapshot_gdn",), None)
+        raise
+      gdn_idxs = [i for i, b in enumerate(self.blk) if isinstance(b, GatedDeltaNetBlock)]
+      gdn = {i: {"conv_state": vals[2*k], "recurrent_state": vals[2*k+1]} for k, i in enumerate(gdn_idxs)}
+      self._gdn_stage_busy = True
+      return {"tokens": list(self._cached_tokens), "pos": pos, "rope_delta": self._rope_delta, "gdn": gdn, "_pooled": True}
+    gdn = {}
     for i, b in enumerate(self.blk):
       if isinstance(b, GatedDeltaNetBlock):
         gdn[i] = {"conv_state": b.conv_state.clone(), "recurrent_state": b.recurrent_state.clone()}
@@ -2453,30 +2483,35 @@ class Transformer:
     return {"tokens": list(self._cached_tokens), "pos": pos, "rope_delta": self._rope_delta, "gdn": gdn}
 
   def finish_snapshot(self, staged:dict) -> dict:
-    """AG.7: complete a staged snapshot_gdn() after generation finishes -- move staged GDN states to STATE_CACHE_DEVICE
-    and copy the still-immutable [0:pos] KV/scale slices (main + MTP) per block (T4.112), using boundary tokens/pos/rope_delta."""
+    """AG.7/AG.12: complete a staged snapshot_gdn() after generation finishes -- move staged GDN states to STATE_CACHE_DEVICE
+    (cloning out of the reusable staging pool even when STATE_CACHE_DEVICE is unset) and copy the still-immutable [0:pos]
+    KV/scale slices (main + MTP) per block (T4.112), using boundary tokens/pos/rope_delta."""
     pos: int = staged["pos"]
     dev = STATE_CACHE_DEVICE or None
+    pooled = bool(staged.get("_pooled"))
     gdn: dict[int, dict[str, Tensor]] = staged["gdn"]
     blocks: list[dict] = []
-    for i, b in enumerate(self.blk):
-      if isinstance(b, GatedDeltaNetBlock):
-        src = gdn.pop(i)
-        bs: dict = {"conv_state": src["conv_state"].clone(dev), "recurrent_state": src["recurrent_state"].clone(dev)} if dev else src
-      elif isinstance(b, MLATransformerBlock): bs = {"cache_k": b.cache_k[:, :, :pos, :].clone(dev)}
-      elif isinstance(b, TransformerBlock):
-        bs = {"cache_kv": b.cache_kv[:, :, :, :pos, :].clone(dev)}
-        if hasattr(b, "cache_kv_scale"): bs["cache_kv_scale"] = b.cache_kv_scale[:, :, :, :pos, :].clone(dev)
-      else: raise TypeError(f"finish_snapshot: unhandled block type {type(b).__name__}")
-      Tensor.realize(*bs.values())
-      blocks.append(bs)
-    snap: dict = {"tokens": staged["tokens"], "pos": pos, "blocks": blocks, "rope_delta": staged["rope_delta"]}
-    if self.mtp_head is not None and isinstance(self.mtp_head.block, TransformerBlock) and hasattr(self.mtp_head.block, "cache_kv"):
-      snap["mtp_cache_kv"] = self.mtp_head.block.cache_kv[:, :, :, :pos, :].clone(dev)
-      if hasattr(self.mtp_head.block, "cache_kv_scale"):
-        snap["mtp_cache_kv_scale"] = self.mtp_head.block.cache_kv_scale[:, :, :, :pos, :].clone(dev)
-      Tensor.realize(*(snap[k] for k in ("mtp_cache_kv", "mtp_cache_kv_scale") if k in snap))
-    return snap
+    try:
+      for i, b in enumerate(self.blk):
+        bs: dict[str, Tensor]
+        if isinstance(b, GatedDeltaNetBlock):
+          src = gdn.pop(i)
+          bs = {"conv_state": src["conv_state"].clone(dev), "recurrent_state": src["recurrent_state"].clone(dev)} if (dev or pooled) else src
+        elif isinstance(b, MLATransformerBlock): bs = {"cache_k": b.cache_k[:, :, :pos, :].clone(dev)}
+        elif isinstance(b, TransformerBlock):
+          bs = {"cache_kv": b.cache_kv[:, :, :, :pos, :].clone(dev)}
+          if hasattr(b, "cache_kv_scale"): bs["cache_kv_scale"] = b.cache_kv_scale[:, :, :, :pos, :].clone(dev)
+        else: raise TypeError(f"finish_snapshot: unhandled block type {type(b).__name__}")
+        Tensor.realize(*bs.values())
+        blocks.append(bs)
+      snap: dict = {"tokens": staged["tokens"], "pos": pos, "blocks": blocks, "rope_delta": staged["rope_delta"]}
+      if self.mtp_head is not None and isinstance(self.mtp_head.block, TransformerBlock) and hasattr(self.mtp_head.block, "cache_kv"):
+        snap["mtp_cache_kv"] = self.mtp_head.block.cache_kv[:, :, :, :pos, :].clone(dev)
+        if hasattr(self.mtp_head.block, "cache_kv_scale"):
+          snap["mtp_cache_kv_scale"] = self.mtp_head.block.cache_kv_scale[:, :, :, :pos, :].clone(dev)
+        Tensor.realize(*(snap[k] for k in ("mtp_cache_kv", "mtp_cache_kv_scale") if k in snap))
+      return snap
+    finally: self.release_staged_snapshot(staged)
 
   def restore_state(self, snap:dict) -> None:
     """Inverse of snapshot_state: writes every cloned buffer back into this model's LIVE (preallocated) caches

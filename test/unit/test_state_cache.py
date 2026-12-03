@@ -92,6 +92,44 @@ class TestSnapshotRestoreRoundTrip(unittest.TestCase):
     got = [v for _, v in zip(range(6), model.generate(list(full), temperature=0.0))]
     self.assertEqual(got, _cold(model, full, 6))
 
+  def test_deferred_snapshot_gdn_jit_no_state_cache_device_no_aliasing(self):
+    # AG.12: with STATE_CACHE_DEVICE="" and SNAPSHOT_GDN_JIT=1, finish_snapshot() must clone GDN tensors out
+    # of the reusable staging pool so a subsequent snapshot_gdn() cannot overwrite an already-stored snapshot.
+    import numpy as np
+    import tinygrad.llm.model as model_mod
+    from tinygrad.helpers import Context
+    model = _tiny_model(GDN_CFG, seed=19)
+    conv_a, conv_a_full = [1, 2, 3], [1, 2, 3, 4, 5]
+    conv_b, conv_b_full = [7, 8, 9, 10], [7, 8, 9, 10, 11]
+    with Context(SNAPSHOT_GDN_JIT=1), patch.object(model_mod, "STATE_CACHE_DEVICE", ""):
+      gen_a = model.generate(list(conv_a), temperature=0.0)
+      next(gen_a)
+      snap_a_ref = model.snapshot_state()
+      staged_a = model.snapshot_gdn()
+      for _ in range(3): next(gen_a)
+      snap_a = model.finish_snapshot(staged_a)
+      gen_a.close()
+      # Second conversation stages into the SAME reusable pool, mutates live state, and finishes
+      gen_b = model.generate(list(conv_b), temperature=0.0)
+      next(gen_b)
+      snap_b_ref = model.snapshot_state()
+      staged_b = model.snapshot_gdn()
+      for _ in range(3): next(gen_b)
+      snap_b = model.finish_snapshot(staged_b)
+      gen_b.close()
+    # First snapshot must still hold conversation A's exact values (uncorrupted by conversation B's stage)
+    for bs_a, bs_ref in zip(snap_a["blocks"], snap_a_ref["blocks"]):
+      for k in bs_a: np.testing.assert_array_equal(bs_a[k].numpy(), bs_ref[k].numpy())
+    for bs_b, bs_ref in zip(snap_b["blocks"], snap_b_ref["blocks"]):
+      for k in bs_b: np.testing.assert_array_equal(bs_b[k].numpy(), bs_ref[k].numpy())
+    self.assertIsNot(snap_a["blocks"][0]["conv_state"].uop.buffer, snap_b["blocks"][0]["conv_state"].uop.buffer)
+    # Interleaved restores of both conversations match cold runs token-for-token
+    _prime(model, [15, 15, 15])
+    model.restore_state(snap_a)
+    self.assertEqual([v for _, v in zip(range(6), model.generate(list(conv_a_full), temperature=0.0))], _cold(model, conv_a_full, 6))
+    model.restore_state(snap_b)
+    self.assertEqual([v for _, v in zip(range(6), model.generate(list(conv_b_full), temperature=0.0))], _cold(model, conv_b_full, 6))
+
   def _longer_prompt_after_restore(self, cfg:TransformerConfig):
     # a bigger extension than the round-trip test above -- proves the TAIL prefill (not just a trivial
     # 1-2 token continuation) reconstructs the true state, not just something close enough to look right.
@@ -172,6 +210,93 @@ class TestSnapshotNbytes(unittest.TestCase):
     with patch.object(model_mod, "STATE_CACHE_DEVICE", "CPU:1"):
       remote = snapshot_nbytes(model.snapshot_state())
     self.assertEqual(local, remote)
+
+class TestSnapshotGdnJit(unittest.TestCase):
+  def test_warmup_captures_and_warm_snapshot_gdn_has_zero_eager_launches(self):
+    # AG.12: warmup() captures ("snapshot_gdn",), leaves pool free, and a warm snapshot_gdn() runs only the JIT
+    # with zero eager run_linear calls and zero _apply_map_to_tensors live-graph walks.
+    import tinygrad.tensor as tensor_mod
+    import tinygrad.engine.jit as jit_mod
+    from tinygrad.helpers import Context
+    model = _tiny_model(GDN_CFG, seed=23)
+    with Context(SNAPSHOT_GDN_JIT=1):
+      model.warmup()
+      self.assertIn(("snapshot_gdn",), model.spec_jit)
+      self.assertFalse(model._gdn_stage_busy)
+      _prime(model, [1, 2, 3])
+      orig_apply, orig_eager, orig_jit = tensor_mod._apply_map_to_tensors, tensor_mod.run_linear, jit_mod.run_linear
+      walks, eager_runs, jit_runs = [0], [0], [0]
+      def counted_apply(*a, **kw):
+        walks[0] += 1
+        return orig_apply(*a, **kw)
+      def counted_eager(*a, **kw):
+        eager_runs[0] += 1
+        return orig_eager(*a, **kw)
+      def counted_jit(*a, **kw):
+        jit_runs[0] += 1
+        return orig_jit(*a, **kw)
+      tensor_mod._apply_map_to_tensors, tensor_mod.run_linear, jit_mod.run_linear = counted_apply, counted_eager, counted_jit
+      try: staged = model.snapshot_gdn()
+      finally: tensor_mod._apply_map_to_tensors, tensor_mod.run_linear, jit_mod.run_linear = orig_apply, orig_eager, orig_jit
+      self.assertEqual(walks[0], 0)
+      self.assertEqual(eager_runs[0], 0)
+      self.assertEqual(jit_runs[0], 1)
+      self.assertTrue(model._gdn_stage_busy)
+      model.release_staged_snapshot(staged)
+      self.assertFalse(model._gdn_stage_busy)
+
+  def test_pool_busy_guard_prevents_overlap_and_releases_on_error(self):
+    # AG.12: overlapping snapshot_gdn() calls raise before overwriting the pool; release_staged_snapshot()
+    # (idempotent) and finish_snapshot() error paths always clear the busy flag so later requests recover.
+    import numpy as np
+    from tinygrad.helpers import Context
+    model = _tiny_model(GDN_CFG, seed=29)
+    with Context(SNAPSHOT_GDN_JIT=1):
+      _prime(model, [1, 2, 3])
+      staged1 = model.snapshot_gdn()
+      conv1 = staged1["gdn"][0]["conv_state"].numpy().copy()
+      _prime(model, [9, 9, 9])
+      with self.assertRaises(AssertionError): model.snapshot_gdn()
+      # The failed overlapping call must not have clobbered staged1's pooled buffers
+      np.testing.assert_array_equal(staged1["gdn"][0]["conv_state"].numpy(), conv1)
+      model.release_staged_snapshot(staged1)
+      model.release_staged_snapshot(staged1)  # idempotent
+      self.assertFalse(model._gdn_stage_busy)
+      staged2 = model.snapshot_gdn()
+      # Simulated MemoryError inside finish_snapshot must still release _gdn_stage_busy
+      with patch.object(Tensor, "clone", side_effect=MemoryError("oom")):
+        with self.assertRaises(MemoryError): model.finish_snapshot(staged2)
+      self.assertFalse(model._gdn_stage_busy)
+      staged3 = model.snapshot_gdn()
+      model.release_staged_snapshot(staged3)
+
+  def test_snapshot_gdn_jit_off_fallback_and_attention_only(self):
+    # AG.12: SNAPSHOT_GDN_JIT=0 skips warmup capture and falls back to independent eager clones;
+    # attention-only models (no GDN blocks) skip the JIT cleanly under SNAPSHOT_GDN_JIT=1.
+    import numpy as np
+    from tinygrad.helpers import Context
+    model = _tiny_model(GDN_CFG, seed=31)
+    with Context(SNAPSHOT_GDN_JIT=0):
+      model.warmup()
+      self.assertNotIn(("snapshot_gdn",), model.spec_jit)
+      _prime(model, [1, 2, 3])
+      ref = model.snapshot_state()
+      s1 = model.snapshot_gdn()
+      _prime(model, [4, 5, 6])
+      s2 = model.snapshot_gdn()  # eager fallback allocates fresh buffers: no busy assert
+      self.assertFalse(model._gdn_stage_busy)
+      np.testing.assert_array_equal(s1["gdn"][0]["conv_state"].numpy(), ref["blocks"][0]["conv_state"].numpy())
+      self.assertIsNot(s1["gdn"][0]["conv_state"].uop.buffer, s2["gdn"][0]["conv_state"].uop.buffer)
+    attn = _tiny_model(ATTN_CFG, seed=37)
+    with Context(SNAPSHOT_GDN_JIT=1):
+      attn.warmup()
+      self.assertNotIn(("snapshot_gdn",), attn.spec_jit)
+      _prime(attn, [1, 2, 3])
+      staged = attn.snapshot_gdn()
+      self.assertEqual(staged["gdn"], {})
+      self.assertFalse(attn._gdn_stage_busy)
+      snap = attn.finish_snapshot(staged)
+      self.assertEqual(snap["tokens"], [1, 2, 3])
 
 if __name__ == '__main__':
   unittest.main()

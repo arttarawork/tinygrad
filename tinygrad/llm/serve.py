@@ -967,6 +967,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
       if pinned + est > cap:
         stderr_log(f"{colored(f'state cache: skip {len(ids)}-token snapshot (boundary pinned)', 'yellow')}  {colored('--', 'BLACK')}  ")
         return
+    assert self._pending_snapshot is None, "stage_snapshot: previous deferred snapshot was not committed"
     try: staged = self.model.snapshot_gdn()
     except MemoryError as e:
       stderr_log(f"{colored(f'state cache: deferred stage dropped ({str(e)[:50]})', 'yellow')}  {colored('--', 'BLACK')}  ")
@@ -974,13 +975,14 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
     self._pending_snapshot = (list(ids), boundary, staged)
 
   def commit_pending_snapshot(self) -> None:
-    """AG.7: complete and store any pending deferred snapshot before the next request can touch live caches."""
+    """AG.7/AG.12: complete and store any pending deferred snapshot before the next request can touch live caches."""
     pending, self._pending_snapshot = self._pending_snapshot, None
     if pending is None: return
     ids, boundary, staged = pending
     t_snap = time.perf_counter()
     try: self.store_snapshot(ids, boundary=boundary, _staged=staged)
     finally:
+      if hasattr(self.model, "release_staged_snapshot"): self.model.release_staged_snapshot(staged)
       if isinstance(gdn := staged.get("gdn"), dict): gdn.clear()
     if (t_snap := time.perf_counter() - t_snap) > 0.5: stderr_log(f"snap_defer:{t_snap:5.1f}s\n")
 

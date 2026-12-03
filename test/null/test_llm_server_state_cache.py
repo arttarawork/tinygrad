@@ -254,5 +254,37 @@ class TestLLMServerDeferredStateCache(unittest.TestCase):
       self.assertEqual(staged_seen[0]["gdn"], {})
     finally: srv2.server_close()
 
+  def test_defer_skipped_commit_still_releases_staged_pool(self):
+    # AG.12: if store_snapshot returns early (e.g., duplicate key or cap skip) without calling finish_snapshot,
+    # commit_pending_snapshot's finally must still release the staged pool so the next request never trips busy.
+    from tinygrad.helpers import Context
+    srv, mock_model, fake = self._make_server()
+    try:
+      busy = [False]
+      def stage_pooled():
+        assert not busy[0], "pool busy"
+        busy[0] = True
+        return {"tokens": [1, 2, 3], "pos": 3, "rope_delta": 0, "gdn_val": 0, "_pooled": True,
+                "gdn": {0: {"conv_state": Tensor.zeros(1).contiguous().realize()}}}
+      def release_pooled(staged:dict):
+        if isinstance(g := staged.get("gdn"), dict): g.clear()
+        if staged.pop("_pooled", False): busy[0] = False
+      mock_model.snapshot_gdn.side_effect = stage_pooled
+      mock_model.release_staged_snapshot = Mock(side_effect=release_pooled)
+      with Context(STATE_CACHE_DEFER=1):
+        srv.stage_snapshot([1, 2, 3], boundary=True)
+        self.assertTrue(busy[0])
+        # Pre-populate the same key so store_snapshot skips finish_snapshot entirely
+        srv.snapshots[(1, 2, 3)] = {"tokens": [1, 2, 3], "blocks": [{"cache_kv": Tensor.zeros(1).contiguous().realize()}]}
+        srv.commit_pending_snapshot()
+        mock_model.finish_snapshot.assert_not_called()
+        self.assertFalse(busy[0])
+        # Next request can stage cleanly without tripping the busy assert
+        srv.stage_snapshot([4, 5, 6], boundary=True)
+        self.assertTrue(busy[0])
+        srv.commit_pending_snapshot()
+        self.assertFalse(busy[0])
+    finally: srv.server_close()
+
 if __name__ == '__main__':
   unittest.main()
