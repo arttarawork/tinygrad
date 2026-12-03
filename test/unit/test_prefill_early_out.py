@@ -606,9 +606,12 @@ class TestGqaAttnEarlyOut(unittest.TestCase):
     x = Tensor.randn(1, chunk, dim).realize()
     v_toks, v_sp = UOp.variable("toks", 1, chunk), UOp.variable("start_pos", 0, cfg.max_context - 1)
     xin, sp = x[:, :v_toks.bind(24)], v_sp.bind(256)
+    from tinygrad.helpers import getenv
+    getenv.cache_clear()  # getenv is lru_cached: an earlier test in this process may have read KV_INT4 as 0
     with mock.patch.dict("os.environ", {"KV_INT4": "1"}):
       blk._init_state(xin)
       Tensor.realize(blk.cache_kv, blk.cache_kv_scale, blk.freqs_cis)
+    getenv.cache_clear()
     with nv_gates_open(), mock.patch.object(model, "nv_decode_attention_ok", lambda *a: True), \
          Context(NV_CUSTOM_ATTN=1, NV_ATTN_WMMA=1, NV_ATTN_GQA=1, NV_ATTN_GQA_INT8=1, NV_PREFILL_EARLY_OUT=5):
       linear, _ = blk(xin, sp).linear_with_vars()
