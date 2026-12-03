@@ -2,7 +2,7 @@ import random, unittest
 import numpy as np
 from tinygrad import Tensor
 from tinygrad.helpers import Context
-from tinygrad.llm.model import LookupIndex, lookup_draft, spec_accept_tensor, lookup_accept_tensor
+from tinygrad.llm.model import LookupIndex, index_lookup_view, lookup_draft, spec_accept_tensor, lookup_accept_tensor
 from test.unit.test_spec_decode import _load_gdn_varied, VARIED_PROMPT
 
 # T4.152: prompt lookup (SPEC_LOOKUP) in speculative_generate. Models: test_spec_decode.py's _load_gdn_varied (GDN + attention blocks,
@@ -628,6 +628,65 @@ class TestLookupShadow(unittest.TestCase):
         self.assertEqual(got_on, ref[:40])
         wide = [(si[1], si[2]) for si in iters if si[3:] == ("wide",)]
         self.assertTrue(any(d == 7 and m == 7 for d, m in wide), f"expected escalated W=8 full accept from shadow view, got {iters}")
+
+  def test_main_fast_path_pref_src_continuity_and_toggle(self):
+    # AG.14b: pref_src exact-offset continuity works on the main-only fast path (empty pviews/fviews) too, staying locked
+    # onto the active copy offset across repeated n-grams, and can be toggled off via SPEC_LOOKUP_PREF=0.
+    prompt = [1, 2, 3, 10, 11, 12, 50, 51, 52, 10, 11, 12, 99, 98]
+    lk = LookupIndex(3)
+    toks = prompt + [1, 2, 3]
+    ja, ca = lk.draft(toks, 4)
+    sa = len(toks) - ja
+    self.assertEqual((ja, ca), (3, [10, 11, 12, 50]))
+    toks.extend([10, 11, 12])
+    # With pref_src unset (-1): last-occurrence lookup jumps to j=12 -> [99, 98, 1]
+    jb_off, cb_off = lk.draft(toks, 3)
+    self.assertEqual((jb_off, cb_off), (12, [99, 98, 1]))
+    # With pref_src = sa: stays locked at j=6 -> [50, 51, 52]
+    lk.pref_src = sa
+    jb_on, cb_on = lk.draft(toks, 3)
+    self.assertEqual((len(toks) - jb_on, cb_on), (sa, [50, 51, 52]))
+
+    # End-to-end speculative_generate: (a) main-only path (SPEC_LOOKUP_SHADOW=0) under SPEC_LOOKUP_PREF=0/1 stays greedy-identical;
+    # (b) with a decoy repeat of a 2-gram at the end of a view, SPEC_LOOKUP_PREF=1 stays locked past the decoy while =0 jumps to it.
+    short_prompt = list(VARIED_PROMPT) + [20, 21] + list(VARIED_PROMPT)
+    ref_short = _ref(short_prompt, 24)
+    for pref_flag in (0, 1):
+      with self.subTest(main_pref=pref_flag):
+        got, _, _ = _lookup_run(short_prompt, 24, SPEC_LOOKUP_NGRAM=2, SPEC_LOOKUP_PREF=pref_flag,
+                                SPEC_LOOKUP_CONFIRM=6, SPEC_LOOKUP_W=4, GDN_CHUNK=8)
+        self.assertEqual(got, ref_short)
+
+    ref = _ref(VARIED_PROMPT, 36)
+    # Put decoy copies of EVERY 2-gram in ref[6:18] at the end of the view so last-occurrence lookup breaks mid-run when PREF=0
+    decoy_view = list(ref[:36]) + [x for i in range(6, 18, 2) for x in (ref[i], ref[i + 1], 499, 498)]
+    wacc = {}
+    for pref_flag in (0, 1):
+      with self.subTest(decoy_pref=pref_flag):
+        model = _load_gdn_varied()
+        iters = []
+        with Context(SPEC_LOOKUP=1, SPEC_LOOKUP_SHADOW=1, SPEC_LOOKUP_PREF=pref_flag, SPEC_LOOKUP_NGRAM=2,
+                     SPEC_LOOKUP_CONFIRM=4, SPEC_LOOKUP_W=4, SPEC_LOOKUP_BACKOFF=0, GDN_CHUNK=8):
+          gen = model.speculative_generate(list(VARIED_PROMPT), k=3, temperature=0.0, lookup_views=([decoy_view], []))
+          got = []
+          for _ in range(32):
+            got.append(next(gen))
+            if (si := getattr(model, "spec_iter", None)) is not None and (not iters or iters[-1] is not si): iters.append(si)
+          gen.close()
+        self.assertEqual(got, ref[:32])
+        wacc[pref_flag] = sum(si[2] for si in iters if si[3:] == ("wide",))
+    self.assertGreater(wacc[1], wacc[0], f"expected SPEC_LOOKUP_PREF=1 to keep wide run past decoys: {wacc}")
+
+  def test_preindexed_view_reused_directly(self):
+    # AG.14b: LookupIndex reuses pre-built IndexedView = (ids, ends) without rebuilding the n-gram dict.
+    ids = [10, 11, 12, 77, 78, 79]
+    iv = index_lookup_view(ids, 3)
+    lk = LookupIndex(3, prompt_len=4, priority_views=[iv])
+    self.assertIs(lk.pviews[0][0], ids)
+    self.assertIs(lk.pviews[0][1], iv[1])
+    j, cand = lk.draft([1, 2, 3, 4, 10, 11, 12], 3)
+    self.assertLess(7 - j, -1)
+    self.assertEqual(cand, [77, 78, 79])
 
 if __name__ == "__main__":
   unittest.main()

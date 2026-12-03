@@ -314,21 +314,37 @@ SPEC_LOOKUP_BAN_COOLDOWN = ContextVar("SPEC_LOOKUP_BAN_COOLDOWN", 0)
 # Lets callers (serve.py) supply alternate tokenizations of prompt text (e.g. unescaped/de-guttered JSON tool outputs, or
 # JSON-escaped user prompts) without coupling model.py to any tool format. Built lazily after token 0 (0 ms TTFT).
 SPEC_LOOKUP_SHADOW = ContextVar("SPEC_LOOKUP_SHADOW", 0)
+# AG.14b: keep active lookup copy runs locked onto their exact continuation offset (`pref_src`) across repeated n-grams on both
+# main and shadow views (1 = default on; 0 = fall back to last-occurrence dict lookup on every step for A/B gating).
+SPEC_LOOKUP_PREF = ContextVar("SPEC_LOOKUP_PREF", 1)
+
+IndexedView = tuple[list[int], dict[tuple[int, ...], int]]
+LookupView = list[int] | IndexedView
+
+def index_lookup_view(tokens:list[int], ngram:int) -> IndexedView:
+  """AG.14b: pre-build an immutable (tokens, ngram -> last end index) shadow view for LookupIndex reuse across turns."""
+  return tokens, {tuple(tokens[i - ngram:i]): i for i in range(ngram, len(tokens))}
+
+def _norm_lookup_views(views:Sequence[LookupView], ngram:int) -> list[IndexedView]:
+  out: list[IndexedView] = []
+  for item in views:
+    if isinstance(item, tuple):
+      if len(item[0]) > ngram: out.append(item)
+    elif len(item) > ngram: out.append(index_lookup_view(item, ngram))
+  return out
 
 class LookupIndex:
-  """T4.152/AG.14: {an `ngram`-token tuple -> the index just past its most recent occurrence in `tokens`}, extended incrementally as
-  the caller's list grows (append-only), O(1) amortised per token. The list's own suffix is indexed only once more tokens follow it,
-  so a match is always an EARLIER occurrence (overlapping it is fine). Optional `priority_views` and `fallback_views` (AG.14) are
-  alternate token sequences searched with distinct negative source IDs (`_vsrc < -1`) so `src := len(tokens) - j` stays constant
-  across contiguous copies without colliding with positive main-sequence distances."""
-  def __init__(self, ngram:int, prompt_len:int=0, priority_views:Sequence[list[int]]=(), fallback_views:Sequence[list[int]]=()):
+  """T4.152/AG.14/AG.14b: {an `ngram`-token tuple -> the index just past its most recent occurrence in `tokens`}, extended incrementally
+  as the caller's list grows (append-only), O(1) amortised per token. The list's own suffix is indexed only once more tokens follow it,
+  so a match is always an EARLIER occurrence (overlapping it is fine). Optional `priority_views` and `fallback_views` (AG.14/AG.14b) are
+  alternate token sequences (plain `list[int]` or pre-indexed `IndexedView`) searched with distinct negative source IDs (`_vsrc < -1`) so
+  `src := len(tokens) - j` stays constant across contiguous copies without colliding with positive main-sequence distances."""
+  def __init__(self, ngram:int, prompt_len:int=0, priority_views:Sequence[LookupView]=(), fallback_views:Sequence[LookupView]=()):
     self.ngram, self.done, self.prompt_len = ngram, ngram, prompt_len
     self.ends: dict[tuple[int, ...], int] = {}
     self.pref_src: int = -1
-    self.pviews: list[tuple[list[int], dict[tuple[int, ...], int]]] = [
-      (v, {tuple(v[i - ngram:i]): i for i in range(ngram, len(v))}) for v in priority_views if len(v) > ngram]
-    self.fviews: list[tuple[list[int], dict[tuple[int, ...], int]]] = [
-      (v, {tuple(v[i - ngram:i]): i for i in range(ngram, len(v))}) for v in fallback_views if len(v) > ngram]
+    self.pviews: list[IndexedView] = _norm_lookup_views(priority_views, ngram)
+    self.fviews: list[IndexedView] = _norm_lookup_views(fallback_views, ngram)
   @staticmethod
   def _vsrc(vi:int, tlen:int, jv:int) -> int:
     # Strictly < -1, constant across contiguous copies (tlen - jv is invariant when both advance together), disjoint across views.
@@ -340,15 +356,15 @@ class LookupIndex:
     for e in range(self.done, len(tokens)): self.ends[tuple(tokens[e - n:e])] = e
     self.done = max(self.done, len(tokens))
     tlen = len(tokens)
-    if not self.pviews and not self.fviews:
-      j = self.ends.get(tuple(tokens[-n:]), -1) if tlen > n else -1
-      return (j, tokens[j:j + max_len]) if j >= 0 else (-1, [])
     if tlen < n: return -1, []
     # 1) Active copy-run continuity: stay locked onto self.pref_src at its exact continuation offset (even across repeated n-grams)
     if self.pref_src > 0:
       jm = tlen - self.pref_src
       if n <= jm < tlen and tokens[jm - n:jm] == tokens[-n:]: return jm, tokens[jm:jm + max_len]
-    elif self.pref_src < -1:
+    if not self.pviews and not self.fviews:
+      j = self.ends.get(tuple(tokens[-n:]), -1) if tlen > n else -1
+      return (j, tokens[j:j + max_len]) if j >= 0 else (-1, [])
+    if self.pref_src < -1:
       raw = -self.pref_src
       vi, jv = (raw >> 30) - 1, tlen - ((raw & ((1 << 30) - 1)) - (1 << 29))
       npv = len(self.pviews)
@@ -2940,8 +2956,8 @@ class Transformer:
     return self.spec_jit[key](*args)
 
   def speculative_generate(self, tokens:list[int], k:int=3, chunk_size:int|None=None, temperature:float=0.0, k_init:int|None=None,
-                           lookup_views:Callable[[], tuple[Sequence[list[int]], Sequence[list[int]]]]
-                                       |tuple[Sequence[list[int]], Sequence[list[int]]]|None=None):
+                           lookup_views:Callable[[], tuple[Sequence[LookupView], Sequence[LookupView]]]
+                                       |tuple[Sequence[LookupView], Sequence[LookupView]]|None=None):
     """T4.64/T4.65: MTP speculative decoding -- drafts up to `k` tokens per iteration via self.mtp_head and
     verifies all of them in one extra main-model forward instead of paying one forward per token. See
     SPEC_NOTES.md for the full position ledger, the causal-mask argument for why neither the main model's
@@ -3110,8 +3126,8 @@ class Transformer:
     # T4.152/AG.14: prompt lookup (SPEC_LOOKUP): when the last SPEC_LOOKUP_NGRAM tokens occurred earlier in prompt + output (or an
     # optional lazy shadow view under SPEC_LOOKUP_SHADOW=1, built here AFTER token 0 so TTFT is untouched), the tokens that followed
     # are this iteration's drafts instead of the MTP chain's. `lk_banned`: lookup source IDs that accepted nothing twice in a row.
-    pviews: Sequence[list[int]] = ()
-    fviews: Sequence[list[int]] = ()
+    pviews: Sequence[LookupView] = ()
+    fviews: Sequence[LookupView] = ()
     if SPEC_LOOKUP.value and SPEC_LOOKUP_SHADOW.value and lookup_views is not None:
       pviews, fviews = lookup_views() if callable(lookup_views) else lookup_views
     lk = LookupIndex(SPEC_LOOKUP_NGRAM.value, prompt_len=prompt_len, priority_views=pviews, fallback_views=fviews) if SPEC_LOOKUP.value else None
@@ -3129,7 +3145,7 @@ class Transformer:
         k_eff = min(adapt.k if adapt is not None else k, self.max_context - 1 - len(tokens))
         cand: list[int] = []
         if lk is not None and len(tokens) >= lk_backoff_until and (k_lk := min(k, self.max_context - 1 - len(tokens))) > 0:
-          lk.pref_src = lk_conf_src if lk_conf > 0 else -1
+          lk.pref_src = lk_conf_src if (lk_conf > 0 and SPEC_LOOKUP_PREF.value) else -1
           j, cand = self._lookup_source(lk, tokens, max(k_lk, lk_cur_w - 1))
           if not cand or len(tokens) < lk_banned.get((src := len(tokens) - j), 0):
             cand, lk_cur_w, lk_full_streak = [], lk_w, 0

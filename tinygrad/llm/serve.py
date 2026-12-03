@@ -1,12 +1,12 @@
 from __future__ import annotations
-import collections, json, math, os, pathlib, queue, re, socket, socketserver, threading, time, traceback, typing, uuid
+import collections, hashlib, json, math, os, pathlib, queue, re, socket, socketserver, threading, time, traceback, typing, uuid
 from typing import TYPE_CHECKING
 from tinygrad import Device, Tensor
 from tinygrad.device import LRUAllocator
 from tinygrad.helpers import ContextVar, DEBUG, colored, getenv, stderr_log
 from tinygrad.llm.image import DEFAULT_MAX_PIXELS, hash_ids, image_hash, n_visual_tokens, preprocess
-from tinygrad.llm.model import SPEC_ADAPTIVE_K, SPEC_LOOKUP_SHADOW, STATE_CACHE_DEVICE, VisionInput, \
-  snapshot_matches, snapshot_nbytes, snapshot_nbytes_for
+from tinygrad.llm.model import IndexedView, SPEC_ADAPTIVE_K, SPEC_LOOKUP_NGRAM, SPEC_LOOKUP_SHADOW, STATE_CACHE_DEVICE, VisionInput, \
+  index_lookup_view, snapshot_matches, snapshot_nbytes, snapshot_nbytes_for
 from tinygrad.viz.serve import TCPServerWithReuse, HTTPRequestHandler, filter_keys
 if TYPE_CHECKING:
   import numpy as np
@@ -36,10 +36,42 @@ def spec_note(stats:dict, phase:str, drafted:int, accepted:int, kind:str|None=No
     h[str(accepted)] = h.get(str(accepted), 0) + 1
   stats["by_phase"] = stats.pop("by_phase")  # keep it last
 
-_SHADOW_MAX_TOOL_MSGS = 8
-_SHADOW_MAX_CHARS = 65536
+_SHADOW_MAX_TOOL_MSGS = 32
+_SHADOW_MAX_VIEW_CHARS = 131072
+_SHADOW_MAX_CHARS = 524288
 _SHADOW_FALLBACK_CHARS = 32768
+_SHADOW_CACHE_MAX_BYTES = 32 * 1024 * 1024
+_SHADOW_CACHE_MAX_ENTRIES = 64
 _GUTTER_RE = re.compile(r"(?m)^\d+\|")
+
+class _ShadowViewCache:
+  """AG.14b: byte- and count-bounded LRU of pre-tokenized, pre-indexed shadow views (IndexedView = (ids, ends)).
+  Lives on LLMServer; Handler.run_model runs strictly on one thread (serialized single-flight worker or main thread),
+  so no locking is needed. Keyed by (ngram, len(text), sha256(text)) so repeated turns in a multi-turn session reuse
+  cached views in O(1) without re-encoding or rebuilding n-gram dicts."""
+  def __init__(self, max_bytes:int=_SHADOW_CACHE_MAX_BYTES, max_entries:int=_SHADOW_CACHE_MAX_ENTRIES):
+    self.max_bytes, self.max_entries, self.nbytes = max_bytes, max_entries, 0
+    self._entries: collections.OrderedDict[tuple[int, int, bytes], tuple[IndexedView, int]] = collections.OrderedDict()
+
+  @staticmethod
+  def _est_bytes(view:IndexedView) -> int:
+    # CPython 64-bit estimate: ~16 B/token in ids list + ~144 B per (ngram tuple + dict slot) entry in ends
+    return len(view[0]) * 16 + len(view[1]) * 144
+
+  def get_or_build(self, text:str, tok:SimpleTokenizer, ngram:int) -> IndexedView:
+    key = (ngram, len(text), hashlib.sha256(text.encode("utf-8", errors="replace")).digest())
+    if (hit := self._entries.get(key)) is not None:
+      self._entries.move_to_end(key)
+      return hit[0]
+    view = index_lookup_view(tok.encode(text), ngram)
+    nb = self._est_bytes(view)
+    if nb <= self.max_bytes and self.max_entries > 0:
+      while self._entries and (self.nbytes + nb > self.max_bytes or len(self._entries) >= self.max_entries):
+        _, (_, old_nb) = self._entries.popitem(last=False)
+        self.nbytes -= old_nb
+      self._entries[key] = (view, nb)
+      self.nbytes += nb
+    return view
 
 def _has_gutter(s:str) -> bool:
   it = _GUTTER_RE.finditer(s)
@@ -54,9 +86,9 @@ def _extract_json_strings(obj:typing.Any, out:list[str]) -> None:
     for v in obj: _extract_json_strings(v, out)
 
 def _extract_shadow_texts(messages:list[dict]) -> tuple[list[str], list[str]]:
-  """AG.14: extract (priority_texts, fallback_texts) for SPEC_LOOKUP_SHADOW.
-  Priority views: normalized (JSON-unescaped, N|-gutter-stripped) multi-line strings from the last <=8 non-trivial tool
-  messages (<=64 KB total), returned oldest-first so LookupIndex searches newest-first.
+  """AG.14/AG.14b: extract (priority_texts, fallback_texts) for SPEC_LOOKUP_SHADOW.
+  Priority views: normalized (JSON-unescaped, N|-gutter-stripped) multi-line strings from the last <=32 non-trivial tool
+  messages (<=128 KB tail per view, <=512 KB total), returned oldest-first so LookupIndex searches newest-first.
   Fallback views: when no priority view was extracted and 'json' appears in the last 4 messages, a JSON-escaped view of
   the most recent multi-line user message (<=32 KB), consulted by LookupIndex only on raw prompt misses."""
   p_rev: list[str] = []
@@ -82,7 +114,8 @@ def _extract_shadow_texts(messages:list[dict]) -> tuple[list[str], list[str]]:
       msg_texts.append(_GUTTER_RE.sub("", content))
     for text in reversed(msg_texts):
       if budget < 64: break
-      if len(text) > budget: text = text[:budget]
+      if len(text) > _SHADOW_MAX_VIEW_CHARS: text = text[-_SHADOW_MAX_VIEW_CHARS:]
+      if len(text) > budget: text = text[-budget:]
       if len(text) >= 64 and "\n" in text:
         p_rev.append(text)
         budget -= len(text)
@@ -95,21 +128,24 @@ def _extract_shadow_texts(messages:list[dict]) -> tuple[list[str], list[str]]:
         break
   return p_texts, f_texts
 
-def _make_lookup_views(messages:list[dict]|None, tok:SimpleTokenizer) \
-    -> typing.Callable[[], tuple[list[list[int]], list[list[int]]]]|None:
+def _make_lookup_views(messages:list[dict]|None, tok:SimpleTokenizer, cache:_ShadowViewCache|None=None) \
+    -> typing.Callable[[], tuple[list[IndexedView], list[IndexedView]]]|None:
   if not SPEC_LOOKUP_SHADOW.value or not messages: return None
   p_texts, f_texts = _extract_shadow_texts(messages)
   if not p_texts and not f_texts: return None
-  cached: tuple[list[list[int]], list[list[int]]]|None = None
-  def _build() -> tuple[list[list[int]], list[list[int]]]:
+  cached: tuple[list[IndexedView], list[IndexedView]]|None = None
+  def _build() -> tuple[list[IndexedView], list[IndexedView]]:
     nonlocal cached
-    if cached is None: cached = ([tok.encode(t) for t in p_texts], [tok.encode(t) for t in f_texts])
+    if cached is None:
+      n = SPEC_LOOKUP_NGRAM.value
+      enc = (lambda t: cache.get_or_build(t, tok, n)) if cache is not None else (lambda t: index_lookup_view(tok.encode(t), n))
+      cached = ([enc(t) for t in p_texts], [enc(t) for t in f_texts])
     return cached
   return _build
 
 def spec_k_for(server, prompt_len:int) -> int: return SPEC_TOKENS_SHORT if SPEC_TOKENS_SHORT and prompt_len < SPEC_SHORT_CONTEXT else server.spec_k
 def _spec_gen(model:Transformer, server:LLMServer, ids:list[int], temperature:float,
-              lookup_views:typing.Callable[[], tuple[list[list[int]], list[list[int]]]]|None=None):
+              lookup_views:typing.Callable[[], tuple[list[IndexedView], list[IndexedView]]]|None=None):
   k_init = spec_k_for(server, len(ids))
   kw: dict[str, typing.Any] = {"lookup_views": lookup_views} if lookup_views is not None else {}
   if SPEC_ADAPTIVE_K.value:
@@ -668,7 +704,8 @@ class Handler(HTTPRequestHandler):
     # let this turn's own output leak into next turn's splice_ids prev_ids (doubling it) and into inject()'s
     # resumed prompt (doubling everything generated before the nudge/budget hit). A copy keeps `ids` the pure
     # prompt for the rest of this function; cli.py's generate() callers still rely on the mutation and are untouched.
-    lookup_views = _make_lookup_views(messages, tok) if use_spec else None
+    shadow_cache = sc if isinstance(sc := getattr(self.server, "_shadow_cache", None), _ShadowViewCache) else None
+    lookup_views = _make_lookup_views(messages, tok, shadow_cache) if use_spec else None
     gen = _spec_gen(model, self.server, list(ids), temperature, lookup_views=lookup_views) if use_spec \
       else model.generate(list(ids), temperature=0.0 if vision is not None else temperature, vision=vision, presence_penalty=presence_penalty)
       # T5.5: image requests are greedy -- only the greedy vision jit family is warmed (each extra prefill family costs
@@ -959,6 +996,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
     self._worker_done = threading.Event()
     self._worker_done.set()
     self._pending_snapshot: tuple[list[int], bool, dict]|None = None
+    self._shadow_cache = _ShadowViewCache()
     super().__init__(server_address, Handler)
 
   def process_request(self, request, client_address):

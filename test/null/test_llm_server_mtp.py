@@ -153,19 +153,25 @@ class TestLookupShadowViews(unittest.TestCase):
   def test_extract_tool_caps_ordering_and_raw_guttered_tool(self):
     import json
     from tinygrad.llm.serve import _extract_shadow_texts
-    # 10 tool messages -> capped at last 8, returned oldest-first (index 2..9)
-    msgs = [{"role": "tool", "content": json.dumps({"content": f"file_{i}\n" + ("a" * 80) + "\nend"})} for i in range(10)]
+    # 36 tool messages -> capped at last 32, returned oldest-first (index 4..35)
+    msgs = [{"role": "tool", "content": json.dumps({"content": f"file_{i}\n" + ("a" * 80) + "\nend"})} for i in range(36)]
     p_texts, f_texts = _extract_shadow_texts(msgs)
-    self.assertEqual(len(p_texts), 8)
-    self.assertTrue(p_texts[0].startswith("file_2\n") and p_texts[-1].startswith("file_9\n"))
+    self.assertEqual(len(p_texts), 32)
+    self.assertTrue(p_texts[0].startswith("file_4\n") and p_texts[-1].startswith("file_35\n"))
     self.assertEqual(f_texts, [])
 
-    # 64 KB total char budget cap
-    big = "x\n" * 20000  # 40 KB
-    msgs_big = [{"role": "tool", "content": json.dumps({"content": big})},
-                {"role": "tool", "content": json.dumps({"content": big})}]
+    # Single-view 128 KB tail cap + 512 KB total char budget cap
+    huge = ("H" * 1000 + "\n") * 200  # ~200 KB single view -> capped to last 128 KB
+    p_huge, _ = _extract_shadow_texts([{"role": "tool", "content": json.dumps({"content": huge + "TAIL_MARKER\n"})}])
+    self.assertEqual(len(p_huge), 1)
+    self.assertEqual(len(p_huge[0]), 131072)
+    self.assertTrue(p_huge[0].endswith("TAIL_MARKER\n"))
+
+    chunk_100k = "x\n" * 50000  # 100 KB each -> 6 messages = 600 KB -> capped <= 512 KB total
+    msgs_big = [{"role": "tool", "content": json.dumps({"content": f"m{i}\n" + chunk_100k})} for i in range(6)]
     p_big, _ = _extract_shadow_texts(msgs_big)
-    self.assertLessEqual(sum(len(t) for t in p_big), 65536)
+    self.assertLessEqual(sum(len(t) for t in p_big), 524288)
+    self.assertGreaterEqual(len(p_big), 5)
 
     # Non-JSON raw guttered tool output
     raw = "alpha = 1\nbeta = 2\n" + ("gamma = 3\n" * 10)
@@ -192,7 +198,7 @@ class TestLookupShadowViews(unittest.TestCase):
     raw = "\n".join(f"row_{i} = {i}" for i in range(12))
     msgs = [{"role": "tool", "content": json.dumps({"content": raw})}]
     tok = Mock()
-    tok.encode = Mock(side_effect=lambda s: [len(s), 1, 2])
+    tok.encode = Mock(side_effect=lambda s: [len(s), 1, 2, 3, 4, 5, 6, 7])
     with Context(SPEC_LOOKUP_SHADOW=0):
       self.assertIsNone(_make_lookup_views(msgs, tok))
     with Context(SPEC_LOOKUP_SHADOW=1):
@@ -203,9 +209,41 @@ class TestLookupShadowViews(unittest.TestCase):
       assert builder is not None
       v1 = builder()
       v2 = builder()
-      self.assertEqual(v1, ([[len(raw), 1, 2]], []))
+      self.assertEqual(len(v1[0]), 1)
+      self.assertEqual(v1[0][0][0], [len(raw), 1, 2, 3, 4, 5, 6, 7])
+      self.assertIn((len(raw), 1, 2, 3, 4, 5), v1[0][0][1])  # pre-indexed ends dict
+      self.assertEqual(v1[1], [])
       self.assertIs(v1, v2)
       tok.encode.assert_called_once_with(raw)
+
+  def test_shadow_view_cache_byte_and_entry_eviction(self):
+    from tinygrad.llm.serve import _ShadowViewCache
+    tok = Mock()
+    tok.encode = Mock(side_effect=lambda s: [ord(s[0]) + i for i in range(20)])
+    # Each 20-tok view with ngram=6 has 14 dict entries -> 20*16 + 14*144 = 2336 B; cap 5000 B holds 2 entries max
+    cache = _ShadowViewCache(max_bytes=5000, max_entries=10)
+    va = cache.get_or_build("A" * 80, tok, 6)
+    cache.get_or_build("B" * 80, tok, 6)
+    self.assertEqual(tok.encode.call_count, 2)
+    self.assertIs(cache.get_or_build("A" * 80, tok, 6), va)  # LRU touch: A becomes newest, B becomes oldest
+    self.assertEqual(tok.encode.call_count, 2)
+    vc = cache.get_or_build("C" * 80, tok, 6)  # evicts B (not A)
+    self.assertEqual(tok.encode.call_count, 3)
+    self.assertLessEqual(cache.nbytes, 5000)
+    self.assertIs(cache.get_or_build("A" * 80, tok, 6), va)
+    self.assertIs(cache.get_or_build("C" * 80, tok, 6), vc)
+    self.assertEqual(tok.encode.call_count, 3)
+    # Different ngram is a distinct key
+    va4 = cache.get_or_build("A" * 80, tok, 4)
+    self.assertIsNot(va4, va)
+    self.assertEqual(tok.encode.call_count, 4)
+    # Oversized single view (> max_bytes) returns cleanly without thrashing existing entries
+    big_tok = Mock()
+    big_tok.encode = Mock(return_value=list(range(200)))
+    before_keys = list(cache._entries.keys())
+    big_view = cache.get_or_build("Z" * 80, big_tok, 6)
+    self.assertEqual(len(big_view[0]), 200)
+    self.assertEqual(list(cache._entries.keys()), before_keys)
 
   def test_run_model_passes_lazy_lookup_views_under_flag(self):
     import json
@@ -215,19 +253,27 @@ class TestLookupShadowViews(unittest.TestCase):
     guttered = "\n".join(f"{i}|{l}" for i, l in enumerate(raw.splitlines(), 1))
     msgs = [{"role": "user", "content": "Read a.py"}, {"role": "tool", "content": json.dumps({"content": guttered})}]
     server, mock_model = TestLLMServerMTPFallback._make_server(mtp=True, mtp_head=Mock())
-    server.tok.encode.reset_mock()
+    server.tok.encode = Mock(return_value=[200, 201, 202, 203, 204, 205, 206, 207])
     with Context(SPEC_LOOKUP_SHADOW=0):
       list(Handler.run_model(Mock(server=server), [200, 201, 202], "test", messages=msgs))
       self.assertNotIn("lookup_views", mock_model.speculative_generate.call_args.kwargs)
     mock_model.speculative_generate.reset_mock()
     server.tok.encode.reset_mock()
     with Context(SPEC_LOOKUP_SHADOW=1):
+      # Turn 1: lazy build encodes once and caches pre-indexed view on server._shadow_cache
       list(Handler.run_model(Mock(server=server), [200, 201, 202], "test", messages=msgs))
-      lv = mock_model.speculative_generate.call_args.kwargs.get("lookup_views")
-      self.assertTrue(callable(lv))
+      lv1 = mock_model.speculative_generate.call_args.kwargs.get("lookup_views")
+      self.assertTrue(callable(lv1))
       server.tok.encode.assert_not_called()
-      pviews, fviews = lv()
-      self.assertEqual((pviews, fviews), ([[200, 201, 202]], []))
+      pviews1, fviews1 = lv1()
+      self.assertEqual(pviews1[0][0], [200, 201, 202, 203, 204, 205, 206, 207])
+      self.assertEqual(fviews1, [])
+      server.tok.encode.assert_called_once_with(raw)
+      # Turn 2 with same tool result in history: zero additional tok.encode calls, exact same IndexedView reused!
+      list(Handler.run_model(Mock(server=server), [200, 201, 202], "test", messages=msgs + [{"role": "user", "content": "Next"}]))
+      lv2 = mock_model.speculative_generate.call_args.kwargs.get("lookup_views")
+      pviews2, _ = lv2()
+      self.assertIs(pviews2[0], pviews1[0])
       server.tok.encode.assert_called_once_with(raw)
 
 if __name__ == '__main__':
