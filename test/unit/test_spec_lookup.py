@@ -169,7 +169,7 @@ class TestLookupWarmup(unittest.TestCase):
     with Context(SPEC_LOOKUP=1):
       model.warmup(spec_k=3)
       keys = set(model.spec_jit), set(model.jit)
-      self.assertTrue({("accept_lookup", 2), ("accept_lookup", 3), ("accept_lookup", 4)} <= keys[0], keys[0])
+      self.assertTrue({("accept_lookup", w, g) for w in (2, 3, 4) for g in (True, False)} <= keys[0], keys[0])
       self.assertNotIn("_lookup_source", vars(model))
     ref = _ref(VARIED_PROMPT, 20)
     all_ids = list(VARIED_PROMPT) + ref
@@ -223,17 +223,19 @@ class TestLookupTier1Fast(unittest.TestCase):
               tensor_mod.run_linear, jit_mod.run_linear, tensor_mod._apply_map_to_tensors = orig_t, orig_j, orig_a
             gen.close()
           self.assertGreaterEqual(len(per_iter), 3)
+          self.assertNotIn(("chain", 3), model.spec_jit, "tier-1 lookup should skip the MTP draft chain")
           for launches, n_walks in per_iter:
             self.assertEqual([c for kind, c in launches if kind == "eager"], [], f"eager launch in warm lookup iter: {launches}")
             self.assertEqual(n_walks, 0, f"live-graph walk in warm lookup iter: {n_walks}")
 
   def test_captured_accept_lookup_step_marginal_matches_p(self):
-    # Distribution test directly through the captured ("accept_lookup", 4) TinyJit graph (deterministic draft d:
+    # Distribution test directly through the captured ("accept_lookup", 4, False) TinyJit graph (deterministic draft d:
     # accept with p(d), else resample from p with d zeroed and renormalized; fresh RNG draws across replays).
+    import functools
     from tinygrad.uop.ops import UOp
     from tinygrad.llm.model import _lookup_row
     model = _load_gdn_varied()
-    model.mtp_head.ready(model, 3)
+    model.mtp_head.ready(model, 4)
     dev = model.output.weight.device
     Tensor.manual_seed(11)
     Tensor.realize(*Tensor._next_counter(dev, 0), Tensor._device_rng_counters[dev])
@@ -243,6 +245,7 @@ class TestLookupTier1Fast(unittest.TestCase):
     p_row[:V] = np.log(p)
     verify_logits = Tensor(np.broadcast_to(p_row, (1, 4, VOCAB)).copy(), device=dev).realize()
     verify_h = Tensor.zeros(1, 4, D, device=model.blk[-1].device).contiguous().realize()
+    h_last = Tensor.zeros(1, 1, D, device=model.blk[-1].device).contiguous().realize()
     temp_t = Tensor([1.0], device=dev).realize()
     v_mtp_pos = UOp.variable("mtp_pos", 0, model.max_context - 1)
     bufs: dict[tuple[int, str], Tensor] = {}
@@ -251,7 +254,8 @@ class TestLookupTier1Fast(unittest.TestCase):
         chunk = _lookup_row(bufs, [0, d, 1, 2], dev)
         emitted, accepted_first, rejected_draws = [], 0, []
         for _ in range(N):
-          rb, _, _ = model._spec_replay(("accept_lookup", 4), model._accept_lookup_step, verify_logits, verify_h, chunk, temp_t, v_mtp_pos.bind(1))
+          rb, _, h_last = model._spec_replay(("accept_lookup", 4, False), functools.partial(model._accept_lookup_step, False),
+                                             verify_logits, verify_h, chunk, h_last, temp_t, v_mtp_pos.bind(1))
           m, fin = rb.tolist()
           if m >= 1:
             accepted_first += 1
@@ -259,30 +263,38 @@ class TestLookupTier1Fast(unittest.TestCase):
           else:
             emitted.append(fin)
             rejected_draws.append(fin)
-        self.assertGreaterEqual(model.spec_jit[("accept_lookup", 4)].cnt, 2)
+        self.assertGreaterEqual(model.spec_jit[("accept_lookup", 4, False)].cnt, 2)
         np.testing.assert_allclose(accepted_first / N, p[d], atol=0.05)
         np.testing.assert_allclose(np.bincount(emitted, minlength=V)[:V] / N, p, atol=0.05)
         self.assertTrue(all(x != d for x in rejected_draws), "rejected draw must never equal deterministic draft d")
 
-  def test_sampled_low_temp_matches_greedy_and_mtp_cache(self):
-    # At temperature=1e-4, p is one-hot on the greedy token: sampled tier-1 lookup must match greedy token-for-token
-    # and leave the exact same MTP KV cache as a pure MTP run.
-    ref = _ref(VARIED_PROMPT, 24)
+  def test_consecutive_lookup_iters_match_pure_mtp_cache(self):
+    # Multiple consecutive tier-1 lookup iters (full and partial accept, greedy and low-temp sampled), exercising h_last
+    # feedback across consecutive ("accept_lookup", 4, greedy) replays, then switching to pure MTP: tokens and MTP KV cache
+    # must match a pure MTP run.
+    ref = _ref(VARIED_PROMPT, 32)
     all_ids = list(VARIED_PROMPT) + ref
-    Tensor.manual_seed(5)
-    got, iters, model = _lookup_run(VARIED_PROMPT, 24, lambda t, n: (0, all_ids[len(t):len(t) + n]) if len(t) < len(VARIED_PROMPT) + 8 else (-1, []),
-                                    temperature=1e-4, k=3, SPEC_LOOKUP_W=1)
-    self.assertEqual(got, ref)
-    self.assertTrue(any(si[3:] == ("lookup",) for si in iters))
-    self.assertTrue(any(len(si) == 3 for si in iters))
     base = _load_gdn_varied()
     gen = base.speculative_generate(list(VARIED_PROMPT), k=3, temperature=0.0)
-    self.assertEqual([v for _, v in zip(range(24), gen)], got)
+    self.assertEqual([v for _, v in zip(range(32), gen)], ref)
     gen.close()
-    lo, hi = len(VARIED_PROMPT), len(VARIED_PROMPT) + 12
-    a, b = (x.mtp_head.block.cache_kv[:, :, :, lo:hi].float().numpy() for x in (model, base))
-    self.assertGreater(np.abs(b).max(), 0.1)
-    np.testing.assert_allclose(a, b, atol=2e-2, rtol=2e-2)
+    lo, hi = len(VARIED_PROMPT), len(VARIED_PROMPT) + 20
+    want_kv = base.mtp_head.block.cache_kv[:, :, :, lo:hi].float().numpy()
+    self.assertGreater(np.abs(want_kv).max(), 0.1)
+    for temperature in (0.0, 1e-4):
+      for n_ok in (1, 3):
+        with self.subTest(temperature=temperature, n_ok=n_ok):
+          Tensor.manual_seed(5)
+          def src(toks, n, n_ok=n_ok):
+            if len(toks) >= len(VARIED_PROMPT) + 14: return -1, []
+            true = all_ids[len(toks):len(toks) + n]
+            return 0, true[:n_ok] + [(t + 1) % VOCAB for t in true[n_ok:]]
+          got, iters, model = _lookup_run(VARIED_PROMPT, 32, src, temperature=temperature, k=3, SPEC_LOOKUP_W=1)
+          self.assertEqual(got, ref)
+          self.assertGreaterEqual(sum(si[3:] == ("lookup",) for si in iters), 3, iters)
+          self.assertTrue(any(len(si) == 3 for si in iters), iters)
+          got_kv = model.mtp_head.block.cache_kv[:, :, :, lo:hi].float().numpy()
+          np.testing.assert_allclose(got_kv, want_kv, atol=2e-2, rtol=2e-2)
 
 # tier 2 (wide). CPU caps a GDN model's prefill chunk at 1 (gdn_chunk_for), so these run under GDN_CHUNK=W: the wide verify, its REDO
 # and the prompt prefill share that one symbolic-width family, as on the card.

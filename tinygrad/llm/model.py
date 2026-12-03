@@ -2752,23 +2752,30 @@ class Transformer:
       cast(Tensor, self.mtp_head.block(self.mtp_head._block_in(self, verify_h[:, :k_eff], drafts), mtp_pos)).realize()
     return outs
 
-  def _accept_lookup_step(self, verify_logits:Tensor, verify_h:Tensor, chunk:Tensor, temp:Tensor, mtp_pos:UOp) -> tuple[Tensor, ...]:
-    """AG.11a: sampled tier-1 lookup accept as one captured graph using lookup_accept_tensor (deterministic drafts, no q_logits).
-    Replaces the eager 3x248k one-hot q_logits realize + spec_accept_tensor (~18 ms/iter on the card). Returns [m, final_m] (2,),
-    the next anchor (1,1), and h_last = verify_h[:, m] (1,1,D), and runs the same MTP cache rewrite as _accept_step."""
+  def _accept_lookup_step(self, greedy:bool, verify_logits:Tensor, verify_h:Tensor, chunk:Tensor, h_last:Tensor,
+                          temp:Tensor, mtp_pos:UOp) -> tuple[Tensor, ...]:
+    """AG.11b: tier-1 lookup accept (greedy and sampled) as one captured graph, skipping ("chain", k_eff).
+    Sampled uses lookup_accept_tensor (deterministic drafts, no q_logits); greedy uses argmax+cumprod.
+    Writes MTP cache slots start_pos..start_pos+k_eff (n = k_eff+1 rows) in one causal block call from
+    (h_last cat verify_h[:, :k_eff], chunk), matching draft_chain step 0 + _accept_step's MTP KV state."""
     n = cast(int, chunk.shape[1])
-    k_eff, drafts = n - 1, chunk[:, 1:]
-    m_t, final = lookup_accept_tensor(drafts.to(verify_logits.device), verify_logits, temp,
-                                      Tensor.rand(1, k_eff, device=cast(str, verify_logits.device)),
-                                      Tensor.rand(1, cast(int, verify_logits.shape[-1]), device=cast(str, verify_logits.device)), min_p=MIN_P)
-    m_t = m_t.cast(dtypes.int32).contiguous()
+    k_eff, drafts = n - 1, chunk[:, 1:].to(verify_logits.device)
+    if greedy:
+      am = verify_logits.argmax(-1).cast(dtypes.int32)
+      m_t = (am[:, :k_eff] == drafts).cast(dtypes.int32).contiguous().cumprod(-1).sum(-1).cast(dtypes.int32).contiguous()
+      final = am.gather(1, m_t.reshape(1, 1))
+    else:
+      m_t, final = lookup_accept_tensor(drafts, verify_logits, temp, Tensor.rand(1, k_eff, device=cast(str, verify_logits.device)),
+                                        Tensor.rand(1, cast(int, verify_logits.shape[-1]), device=cast(str, verify_logits.device)), min_p=MIN_P)
+      m_t = m_t.cast(dtypes.int32).contiguous()
     anchor = final.cast(dtypes.int32).reshape(1, 1).contiguous()
     D = cast(int, verify_h.shape[-1])
     h_next = verify_h.gather(1, m_t.to(verify_h.device).reshape(1, 1, 1).expand(1, 1, D)).contiguous()
     outs: tuple[Tensor, ...] = (m_t.reshape(1).cat(anchor.reshape(1)).contiguous(), anchor, h_next)
     if k_eff:
       assert self.mtp_head is not None
-      cast(Tensor, self.mtp_head.block(self.mtp_head._block_in(self, verify_h[:, :k_eff], drafts), mtp_pos)).realize()
+      h_all = h_last.to(verify_h.device).cat(verify_h[:, :k_eff], dim=1)
+      cast(Tensor, self.mtp_head.block(self.mtp_head._block_in(self, h_all, chunk), mtp_pos)).realize()
     return outs
 
   def _spec_track_slots(self, k:int) -> None:
@@ -2992,7 +2999,8 @@ class Transformer:
     tokens.append(anchor)
     self._cached_tokens = tokens[:-1]
     # T4.132: the chain / accept graphs capture on their first call without pruning -- their one-time work happens here, eagerly, once
-    self.mtp_head.ready(self, k)
+    # AG.11b: under SPEC_LOOKUP, _accept_lookup_step writes n = k+1 MTP slots at once, so pre-allocate positions up to k+1
+    self.mtp_head.ready(self, k + 1 if SPEC_LOOKUP.value else k)
     if (rng_dev := cast(str, out_dev)) not in Tensor._device_seeds:
       Tensor.realize(*Tensor._next_counter(rng_dev, 0), Tensor._device_rng_counters[rng_dev])
     yield tokens[-1]
@@ -3086,19 +3094,18 @@ class Transformer:
         # oracles read the position in python) cannot be replayed: the chain runs eagerly then, reusing h_last (they return logits only).
         n = k_eff + 1
         if trace_on: draft_t0 = time.perf_counter()
-        if k_eff:
+        if k_eff and cand:
+          # AG.11b: skip ("chain", k_eff) on tier-1 lookup -- upload [anchor, *cand] via persistent buffer (zero eager realize)
+          # and let ("accept_lookup", n, greedy) write MTP slots start_pos..start_pos+k_eff in one n-wide call.
+          row = [tokens[-1]] + cand
+          chunk = _lookup_row(lk_bufs, row, out_dev)
+          buf = chunk if dev == out_dev else _lookup_row(lk_bufs, row, dev)
+          q_logits = ()
+        elif k_eff:
           pos = [v_draft_pos[i].bind(start_pos + i) for i in range(k_eff)]
           if "draft" in vars(self.mtp_head): Tensor.realize(*(drafted := self._draft_chain(h_last, tok_last, temp_t, *pos)))
           else: drafted = cast(tuple[Tensor, ...], self._spec_replay(("chain", k_eff), self._draft_chain, h_last, tok_last, temp_t, *pos))
           chunk, buf, q_logits = drafted[0], drafted[1], drafted[2:] if not greedy else ()  # greedy reads no q
-          if cand:
-            # T4.152 / AG.11a: the lookup's tokens replace the chain's drafts in VERIFY and the accept test via a persistent
-            # realized buffer (zero eager Tensor.realize). The chain still writes MTP slot start_pos here; sampled acceptance
-            # uses captured lookup_accept_tensor in ("accept_lookup", n) instead of eager one-hot q_logits.
-            row = [tokens[-1]] + cand
-            chunk = _lookup_row(lk_bufs, row, chunk.device)
-            buf = chunk if buf.device == chunk.device else _lookup_row(lk_bufs, row, buf.device)
-            q_logits = ()
         else: chunk, buf, q_logits = tok_last, tok_last.to(dev).realize(), ()  # the max_context boundary: one plain step (once per request)
         if trace_on: draft_ms = (time.perf_counter() - draft_t0) * 1000
 
@@ -3125,9 +3132,10 @@ class Transformer:
         # accepted position; causal -- row m never saw a draft past it) into its own output buffers, the next chain's
         # inputs, and rewrites the MTP block's cache slots from VERIFY's hidden (see _accept_step).
         if trace_on: accept_t0 = time.perf_counter()
-        if cand and not greedy:
-          accepted_t = cast(tuple[Tensor, ...], self._spec_replay(("accept_lookup", n), self._accept_lookup_step,
-                                                                  verify_logits, verify_h, chunk, temp_t, v_mtp_pos.bind(start_pos + 1)))
+        if cand:
+          accepted_t = cast(tuple[Tensor, ...], self._spec_replay(
+            ("accept_lookup", n, greedy), functools.partial(self._accept_lookup_step, greedy),
+            verify_logits, verify_h, chunk, h_last, temp_t, v_mtp_pos.bind(start_pos)))
           tok_last, h_last = accepted_t[1], accepted_t[2]
           m, fin = cast(list[int], accepted_t[0].tolist())
           chunk_ids, final_ids = [tokens[-1]] + cand, [fin]
@@ -3145,7 +3153,7 @@ class Transformer:
           print(f"[SPEC_DEBUG] start_pos={start_pos} k_eff={k_eff} m={m} chunk={chunk_ids} verify_argmax={lg.argmax(-1).tolist()} final={final_ids} "
                 f"nan_per_row={(lg != lg).sum(-1).tolist()} inf_per_row={(lg.abs() == float('inf')).sum(-1).tolist()}", file=sys.stderr, flush=True)
         spec_check_ids(chunk_ids + final_ids, vocab, f"start_pos={start_pos} m={m} chunk={chunk_ids} final={final_ids}")
-        accepted = chunk_ids[1:1 + m] + [final_ids[0] if cand and not greedy else final_ids[m]]  # d0..d_{m-1} plus bonus/correction: m+1 total
+        accepted = chunk_ids[1:1 + m] + [final_ids[0] if cand else final_ids[m]]  # d0..d_{m-1} plus bonus/correction: m+1 total
         if trace_on: accept_ms = (time.perf_counter() - accept_t0) * 1000
 
         # T4.132: a partial accept (m < k_eff) also folded the wrong drafts d_m.. into every GDN block's state; each block's VERIFY
