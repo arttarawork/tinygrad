@@ -250,11 +250,19 @@ def register_padded(view:Tensor, padded:Tensor) -> None: _fifo_put(_padded, view
 
 def padded_source(view:Tensor) -> Tensor|None: return None if (p := _padded.get(view.uop)) is None else Tensor(p)
 
+# AG.9: a concrete padded buffer (e.g. GatedDeltaNetBlock._nv_prefill's x_pad and z) -> its chunk's bound symbolic `toks`
+# Variable, so nv_wmma_linear can still early-out padded token tiles without re-wrapping the input in a symbolic slice/pad.
+_padded_toks: dict[UOp, UOp] = {}
+
+def register_padded_toks(padded:Tensor, toks:UOp) -> None: _fifo_put(_padded_toks, padded.uop, toks)
+
+def padded_toks(padded:Tensor) -> UOp|None: return _padded_toks.get(padded.uop)
+
 def clear_step_caches() -> None:
   """T4.126: drop the per-step sharing caches above (Transformer._forward_step calls this after every forward) -- their entries
   hold a step's activation buffers alive past the step, which a 128-token prefill capture at 262k cannot afford."""
   _q8_quantize_cached.cache_clear()
-  for d in (_fused_q8, _split_k, _padded, _attn_merge): d.clear()
+  for d in (_fused_q8, _split_k, _padded, _padded_toks, _attn_merge): d.clear()
 
 # ******** T4.123d: fused residual-add + RMSNorm + q8-quantize decode kernel (design doc section 3, P4 kernel
 # half) -- wired into model.py's FFNBlock._ffn_output / GatedDeltaNetBlock._normed_for_attention by T4.123e

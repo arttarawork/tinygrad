@@ -12,7 +12,7 @@ from tinygrad.llm.kernels.amd import Linear, gated_delta_prefill, flash_attentio
 from tinygrad.llm.kernels.nv import gated_delta_prefill as nv_gated_delta_prefill, nv_custom_kernels_supported, nv_decode_kernel_supported, \
   gdn_decode as nv_gdn_decode, GDN_DECODE_TOKENS, GDN_DECODE_Q8
 from tinygrad.llm.kernels.nv_quant import nv_quant_supported, NV_QUANT_TYPES, add_rmsnorm_q8, register_fused_q8, split_k_partials, ffn_act_q8, \
-  clear_step_caches, _register_split_k, register_padded, padded_source, attn_merge_inputs
+  clear_step_caches, _register_split_k, register_padded, padded_source, register_padded_toks, attn_merge_inputs
 from tinygrad.llm.kernels.nv_dense import nv_f16_gemv_raw
 from tinygrad.llm.kernels.nv_attn import MAX_PREFILL_ROWS, nv_decode_attention, nv_decode_attention_ok, nv_prefill_attention, nv_verify_attention, \
   NV_ATTN_FINISH, attn_finish
@@ -1412,6 +1412,7 @@ class GatedDeltaNetBlock(FFNBlock):
     if (x_flat := padded_source(x)) is None:
       x_flat = (x.pad_to((B, T_pad, dim)) if isinstance(T, UOp) else x).reshape(B*T_pad, dim).contiguous()
     x_pad = x_flat.reshape(B, T_pad, dim)
+    if isinstance(T, UOp): register_padded_toks(x_pad, T)
     beta_alpha = (nv_f16_gemv_raw(self.nv_beta_alpha_weight, x_flat, 2*self.num_v_heads)
                   if self.nv_beta_alpha_weight is not None else self.ssm_beta(x_pad).cat(self.ssm_alpha(x_pad), dim=-1))
     conv_w, norm_w, dt_bias, ssm_a = cast(tuple[Tensor, Tensor, Tensor, Tensor], self.nv_decode_weights)
@@ -1419,6 +1420,7 @@ class GatedDeltaNetBlock(FFNBlock):
                           k_heads=self.num_k_heads, qk_eps=1e-6)
     z, q, scale, sums = nv_gdn_post(core, self.attn_gate(x_pad), norm_w, T, self.ssm_norm.eps)
     register_fused_q8(z, B*T_pad, self.num_v_heads*self.head_v_dim, q, scale, sums)
+    if isinstance(T, UOp): register_padded_toks(z, T)
     out = self.ssm_out(z)
     if not isinstance(T, UOp): return out
     # T4.141: the chunk's rows keep the gemm's split-K partials (_ffn_output sums them in its fused prefill norm)

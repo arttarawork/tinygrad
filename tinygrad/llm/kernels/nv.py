@@ -19,6 +19,10 @@ GDN_NV_FUSED_DECODE = ContextVar("GDN_NV_FUSED_DECODE", 0)
 GDN_DECODE_GEMV = ContextVar("GDN_DECODE_GEMV", 1)
 # T4.146: gdn_decode_nv also emits ssm_out's q8 activations (1, default; read in model.py) or ssm_out quantizes z itself (0, A/B) -- bit-identical
 GDN_DECODE_Q8 = ContextVar("GDN_DECODE_Q8", 1)
+# AG.9: bitmask enabling symbolic-`toks` early-out in prefill kernels so short/tail chunks and wide verifies skip padded
+# token tiles instead of running full chunk-width work. Bits: 1 = IMMA gemm (nv_gemm.py), 2 = GDN scan (nv.py/nv_gdn_prep.py),
+# 4 = GQA prefill attention (nv_attn.py). Default 0 = byte-identical graphs/renders everywhere; read only in uncached wrappers.
+NV_PREFILL_EARLY_OUT = ContextVar("NV_PREFILL_EARLY_OUT", 0)
 
 @functools.cache
 @functools.cache

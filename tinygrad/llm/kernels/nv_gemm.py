@@ -49,11 +49,11 @@ from tinygrad import Tensor, UOp, Device, Context
 from tinygrad.dtype import AddrSpace, dtypes
 from tinygrad.uop.ops import AxisType, KernelInfo
 from tinygrad.llm.kernels.amd import (Linear, Q4_0, Q8_0, Q4_1, IQ4_NL, Q4_K, Q5_K, Q6_K, IQ4_XS, Q3_K, IQ3_XXS, IQ3_S,
-                                      IQ_GRID_SIZES, Q8_GROUP_SIZE, QUANT_SIZES, Q5_WORDS, _half)
+                                      IQ_GRID_SIZES, Q8_GROUP_SIZE, QUANT_SIZES, Q5_WORDS, _half, kernel_var)
 from tinygrad.runtime.autogen import ggml_common as _ggml
 from tinygrad.helpers import ContextVar
-from tinygrad.llm.kernels.nv import _nv_device_ok, iq_grid
-from tinygrad.llm.kernels.nv_quant import q8_quantize, _register_split_k
+from tinygrad.llm.kernels.nv import _nv_device_ok, iq_grid, NV_PREFILL_EARLY_OUT
+from tinygrad.llm.kernels.nv_quant import q8_quantize, _register_split_k, padded_toks
 
 NV_WMMA = ContextVar("NV_WMMA", 1)  # inside NV_CUSTOM_QUANT=1: 0 = keep the generic prefill matmul (A/B lever for the bench)
 NV_WMMA_TOKEN_TILE = ContextVar("NV_WMMA_TOKEN_TILE", 64)  # T4.124c: card knob -- more/fewer token-tile warps per block (PB.3)
@@ -491,8 +491,9 @@ class _RegRaw:
     return self.raw[idx]
 
 @functools.cache
-def _linear_imma_nv(out:UOp, raw:UOp, xq:UOp, xd:UOp, xsum:UOp|None=None, *, ggml_type:int, out_features:int, in_features:int,
-                    token_tile:int, warps:int, out_tiles:int, stage:int, pipe:int=0, minblocks:int=0, wprefetch:int=0, splitk:int=1) -> UOp:
+def _linear_imma_nv(out:UOp, raw:UOp, xq:UOp, xd:UOp, *extra:UOp, ggml_type:int, out_features:int, in_features:int,
+                    token_tile:int, warps:int, out_tiles:int, stage:int, pipe:int=0, minblocks:int=0, wprefetch:int=0, splitk:int=1,
+                    toks:UOp|None=None) -> UOp:
   """T4.126: Q4_0 prefill gemm on the int8 tensor cores (mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32): one mma per
   (16-token m-tile, 8-output n-tile, 32-wide group) from a zero int32 accumulator -- exact int dot -- then
   acc += (float(c) * d_w[n]) * xd[m] in fp32, llama.cpp MMQ's numerics. Inputs: out (tokens, out_features) fp32, raw = the
@@ -531,13 +532,17 @@ def _linear_imma_nv(out:UOp, raw:UOp, xq:UOp, xd:UOp, xsum:UOp|None=None, *, ggm
   So a0..a3 are xq words t, t, t+4, t+4 of tokens g, g+8, g, g+8 -- the quantizer's packing IS the fragment, no unpack. b0/b1
   come from ONE 32-bit qs word in Q4_0/Q4_1 (low and high nibbles, _q4_0_imma_b). C's n index (2t, 2t+1) is a different lane
   split than B's (g) -- the scales the epilogue needs are those of outputs 2t and 2t+1, not of the row this lane decoded."""
+  xsum: UOp|None = extra[0] if ggml_type != Q4_0 else None
   imma_b, imma_scales, name = IMMA_FORMATS[ggml_type]
   groups, S = in_features // Q8_GROUP_SIZE, max(stage, 1)  # S groups per REDUCE iteration
   assert (groups // S) % splitk == 0, f"split-K {splitk} must divide the {groups // S} stage steps"
   steps = groups // S // splitk  # T4.131: stage steps per block (every step of the one pass when splitk == 1)
   # output_block gets the lower axis id so the token blocks of one output block are adjacent in the launch order (gidx0 is the
-  # LAST global axis): they run together and share their weight rows through L2 instead of each streaming them from DRAM
-  output_block, token_block = UOp.range(out_features // (WMMA_N*out_tiles*warps), 0), UOp.range(out.shape[-2] // token_tile, 1)
+  # LAST global axis): they run together and share their weight rows through L2 instead of each streaming them from DRAM.
+  # AG.9: when symbolic `toks` is passed (NV_PREFILL_EARLY_OUT & 1), launch only ceil(toks / token_tile) live token blocks;
+  # rows >= tblocks*token_tile stay untouched in `out` (sliced off by the caller; downstream norms/q8 are strictly per-token).
+  tblocks = out.shape[-2] // token_tile if toks is None else (toks + token_tile - 1) // token_tile
+  output_block, token_block = UOp.range(out_features // (WMMA_N*out_tiles*warps), 0), UOp.range(tblocks, 1)
   warp, lane = UOp.range(warps, 2, AxisType.LOCAL), UOp.range(WARP_SIZE, -1, AxisType.WARP)
   g, t = lane // 4, lane % 4
   t0 = token_block*token_tile
@@ -727,9 +732,18 @@ def nv_wmma_linear(layer:Linear, x:Tensor) -> Tensor|None:
     # reduce loop runs them, from a zero accumulator -- a different fp32 order than the one-pass kernel's serial accumulation, so
     # not bit-identical to it; each partial is bit-exact for its own groups)
     out = Tensor.empty(*((imma["splitk"], tokens) if imma["splitk"] > 1 else (tokens,)), out_features, dtype=dtypes.float32, device=x.device).uop
-    all_srcs = (out, cast(Tensor, _imma_weight(layer)).uop.buf_uop, *(a.uop for a in acts))
+    # AG.9 (bit 1): pass symbolic `toks` so the IMMA grid launches only ceil(toks / token_tile) live token blocks.
+    # Read NV_PREFILL_EARLY_OUT here (never inside _linear_imma_nv); trailing bound Tensor(tok_var) carries the binding for the scheduler.
+    tok_var = x.shape[-2] if symbolic else padded_toks(x)
+    if (bool(NV_PREFILL_EARLY_OUT.value & 1) and isinstance(tok_var, UOp) and tok_var.is_bound_var
+        and math.prod(x.max_shape[:-2]) == 1 and cast(int, tokens) > imma["token_tile"]):
+      tk: UOp|None = kernel_var(tok_var.src[0])
+      bound_toks: tuple[UOp, ...] = (Tensor(tok_var).uop,)
+    else: tk, bound_toks = None, ()
+    all_srcs = (out, cast(Tensor, _imma_weight(layer)).uop.buf_uop, *(a.uop for a in acts), *bound_toks)
     params = tuple(UOp.placeholder_like(src, slot=i) for i, src in enumerate(all_srcs))
-    kernel = _linear_imma_nv(*params, ggml_type=layer.ggml_type, out_features=out_features, in_features=in_features, **imma).call(*all_srcs)
+    kernel = _linear_imma_nv(*params, ggml_type=layer.ggml_type, out_features=out_features, in_features=in_features,
+                             toks=tk, **imma).call(*all_srcs)
     result = Tensor(out.after(kernel))
     partials = result if imma["splitk"] > 1 else result.reshape(1, tokens, out_features)  # T4.141: (C, tokens, out) for split_k_partials
     if imma["splitk"] > 1: result = result.sum(0)
