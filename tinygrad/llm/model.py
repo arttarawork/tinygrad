@@ -1,5 +1,5 @@
 from __future__ import annotations
-import enum, functools, itertools, math, pathlib, re, sys, time
+import array, enum, functools, itertools, math, pathlib, re, struct, sys, time
 from dataclasses import dataclass, replace
 from typing import Callable, cast, TYPE_CHECKING
 if TYPE_CHECKING: import numpy as np  # T4.65 CI fix: tinygrad's core stays numpy-free at import time -- the minimal
@@ -383,6 +383,21 @@ def fresh_copy(x:Tensor) -> Tensor:
   folds away on a view that is already buffer-backed (a jit output's full-width slice, a padded tensor that needed no pad), which hands the
   jit a different view structure from one call to the next ("args mismatch") -- or a view whose baked offset the capture freezes."""
   return Tensor.empty(*x.shape, dtype=x.dtype, device=x.device).assign(x)
+
+def _packed_int32_row(tokens:list[int], width:int, device:str|tuple[str, ...]|None) -> Tensor:
+  """AG.8 (Stage 0): (1, width) int32 Tensor holding `tokens` zero-padded to `width`, built via stdlib `bytes` so
+  UOp._frompy takes its bytes fast path instead of running per-element Python get_shape/fully_flatten/DType.const/
+  ctypes.c_int32 over 262,144 ints (~110-120 ms/request -> ~0.2 ms; zero numpy dependency, identical JIT signature)."""
+  assert len(tokens) <= width, f"{len(tokens)=} > {width=}"
+  head = array.array("i", tokens).tobytes() if array.array("i").itemsize == 4 else struct.pack(f"{len(tokens)}i", *tokens)
+  return Tensor(head + b"\x00" * (4 * (width - len(tokens))), dtype="int32", device=device).reshape(1, width)
+
+def _read_int32_scalar(t:Tensor) -> int:
+  """AG.8 (Stage 0): read a single int32 from a realized buffer directly (mirroring generate()'s T4.132 readback)
+  so speculative_generate's anchor read avoids an eager contiguous().realize()."""
+  if t.uop.is_realized and t.uop.has_buffer_identity() and isinstance(t.device, str) and t.dtype == dtypes.int32:
+    return int(cast(Buffer, t.uop.buffer).as_memoryview().cast("i")[0])
+  return int(t.item())
 
 def kv_cache_dtype() -> DType:
   """Attention/MLA KV cache dtype: fp16 by default (halves the cache that scales with max_context --
@@ -2560,7 +2575,7 @@ class Transformer:
         self.penalty_mask = Tensor.zeros(1, self.token_embd.weight.shape[0], dtype=dtypes.float32, device=self.blk[-1].device).clone()
       else: self.penalty_mask.assign(Tensor.zeros_like(self.penalty_mask)).realize()
     # assign all input tokens once, then slice from start_pos for the model call
-    t = Tensor(tokens + [0] * (self.max_context - len(tokens)), dtype="int32", device=self.blk[0].device).reshape(1, self.max_context)
+    t = _packed_int32_row(tokens, self.max_context, self.blk[0].device)
     # recompute start_pos from what's currently valid in the caches
     start_pos = self.get_start_pos(tokens)
     out, prompt_len = None, len(tokens)
@@ -2903,7 +2918,7 @@ class Transformer:
     # spec=True family (logits for every position): two more 128-wide families, each run eagerly on its first call -- the T4.128
     # memory peak, OOM at 262k on the card (10-30).
     prompt_len = len(tokens)
-    t = Tensor(tokens + [0] * (self.max_context - prompt_len), dtype="int32", device=dev).reshape(1, self.max_context)
+    t = _packed_int32_row(tokens, self.max_context, dev)
     temp_pf = Tensor([temperature], device=self.blk[-1].device)  # generate()'s temperature input (its device: part of the family's key)
     start_pos = self.get_start_pos(tokens)
     # T5.3: this path has no rope_start/vision plumbing -- a cached prefix that contains images would decode at the wrong rope positions
@@ -2933,7 +2948,7 @@ class Transformer:
     # the token generate() itself would yield first. It is about to become chunk[0]/the draft anchor, but it is ALSO real output and is
     # emitted now. A buffer of the prefill family: the first chain reads it before any later prefill replay could overwrite it.
     vocab = self.output.out_features
-    anchor = int(tok_last.item())
+    anchor = _read_int32_scalar(tok_last)
     spec_check_ids([anchor], vocab, f"anchor at position {prompt_len}")
     tokens.append(anchor)
     self._cached_tokens = tokens[:-1]
