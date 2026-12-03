@@ -2331,6 +2331,44 @@ class Transformer:
     if (mtp := [snap[key] for key in ("mtp_cache_kv", "mtp_cache_kv_scale") if key in snap]): Tensor.realize(*mtp)
     return snap
 
+  def snapshot_gdn(self) -> dict:
+    """AG.7 (STATE_CACHE_DEFER): stage mutable boundary state (every GDN block's conv/recurrent state, plus boundary
+    tokens/pos/rope_delta) on each block's own live device (~150 MB on NV, fast). Attention/MLA/MTP KV slices [0:pos]
+    are append-only during generation and are copied to STATE_CACHE_DEVICE after the reply finishes by finish_snapshot()."""
+    pos = len(self._cached_tokens)
+    gdn: dict[int, dict[str, Tensor]] = {}
+    for i, b in enumerate(self.blk):
+      if isinstance(b, GatedDeltaNetBlock):
+        gdn[i] = {"conv_state": b.conv_state.clone(), "recurrent_state": b.recurrent_state.clone()}
+    if gdn: Tensor.realize(*(t for d in gdn.values() for t in d.values()))
+    return {"tokens": list(self._cached_tokens), "pos": pos, "rope_delta": self._rope_delta, "gdn": gdn}
+
+  def finish_snapshot(self, staged:dict) -> dict:
+    """AG.7: complete a staged snapshot_gdn() after generation finishes -- move staged GDN states to STATE_CACHE_DEVICE
+    and copy the still-immutable [0:pos] KV/scale slices (main + MTP) per block (T4.112), using boundary tokens/pos/rope_delta."""
+    pos: int = staged["pos"]
+    dev = STATE_CACHE_DEVICE or None
+    gdn: dict[int, dict[str, Tensor]] = staged["gdn"]
+    blocks: list[dict] = []
+    for i, b in enumerate(self.blk):
+      if isinstance(b, GatedDeltaNetBlock):
+        src = gdn.pop(i)
+        bs: dict = {"conv_state": src["conv_state"].clone(dev), "recurrent_state": src["recurrent_state"].clone(dev)} if dev else src
+      elif isinstance(b, MLATransformerBlock): bs = {"cache_k": b.cache_k[:, :, :pos, :].clone(dev)}
+      elif isinstance(b, TransformerBlock):
+        bs = {"cache_kv": b.cache_kv[:, :, :, :pos, :].clone(dev)}
+        if hasattr(b, "cache_kv_scale"): bs["cache_kv_scale"] = b.cache_kv_scale[:, :, :, :pos, :].clone(dev)
+      else: raise TypeError(f"finish_snapshot: unhandled block type {type(b).__name__}")
+      Tensor.realize(*bs.values())
+      blocks.append(bs)
+    snap: dict = {"tokens": staged["tokens"], "pos": pos, "blocks": blocks, "rope_delta": staged["rope_delta"]}
+    if self.mtp_head is not None and isinstance(self.mtp_head.block, TransformerBlock) and hasattr(self.mtp_head.block, "cache_kv"):
+      snap["mtp_cache_kv"] = self.mtp_head.block.cache_kv[:, :, :, :pos, :].clone(dev)
+      if hasattr(self.mtp_head.block, "cache_kv_scale"):
+        snap["mtp_cache_kv_scale"] = self.mtp_head.block.cache_kv_scale[:, :, :, :pos, :].clone(dev)
+      Tensor.realize(*(snap[k] for k in ("mtp_cache_kv", "mtp_cache_kv_scale") if k in snap))
+    return snap
+
   def restore_state(self, snap:dict) -> None:
     """Inverse of snapshot_state: writes every cloned buffer back into this model's LIVE (preallocated) caches
     via the slice-assign idiom (`buf[...].assign(...)`, batched-realized -- generalizing speculative_generate's

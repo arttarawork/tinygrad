@@ -62,6 +62,36 @@ class TestSnapshotRestoreRoundTrip(unittest.TestCase):
   def test_round_trip_attention_only_via_state_cache_device(self): self._round_trip(ATTN_CFG, "CPU:1")
   def test_round_trip_gdn_hybrid_via_state_cache_device(self): self._round_trip(GDN_CFG, "CPU:1")
 
+  def test_deferred_snapshot_gdn_hybrid_matches_sync_after_decode(self):
+    # AG.7: stage GDN at the prompt boundary, advance decode 4 more steps (mutating live GDN + extending live KV
+    # + advancing _cached_tokens), then finish_snapshot() onto CPU:1 -> bit-identical to sync snapshot_state()
+    # and token-identical on restore_state() after unrelated traffic clobbers live caches.
+    import numpy as np
+    import tinygrad.llm.model as model_mod
+    model = _tiny_model(GDN_CFG, seed=11)
+    prefix, full = [1, 2, 3], [1, 2, 3, 4, 5]
+    gen = model.generate(list(prefix), temperature=0.0)
+    next(gen)  # prefill just completed: _cached_tokens == prefix
+    with patch.object(model_mod, "STATE_CACHE_DEVICE", "CPU:1"):
+      snap_sync = model.snapshot_state()
+      staged = model.snapshot_gdn()
+      for _ in range(4): next(gen)  # mutates GDN + extends live KV[3:7] + advances _cached_tokens
+      self.assertGreater(len(model._cached_tokens), len(prefix))
+      snap_defer = model.finish_snapshot(staged)
+    gen.close()
+    self.assertEqual(snap_defer["tokens"], prefix)
+    self.assertEqual(snap_defer["pos"], len(prefix))
+    self.assertEqual(len(snap_defer["blocks"]), len(snap_sync["blocks"]))
+    for bs_d, bs_s in zip(snap_defer["blocks"], snap_sync["blocks"]):
+      self.assertEqual(set(bs_d.keys()), set(bs_s.keys()))
+      for k in bs_d:
+        self.assertEqual(bs_d[k].device, "CPU:1")
+        np.testing.assert_array_equal(bs_d[k].numpy(), bs_s[k].numpy())
+    _prime(model, [9, 9, 9, 9])
+    model.restore_state(snap_defer)
+    got = [v for _, v in zip(range(6), model.generate(list(full), temperature=0.0))]
+    self.assertEqual(got, _cold(model, full, 6))
+
   def _longer_prompt_after_restore(self, cfg:TransformerConfig):
     # a bigger extension than the round-trip test above -- proves the TAIL prefill (not just a trivial
     # 1-2 token continuation) reconstructs the true state, not just something close enough to look right.

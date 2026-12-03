@@ -53,6 +53,10 @@ STATE_CACHE_TOOL_SNAPSHOTS = getenv("STATE_CACHE_TOOL_SNAPSHOTS", 1)
 # T4.111 prefix snapshots are shared by every session of a client and are never superseded. Cost: a retry from an EARLIER
 # point of a conversation falls back to its prefix snapshot. 0 = the T4.96 two-tier behavior unchanged.
 STATE_CACHE_SUPERSEDE = getenv("STATE_CACHE_SUPERSEDE", 0)
+# AG.7: defer the cross-device KV/GDN state-cache copy until after the response finishes -- at the prompt boundary only
+# clone the mutable GDN conv/recurrent states on-device (~150 MB on NV, fast), then move GDN + KV[0:pos] to STATE_CACHE_DEVICE
+# after [DONE] (before the next request can run). Default 0 = synchronous store_snapshot unchanged.
+STATE_CACHE_DEFER = ContextVar("STATE_CACHE_DEFER", 0)
 # T4.111: minimum length (tokens) of a request's FIXED PREFIX -- everything before its first user message --
 # worth its own pinned state-cache snapshot (see Handler.run_model). A short prefix isn't worth a whole extra
 # snapshot slot under LLMServer.store_snapshot's own MB cap; a real system prompt + tool schemas is 9k-13k.
@@ -505,6 +509,8 @@ class Handler(HTTPRequestHandler):
                 reasoning:bool=False, record:tuple[str, list[int], int]|None=None, vision:VisionInput|None=None, think_budget:int=0,
                 presence_penalty:float=0.0, messages:list[dict]|None=None,
                 render:typing.Callable[[list[dict], bool], str]|None=None, tools:list[dict]|None=None):
+    # AG.7: never read/restore live caches while a prior turn's deferred KV[0:pos] copy is still pending
+    if getattr(self.server, "_pending_snapshot", None) is not None: self.server.commit_pending_snapshot()
     model, tok = self.server.model, self.server.tok
     prompt_tokens = len(ids)
     cache_start_pos = model.get_start_pos(ids)
@@ -620,7 +626,10 @@ class Handler(HTTPRequestHandler):
           tool_step = messages is not None and len(messages) > 0 and messages[-1].get("role") == "tool"
           if self.server.state_cache_mb > 0 and (STATE_CACHE_TOOL_SNAPSHOTS or not tool_step):
             t_snap = time.perf_counter()
-            self.server.store_snapshot(ids, vision is not None, boundary=boundary)
+            if STATE_CACHE_DEFER.value and hasattr(self.server, "stage_snapshot"):
+              self.server.stage_snapshot(ids, vision is not None, boundary=boundary)
+            else:
+              self.server.store_snapshot(ids, vision is not None, boundary=boundary)
             # 09-13: the store sits between the first token and its delivery -- log it when it is not negligible
             if (t_snap := time.perf_counter() - t_snap) > 0.5: stderr_log(f"snap:{t_snap:5.1f}s  {colored('--', 'BLACK')}  ")
           # T4.125c: the gen-rate window starts here, AFTER the snapshot store above, not at the `pt` set in the
@@ -688,6 +697,8 @@ class Handler(HTTPRequestHandler):
       raise
     finally:
       if slog is not None: slog.close()
+      if not getattr(self.server, "threaded", False) and getattr(self.server, "_pending_snapshot", None) is not None:
+        self.server.commit_pending_snapshot()
 
   def _send_error(self, status_code:int, payload:dict) -> None:
     try: self.send_data(json.dumps(payload).encode(), status_code=status_code)
@@ -861,6 +872,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
     self._worker_thread: threading.Thread|None = None
     self._worker_done = threading.Event()
     self._worker_done.set()
+    self._pending_snapshot: tuple[list[int], bool, dict]|None = None
     super().__init__(server_address, Handler)
 
   def process_request(self, request, client_address):
@@ -889,6 +901,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
     finally:
       if chunks is not None: chunks.close()
       req.out.put(None)
+      self.commit_pending_snapshot()
 
   def serve_forever(self, poll_interval:float=0.5) -> None:
     if not self.threaded: return super().serve_forever(poll_interval)
@@ -918,7 +931,50 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
     self.snapshots.move_to_end(best_key)
     return self.snapshots[best_key]
 
-  def store_snapshot(self, ids:list[int], one_shot:bool=False, boundary:bool=True, prefix:bool=False) -> None:
+  def stage_snapshot(self, ids:list[int], one_shot:bool=False, boundary:bool=True) -> None:
+    """AG.7 (STATE_CACHE_DEFER=1): run the cap/pin eligibility checks up front, then stage only the mutable GDN
+    boundary states on-device (model.snapshot_gdn). Falls back to synchronous store_snapshot when STATE_CACHE_DEFER=0
+    or the model doesn't implement snapshot_gdn (Mock tests)."""
+    if one_shot: return
+    if not STATE_CACHE_DEFER.value or not hasattr(self.model, "snapshot_gdn"):
+      self.store_snapshot(ids, one_shot, boundary=boundary)
+      return
+    key = tuple(ids)
+    if key in self.snapshots:
+      self.snapshots.move_to_end(key)
+      return
+    cap = self.state_cache_mb * 1024 * 1024
+    if self.snapshots:
+      if (est := snapshot_nbytes_for(next(iter(self.snapshots.values())), len(ids))) > cap:
+        stderr_log(f"{colored(f'state cache: skip {len(ids)}-token snapshot (~{est>>20} MB > cap)', 'yellow')}  {colored('--', 'BLACK')}  ")
+        return
+      eff_boundary = boundary or (bool(STATE_CACHE_SUPERSEDE) and any(
+        self.snapshots[k].get("boundary", True) for k, v in self.snapshots.items()
+        if not v.get("prefix") and len(k) < len(key) and key[:len(k)] == k))
+      pinned = sum(snapshot_nbytes(v) for k, v in self.snapshots.items()
+                   if not (eff_boundary or not v.get("boundary", True))
+                   and not (STATE_CACHE_SUPERSEDE and not v.get("prefix") and len(k) < len(key) and key[:len(k)] == k))
+      if pinned + est > cap:
+        stderr_log(f"{colored(f'state cache: skip {len(ids)}-token snapshot (boundary pinned)', 'yellow')}  {colored('--', 'BLACK')}  ")
+        return
+    try: staged = self.model.snapshot_gdn()
+    except MemoryError as e:
+      stderr_log(f"{colored(f'state cache: deferred stage dropped ({str(e)[:50]})', 'yellow')}  {colored('--', 'BLACK')}  ")
+      return
+    self._pending_snapshot = (list(ids), boundary, staged)
+
+  def commit_pending_snapshot(self) -> None:
+    """AG.7: complete and store any pending deferred snapshot before the next request can touch live caches."""
+    pending, self._pending_snapshot = self._pending_snapshot, None
+    if pending is None: return
+    ids, boundary, staged = pending
+    t_snap = time.perf_counter()
+    try: self.store_snapshot(ids, boundary=boundary, _staged=staged)
+    finally:
+      if isinstance(gdn := staged.get("gdn"), dict): gdn.clear()
+    if (t_snap := time.perf_counter() - t_snap) > 0.5: stderr_log(f"snap_defer:{t_snap:5.1f}s\n")
+
+  def store_snapshot(self, ids:list[int], one_shot:bool=False, boundary:bool=True, prefix:bool=False, _staged:dict|None=None) -> None:
     """Snapshot self.model's current state -- assumed to have just finished prefilling exactly `ids` (see
     Handler.run_model) -- under key tuple(ids), LRU-evicting the oldest entries to stay under state_cache_mb
     (always keeping at least the just-stored entry, even if it alone exceeds the cap).
@@ -961,7 +1017,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
       if total + est > cap:
         stderr_log(f"{colored(f'state cache: skip {len(ids)}-token snapshot (boundary pinned)', 'yellow')}  {colored('--', 'BLACK')}  ")
         return
-    try: snap = self.model.snapshot_state()
+    try: snap = self.model.finish_snapshot(_staged) if _staged is not None else self.model.snapshot_state()
     except MemoryError as e:
       self.snapshots.clear()
       _free_state_cache_lru()  # T4.106: same as above -- every dropped snapshot's buffers must actually be freed
