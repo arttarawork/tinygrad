@@ -48,7 +48,7 @@ from tinygrad.dtype import dtypes
 from tinygrad.helpers import ContextVar
 from tinygrad.uop.ops import AxisType, KernelInfo, Ops
 from tinygrad.llm.kernels.amd import kernel_var
-from tinygrad.llm.kernels.nv import _gated_delta_prefill_kernel
+from tinygrad.llm.kernels.nv import _gated_delta_prefill_kernel, NV_PREFILL_EARLY_OUT
 from tinygrad.llm.kernels.nv_quant import _q8_pack
 
 # ******** step 1: the pre-scan glue as two kernels ********
@@ -184,9 +184,14 @@ def gdn_prefill(qkv:Tensor, beta_alpha:Tensor, conv_state:Tensor, state:Tensor, 
   (q, k, v, kq, beta, alpha), conv_call = gdn_prep(qkv, beta_alpha, conv_state, conv_w, dt_bias, ssm_a, start_pos, toks, heads, key_dim,
                                                    value_dim, k_heads, qk_eps)
   core = Tensor.empty(batch, heads, cast(int, qkv.shape[1]), value_dim, dtype=dtypes.float32, device=conv_state.device)
-  scan = functools.partial(_gated_delta_prefill_kernel, start_pos=kernel_var(start_pos.src[0]), lanes=lanes_for(conv_state.device))
+  # AG.9 (bit 2): stop the GDN scan after `toks` real steps (rows >= toks stay unwritten; gdn_post_nv masks `t < toks` before storing z/q8).
+  if bool(NV_PREFILL_EARLY_OUT.value & 2) and isinstance(toks, UOp) and toks.is_bound_var:
+    tk: UOp|None = kernel_var(toks.src[0])
+    bound_toks: tuple[UOp, ...] = (Tensor(toks).uop,)
+  else: tk, bound_toks = None, ()
+  scan = functools.partial(_gated_delta_prefill_kernel, start_pos=kernel_var(start_pos.src[0]), toks=tk, lanes=lanes_for(conv_state.device))
   # the scan's state input carries the conv_state store into the graph (model.py's generic path hangs it there too)
-  return Tensor(core.uop.after(_call(scan, core.uop, q.uop, k.uop, v.uop, beta.uop, alpha.uop, state.uop.after(conv_call), kq.uop)))
+  return Tensor(core.uop.after(_call(scan, core.uop, q.uop, k.uop, v.uop, beta.uop, alpha.uop, state.uop.after(conv_call), kq.uop, *bound_toks)))
 
 # ******** step 2: the post-scan glue as one kernel ********
 # gdn_post_nv -- one warp per (batch, token, v-head) at V = 128 (128/V heads per warp below it); each lane owns one q8 word of the head's

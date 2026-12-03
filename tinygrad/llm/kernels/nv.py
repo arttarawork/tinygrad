@@ -67,9 +67,13 @@ def warp_reduce(val:UOp, maximum:bool=False, full_wave:bool=False, offsets:tuple
 # verbatim amd._gated_delta_prefill_kernel except for warp_reduce and the kernel name (kept separate so the AMD kernel stays untouched).
 # T4.138: lanes=1 is the CPU form (one thread owns a row tile's whole key dim, no shuffle -- gdn_decode's convention) for the CPU tests of
 # nv_gdn_prep.gdn_prefill; lanes=32 builds exactly the graph it always did.
+# AG.9 (bit 2): optional symbolic `toks` stops the token loop after the real rows instead of walking padded no-op steps (beta=0, alpha=1).
+# Value-exact (`==`) for `state` and `core[:, :, :toks, :]` (not byte-exact for a `-0.0` state, since `state*1.0 + 0.0*k` flips `-0.0` -> `+0.0`
+# whereas skipping the step preserves `-0.0`). Precondition: padded q/k/v rows must be finite so no-op steps never form NaN*0 (guaranteed by
+# gdn_prep_nv's `(r < toks).where(qkv[...], 0.0)` at nv_gdn_prep.py:108 -> finite 0.0 after SiLU and eps-clamped L2 norm).
 @functools.cache
-def _gated_delta_prefill_kernel(core:UOp, q:UOp, k:UOp, v:UOp, beta:UOp, alpha:UOp, state:UOp, kq:UOp, start_pos:UOp|None=None,
-                                lanes:int=32) -> UOp:
+def _gated_delta_prefill_kernel(core:UOp, q:UOp, k:UOp, v:UOp, beta:UOp, alpha:UOp, state:UOp, kq:UOp, *bound:UOp,
+                                start_pos:UOp|None=None, toks:UOp|None=None, lanes:int=32) -> UOp:
   batch, heads, tokens, value_dim, row_tile = *core.shape, 4
   key_dim, alpha_dim = q.shape[-1], alpha.shape[-1] if len(alpha.shape) == 4 else 1
   assert all(isinstance(x, int) for x in (batch, heads, tokens, value_dim, key_dim)) and key_dim % lanes == 0 and value_dim % row_tile == 0
@@ -85,7 +89,7 @@ def _gated_delta_prefill_kernel(core:UOp, q:UOp, k:UOp, v:UOp, beta:UOp, alpha:U
   initial = None if start_pos is None else start_pos.eq(0)
   current = current.after(current.store(UOp.stack(*(state[bh, row, col].float() if initial is None else
     initial.where(0, state[bh, row, col].float()) for row in rows for col in cols))))
-  token = UOp.range(tokens, 2, AxisType.REDUCE)
+  token = UOp.range(tokens if toks is None else toks, 2, AxisType.REDUCE)
   keys = tuple(k[bh, token, col].load() for col in cols)
   queries = tuple(q[bh, token, col].load() for col in cols)
   updates, stores = [], []
@@ -116,7 +120,7 @@ def gated_delta_prefill(q:Tensor, k:Tensor, v:Tensor, beta:Tensor, alpha:Tensor,
   contig = tuple(x.uop if x.uop.op is Ops.AFTER else x.uop.contiguous() for x in srcs)
   params = tuple(UOp.placeholder_like(x, slot=i) for i,x in enumerate(contig))
   assert start_pos.uop.is_bound_var
-  call = _gated_delta_prefill_kernel(*params, kernel_var(start_pos.uop.src[0])).call(*contig)
+  call = _gated_delta_prefill_kernel(*params, start_pos=kernel_var(start_pos.uop.src[0])).call(*contig)
   return Tensor(contig[0].after(call))
 
 # ******** T4.123f+g: the whole GatedDeltaNet decode step (T == 1) in two launches ********

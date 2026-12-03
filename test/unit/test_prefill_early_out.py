@@ -10,7 +10,7 @@ Covers Claude's review items:
 - End-to-end served path (`generate()` / `speculative_generate()` multi-chunk with short tail, JIT=1 vs JIT=0, switch on vs off),
   27B-style quantized block schedule check, and NaN-poisoned stale-row safety on downstream fused norm/act kernels.
 """
-import ctypes, functools, pickle, sys, unittest
+import ctypes, functools, pickle, re, sys, unittest
 from unittest import mock
 import numpy as np
 from tinygrad import Context, Tensor, TinyJit, UOp, dtypes, nn
@@ -23,13 +23,14 @@ from tinygrad.runtime.support.hcq import HWQueue, MMIOInterface
 from tinygrad.uop.ops import AxisType, KernelInfo, Ops, sym_infer
 
 def _lower_sm86(sink:UOp):
-  from tinygrad.codegen import ProgramInfo, full_rewrite_to_sink, linearize
+  from tinygrad.codegen import ProgramInfo, do_linearize, full_rewrite_to_sink
   from tinygrad.renderer.cstyle import CUDARenderer
   with mock.patch("tinygrad.runtime.support.compiler_cuda._get_server", return_value=None):
     ren = CUDARenderer(DEV.target("NV", arch="sm_86"))
   full_sink = full_rewrite_to_sink(sink, ren, optimize=True)
   info = ProgramInfo.from_sink(full_sink, ren.target)
-  src = ren.render(linearize(full_sink))
+  prg = do_linearize(ren, UOp(Ops.PROGRAM, src=(full_sink,), arg=info), full_sink)
+  src = ren.render(list(prg.src[1].src))
   return info, src
 
 def _imma_sink(tokens:int, out_features:int, in_features:int, ggml_type:int=Q4_0, token_tile:int=64, warps:int=4, out_tiles:int=2,
@@ -321,6 +322,146 @@ class TestServedPathAndGraph(unittest.TestCase):
           self.assertEqual(g_on, ref)
           self.assertEqual(s_off, ref)
           self.assertEqual(s_on, ref)
+
+class TestGdnScanEarlyOut(unittest.TestCase):
+  """AG.9 Stage 1b (bit 2): symbolic `toks` loop bound in gated_delta_prefill_nv."""
+
+  def _gdn_scan_sink(self, tokens:int=128, heads:int=48, kd:int=128, vd:int=128, toks:UOp|None=None) -> UOp:
+    from tinygrad.llm.kernels.nv import _gated_delta_prefill_kernel
+    sp = UOp.variable("start_pos", 0, 262143)
+    srcs = [Tensor.empty(1, heads, tokens, vd, dtype=dtypes.float32).uop, Tensor.empty(1, heads, tokens, kd, dtype=dtypes.float32).uop,
+            Tensor.empty(1, heads, tokens, kd, dtype=dtypes.float32).uop, Tensor.empty(1, heads, tokens, vd, dtype=dtypes.float32).uop,
+            Tensor.empty(1, heads, tokens, dtype=dtypes.float32).uop, Tensor.empty(1, heads, tokens, dtype=dtypes.float32).uop,
+            Tensor.empty(1, heads, vd, kd, dtype=dtypes.float32).uop, Tensor.empty(1, heads, tokens, dtype=dtypes.float32).uop]
+    if toks is not None: srcs.append(Tensor(toks).uop)
+    params = tuple(UOp.placeholder_like(s, slot=i) for i, s in enumerate(srcs))
+    return _gated_delta_prefill_kernel(*params, start_pos=kernel_var(sp), toks=kernel_var(toks) if toks is not None else None, lanes=32)
+
+  def test_gdn_scan_default_off_byte_identical_and_sm86_render(self):
+    from tinygrad.llm.kernels.nv_gdn_prep import gdn_prefill
+    v_toks, v_sp = UOp.variable("toks", 1, 128), UOp.variable("start_pos", 0, 4095)
+    # 27B scan sm_86 render: baseline vs toks early-out
+    info_off, src_off = _lower_sm86(self._gdn_scan_sink(toks=None))
+    info_on, src_on = _lower_sm86(self._gdn_scan_sink(toks=v_toks))
+    self.assertNotIn("toks", {v.expr for v in info_off.vars})
+    self.assertIn("toks", {v.expr for v in info_on.vars})
+    self.assertIn("< 128;", src_off)
+    self.assertIsNotNone(re.search(r"< (?:toks|data\d+_);", src_on))
+    self.assertNotIn("< 128;", src_on)
+    self.assertEqual(info_on.global_size, info_off.global_size)
+    self.assertLess(len(pickle.dumps(info_on)), 2_000_000)
+
+    # Dispatch gate: bits without bit 2 (0, 1, 4, 5) and concrete int `toks` stay byte-identical
+    B, H, KH, K, V, T = 1, 4, 2, 32, 32, 16
+    C = 2 * KH * K + H * V
+    qkv, ba = Tensor.empty(B, T, C, dtype=dtypes.float16), Tensor.empty(B, T, 2 * H, dtype=dtypes.float16)
+    cs, st = Tensor.empty(B, 3, C, dtype=dtypes.float16), Tensor.empty(B, H, V, K, dtype=dtypes.float32)
+    cw, dt, sa = Tensor.empty(C, 4, dtype=dtypes.float32), Tensor.empty(H, dtype=dtypes.float32), Tensor.empty(H, dtype=dtypes.float32)
+    vt = UOp.variable("toks", 1, T)
+    def scan_sink(flag:int, tk) -> UOp:
+      with Context(NV_PREFILL_EARLY_OUT=flag):
+        out = gdn_prefill(qkv, ba, cs, st, cw, dt, sa, v_sp.bind(10), tk, k_heads=KH, qk_eps=1e-6)
+      return next(u.src[0] for u in out.uop.toposort() if u.op is Ops.CALL and u.src[0].op is Ops.SINK
+                  and u.src[0].arg.name == "gated_delta_prefill_nv")
+    ref = scan_sink(0, vt.bind(5))
+    for mask in (0, 1, 4, 5): self.assertIs(scan_sink(mask, vt.bind(5)), ref)
+    self.assertIs(scan_sink(2, T), ref)
+    self.assertIsNot(scan_sink(2, vt.bind(5)), ref)
+    self.assertIs(scan_sink(3, vt.bind(5)), scan_sink(2, vt.bind(5)))
+
+  def test_gdn_prefill_and_post_value_exact_across_toks_and_jit_replay(self):
+    # CPU (lanes=1) execution through gdn_prefill + gdn_post: value-exact (`==`) parity vs NV_PREFILL_EARLY_OUT=0,
+    # including -0.0 initial state (Claude review item 3), start_pos=0 and >0, NaN-poisoned unwritten `core` rows,
+    # and replay through ONE captured @TinyJit across varied widths.
+    from tinygrad.llm.kernels.nv_gdn_prep import gdn_post, gdn_prefill
+    rng = np.random.default_rng(42)
+    B, H, KH, K, V, T = 1, 4, 2, 32, 32, 32
+    C = 2 * KH * K + H * V
+    qkv_np = rng.standard_normal((B, T, C)).astype(np.float16) * 0.25
+    ba_np = rng.standard_normal((B, T, 2 * H)).astype(np.float16) * 0.25
+    gate_np = rng.standard_normal((B, T, H * V)).astype(np.float16) * 0.25
+    cw_np = rng.standard_normal((C, 4)).astype(np.float32) * 0.2
+    dt_np = rng.standard_normal((H,)).astype(np.float32) * 0.1
+    sa_np = -np.abs(rng.standard_normal((H,)).astype(np.float32)) - 0.1
+    nw_np = rng.standard_normal((V,)).astype(np.float32) * 0.5 + 1.0
+    cs0_np = rng.standard_normal((B, 3, C)).astype(np.float16) * 0.2
+    # Include explicit -0.0 entries in initial recurrent state (Claude item 3: value `==` holds even if sign of 0 differs)
+    st0_np = rng.standard_normal((B, H, V, K)).astype(np.float32) * 0.1
+    st0_np[0, 0, 0, :] = -0.0
+
+    cw, dt, sa, nw = (Tensor(a).realize() for a in (cw_np, dt_np, sa_np, nw_np))
+    v_toks, v_sp = UOp.variable("toks", 1, T), UOp.variable("start_pos", 0, 4095)
+
+    def run_once(flag:int, sp_val:int, tk_val:int):
+      qkv, ba, gate = Tensor(qkv_np).realize(), Tensor(ba_np).realize(), Tensor(gate_np).realize()
+      cs, st = Tensor(cs0_np.copy()).realize(), Tensor(st0_np.copy()).realize()
+      with Context(NV_PREFILL_EARLY_OUT=flag):
+        core = gdn_prefill(qkv, ba, cs, st, cw, dt, sa, v_sp.bind(sp_val), v_toks.bind(tk_val), k_heads=KH, qk_eps=1e-6)
+        z, xq, xd, xs = gdn_post(core, gate, nw, v_toks.bind(tk_val), 1e-6)
+        Tensor.realize(z, xq, xd, xs)
+      return st.numpy(), cs.numpy(), z.numpy(), xq.numpy(), xd.numpy(), xs.numpy()
+
+    for sp_val in (0, 100):
+      for tk_val in (1, 4, 17, 24, 32):
+        with self.subTest(sp=sp_val, toks=tk_val):
+          ref = run_once(0, sp_val, tk_val)
+          got = run_once(2, sp_val, tk_val)
+          for name, a, b in zip(("state", "conv_state", "z", "xq", "xd", "xs"), got, ref):
+            self.assertFalse(np.isnan(a).any(), f"NaN in {name}")
+            self.assertTrue(bool(np.all(a == b)), f"value mismatch in {name} at {sp_val=} {tk_val=}")
+
+    # Poisoned NaN `core` rows >= toks through gdn_post must still yield exact 0.0 / 1e-8 (no NaN leakage)
+    core_poison = Tensor(np.where(np.arange(T)[None, None, :, None] < 13, rng.standard_normal((B, H, T, V)).astype(np.float32), np.nan)).realize()
+    core_clean = Tensor(np.where(np.arange(T)[None, None, :, None] < 13, core_poison.numpy(), 0.0).astype(np.float32)).realize()
+    gate_t = Tensor(gate_np).realize()
+    got_p = gdn_post(core_poison, gate_t, nw, v_toks.bind(13), 1e-6)
+    ref_p = gdn_post(core_clean, gate_t, nw, v_toks.bind(13), 1e-6)
+    Tensor.realize(*got_p, *ref_p)
+    for g, r in zip(got_p, ref_p):
+      ga, ra = g.numpy(), r.numpy()
+      self.assertFalse(np.isnan(ga).any())
+      np.testing.assert_array_equal(ga, ra)
+
+    # Single captured @TinyJit replayed across 32 -> 32 -> 7 -> 32 -> 1 -> 19 -> 32
+    cs_j, st_j = Tensor(cs0_np.copy()).realize(), Tensor(st0_np.copy()).realize()
+    qkv_j, ba_j, gate_j = Tensor(qkv_np).realize(), Tensor(ba_np).realize(), Tensor(gate_np).realize()
+
+    @TinyJit
+    def jit_gdn(sp:UOp, tk:UOp):
+      with Context(NV_PREFILL_EARLY_OUT=2):
+        core = gdn_prefill(qkv_j, ba_j, cs_j, st_j, cw, dt, sa, sp, tk, k_heads=KH, qk_eps=1e-6)
+        z, xq, xd, xs = gdn_post(core, gate_j, nw, tk, 1e-6)
+        Tensor.realize(z, xq, xd, xs)
+        return z, xq, xd, xs
+
+    for step, tk_val in enumerate((32, 32, 7, 32, 1, 19, 32)):
+      cs_j.assign(Tensor(cs0_np.copy())).realize()
+      st_j.assign(Tensor(st0_np.copy())).realize()
+      z, xq, xd, xs = jit_gdn(v_sp.bind(100), v_toks.bind(tk_val))
+      if step >= 2: self.assertIsNotNone(jit_gdn.captured)
+      ref = run_once(0, 100, tk_val)
+      for name, a, b in zip(("state", "conv_state", "z", "xq", "xd", "xs"),
+                            (st_j.numpy(), cs_j.numpy(), z.numpy(), xq.numpy(), xd.numpy(), xs.numpy()), ref):
+        self.assertTrue(bool(np.all(a == b)), f"JIT step={step} {tk_val=} mismatch in {name}")
+
+  def test_27b_gdn_block_schedule_uses_symbolic_scan_loop(self):
+    from test.unit.test_llm_nv_gdn_prep import card_block, nv_gates_open
+    blk = card_block()
+    chunk = 128
+    x = Tensor.randn(1, chunk, blk.config.dim).realize()
+    v_toks, v_sp = UOp.variable("toks", 1, chunk), UOp.variable("start_pos", 0, blk.config.max_context - 1)
+    xin, sp = x[:, :v_toks.bind(24)], v_sp.bind(256)
+    blk._init_state(xin)
+    Tensor.realize(blk.conv_state, blk.recurrent_state)
+    with nv_gates_open(), Context(NV_PREFILL_EARLY_OUT=3):
+      linear, _ = blk(xin, sp).linear_with_vars()
+    scans = [call.src[0] for call in linear.src if call.op is Ops.CALL and isinstance(call.src[0].arg, KernelInfo)
+             and call.src[0].arg.name == "gated_delta_prefill_nv"]
+    self.assertEqual(len(scans), 1)
+    info, src = _lower_sm86(scans[0])
+    self.assertIn("toks", {v.expr for v in info.vars})
+    self.assertIsNotNone(re.search(r"< (?:toks|data\d+_);", src))
+    self.assertNotIn("< 128;", src)
 
 if __name__ == "__main__":
   unittest.main()
