@@ -1832,9 +1832,9 @@ def lookup_accept_tensor(draft_ids:Tensor, p_logits:Tensor, temperature:float|Te
   m = accept.cast(dtypes.int32).contiguous().cumprod(-1).sum(-1).cast(dtypes.int32).contiguous()  # (B,)
   row = lp.gather(1, m.reshape(B, 1, 1).expand(B, 1, V)).squeeze(1)                        # (B,V): log p at row m
   # (B,1): d_m, or -1 after a full accept -- a masked sum, not a gather from a padded view (that one failed codegen verification on CPU)
-  at_m = Tensor.arange(k, dtype=dtypes.int32, device=m.device).reshape(1, k) == m.reshape(B, 1)
+  at_m = Tensor.arange(k, dtype=dtypes.int32).reshape(1, k) == m.reshape(B, 1)
   rejected = at_m.where(draft_ids + 1, 0).sum(-1, keepdim=True) - 1
-  masked = (Tensor.arange(V, dtype=dtypes.int32, device=row.device).reshape(1, V) == rejected).where(float("-inf"), row)
+  masked = (Tensor.arange(V, dtype=dtypes.int32).reshape(1, V) == rejected).where(float("-inf"), row)
   draw = (masked + u_sample.maximum(1e-12).log().neg().log().neg()).argmax(-1, keepdim=True)
   return m, (masked.max(-1, keepdim=True) == float("-inf")).where(row.argmax(-1, keepdim=True), draw)
 
@@ -3044,8 +3044,8 @@ class Transformer:
             chunk = Tensor([[tokens[-1]] + cand], dtype=chunk.dtype, device=chunk.device).realize()
             buf = chunk if buf.device == chunk.device else Tensor([[tokens[-1]] + cand], dtype=buf.dtype, device=buf.device).realize()
             if not greedy:
-              ds = [Tensor([[[d]]], dtype=dtypes.int32, device=q.device) for d, q in zip(cand, q_logits)]
-              Tensor.realize(*(q_logits := tuple((Tensor.arange(q.shape[-1], dtype=dtypes.int32, device=q.device).reshape(1, 1, -1) == d)
+              ds = [Tensor([[[d]]], dtype=dtypes.int32) for d, q in zip(cand, q_logits)]
+              Tensor.realize(*(q_logits := tuple((Tensor.arange(q.shape[-1], dtype=dtypes.int32).reshape(1, 1, -1) == d)
                                                  .where(0.0, float("-inf")).cast(q.dtype).contiguous() for d, q in zip(ds, q_logits))))
         else: chunk, buf, q_logits = tok_last, tok_last.to(dev).realize(), ()  # the max_context boundary: one plain step (once per request)
         if trace_on: draft_ms = (time.perf_counter() - draft_t0) * 1000
