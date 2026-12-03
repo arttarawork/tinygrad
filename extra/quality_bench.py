@@ -647,7 +647,9 @@ def _case_rng_liveness(client: OpenAIClient, _: float | None, __: str | None) ->
     outs.append(norm)
     if norm: first_words.add(norm.split()[0])
   distinct = len(set(outs))
-  ok = distinct >= 3 and len(first_words) >= 2
+  # Require distinct full outputs only (Qwen's strong prior on a single opening word like 'velvet' made first_words>=2
+  # false-fail ~24% of the time even with 20/20 distinct outputs); first_words stays in detail for diagnostics.
+  ok = distinct >= 3
   return CaseOutcome(ok, f"distinct={distinct}/4, first_words={len(first_words)}/4", reqs)
 
 
@@ -1002,7 +1004,7 @@ def run_suite(client: OpenAIClient, cases: list[BenchCase], *, trials: int = 3, 
   }
 
 
-def compare_reports(baseline: dict[str, Any], current: dict[str, Any], max_drop: float = 0.15) -> dict[str, Any]:
+def compare_reports(baseline: dict[str, Any], current: dict[str, Any], max_drop: float = 0.15, min_trial_drop: int = 2) -> dict[str, Any]:
   b_sum, c_sum = baseline["summary"], current["summary"]
   overall_delta = round(c_sum["pass_rate"] - b_sum["pass_rate"], 4)
   cat_deltas: dict[str, dict[str, Any]] = {}
@@ -1016,11 +1018,13 @@ def compare_reports(baseline: dict[str, Any], current: dict[str, Any], max_drop:
   regressions: list[dict[str, Any]] = []
   improvements: list[dict[str, Any]] = []
   for cid in sorted(set(b_cases) & set(c_cases)):
-    d = round(c_cases[cid]["pass_rate"] - b_cases[cid]["pass_rate"], 4)
-    if d <= -max_drop:
-      regressions.append({"id": cid, "baseline": b_cases[cid]["pass_rate"], "current": c_cases[cid]["pass_rate"], "delta": d})
-    elif d >= max_drop:
-      improvements.append({"id": cid, "baseline": b_cases[cid]["pass_rate"], "current": c_cases[cid]["pass_rate"], "delta": d})
+    bc, cc = b_cases[cid], c_cases[cid]
+    d = round(cc["pass_rate"] - bc["pass_rate"], 4)
+    has_counts = all(k in x for x in (bc, cc) for k in ("passed", "trials")) and min(bc["trials"], cc["trials"]) >= 2
+    if d <= -max_drop and (not has_counts or (bc["passed"] - cc["passed"]) >= min_trial_drop):
+      regressions.append({"id": cid, "baseline": bc["pass_rate"], "current": cc["pass_rate"], "delta": d})
+    elif d >= max_drop and (not has_counts or (cc["passed"] - bc["passed"]) >= min_trial_drop):
+      improvements.append({"id": cid, "baseline": bc["pass_rate"], "current": cc["pass_rate"], "delta": d})
   spec_delta = None
   b_spec, c_spec = b_sum.get("spec"), c_sum.get("spec")
   if isinstance(b_spec, dict) and isinstance(c_spec, dict):

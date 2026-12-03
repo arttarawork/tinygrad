@@ -158,6 +158,21 @@ class TestQualityBenchHelpers(unittest.TestCase):
     self.assertEqual(len(diff["regressions"]), 1)
     self.assertAlmostEqual(diff["spec_delta"]["delta_tok_per_iter"], 0.3, places=4)
 
+    # 1-trial flip on a 3-trial case stays inside the noise band; 2-trial drop triggers regression
+    base3 = {"tag": "b", "summary": {"pass_rate": 0.90}, "by_category": {},
+             "cases": [{"id": "c1", "passed": 1, "trials": 3, "pass_rate": 0.3333},
+                       {"id": "c2", "passed": 3, "trials": 3, "pass_rate": 1.0}]}
+    curr_noise = {"tag": "n", "summary": {"pass_rate": 0.86}, "by_category": {},
+                  "cases": [{"id": "c1", "passed": 0, "trials": 3, "pass_rate": 0.0},
+                            {"id": "c2", "passed": 3, "trials": 3, "pass_rate": 1.0}]}
+    self.assertFalse(qb.compare_reports(base3, curr_noise)["regression_detected"])
+    curr_real = {"tag": "r", "summary": {"pass_rate": 0.80}, "by_category": {},
+                 "cases": [{"id": "c1", "passed": 1, "trials": 3, "pass_rate": 0.3333},
+                           {"id": "c2", "passed": 1, "trials": 3, "pass_rate": 0.3333}]}
+    diff_real = qb.compare_reports(base3, curr_real)
+    self.assertTrue(diff_real["regression_detected"])
+    self.assertEqual([r["id"] for r in diff_real["regressions"]], ["c2"])
+
 
 class TestQualityBenchEndToEnd(unittest.TestCase):
   def _run_with_responder(self, responder: Any, cases: list[qb.BenchCase], trials: int = 1) -> tuple[dict[str, Any], list[dict[str, Any]]]:

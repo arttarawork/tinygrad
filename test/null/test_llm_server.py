@@ -589,5 +589,81 @@ class TestLLMServerThreaded(unittest.TestCase):
       srv.shutdown()
       srv.server_close()
 
+  def test_sigterm_exits_cleanly_and_runs_atexit(self):
+    # Matches cli.py's SIGTERM disposition (`signal(SIGTERM, sys.exit(0))`): must exit rc=0 with atexit run
+    # (Device.finalize() / GSP unload on NV) and never hang when idle or busy/queued.
+    import os, pathlib, signal, subprocess, sys
+    repo_root = str(pathlib.Path(__file__).resolve().parents[2])
+    child_code = f"""
+import atexit, json, signal, sys, threading, time
+sys.path.insert(0, {repo_root!r})
+from unittest.mock import Mock
+from tinygrad.llm.cli import FallbackTemplate
+from tinygrad.llm.serve import LLMServer
+
+threaded = sys.argv[1] == "1"
+atexit.register(lambda: print("ATEXIT_OK", flush=True))
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+
+tok = Mock()
+tok.encode = Mock(side_effect=lambda s: [] if s == "<|image_pad|>" else [1, 2, 3])
+tok.decode = Mock(return_value="ok")
+tok.stream_decoder = Mock(side_effect=lambda: (lambda tid=None: "x" if tid is not None else ""))
+tok.preset, tok.bos_id, tok.eos_id, tok.eot_id = "llama3", 1, 999, None
+tok.is_end = Mock(side_effect=lambda tid: tid == 999)
+
+model = Mock()
+model.max_context = 64
+model.get_start_pos = Mock(return_value=0)
+def slow_gen(ids, **kwargs):
+  print("GEN_START", flush=True)
+  for _ in range(200):
+    time.sleep(0.05)
+    yield 300
+  yield 999
+model.generate = Mock(side_effect=slow_gen)
+
+srv = LLMServer(("127.0.0.1", 0), model, "sig-model", tok, FallbackTemplate(tok), threaded=threaded)
+print(f"PORT={{srv.server_address[1]}}", flush=True)
+srv.serve_forever(poll_interval=0.05)
+"""
+    env = {**os.environ, "DEV": "CPU", "PYTHONPATH": repo_root}
+    for threaded, busy in ((False, False), (False, True), (True, False), (True, True)):
+      with self.subTest(threaded=threaded, busy=busy):
+        proc = subprocess.Popen([sys.executable, "-c", child_code, "1" if threaded else "0"],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        socks = []
+        try:
+          assert proc.stdout is not None
+          port = None
+          for line in proc.stdout:
+            if line.startswith("PORT="):
+              port = int(line.split("=", 1)[1].strip())
+              break
+          if port is None: self.fail(f"child exited early: rc={proc.wait(timeout=2)} stderr={proc.stderr.read() if proc.stderr else ''}")
+          if busy:
+            import socket
+            body = json.dumps({"model": "sig-model", "messages": [{"role": "user", "content": "hi"}], "stream": True}).encode()
+            req = (f"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+                   f"Content-Length: {len(body)}\r\n\r\n").encode() + body
+            for _ in range(3 if threaded else 1):
+              s = socket.create_connection(("127.0.0.1", port), timeout=5)
+              s.sendall(req)
+              socks.append(s)
+            for line in proc.stdout:
+              if line.strip() == "GEN_START": break
+          t0 = time.monotonic()
+          proc.send_signal(signal.SIGTERM)
+          out, err = proc.communicate(timeout=5)
+          elapsed = time.monotonic() - t0
+          self.assertEqual(proc.returncode, 0, f"stderr={err}")
+          self.assertIn("ATEXIT_OK", out)
+          self.assertLess(elapsed, 4.0)
+        finally:
+          for s in socks: s.close()
+          if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
 if __name__ == '__main__':
   unittest.main()
