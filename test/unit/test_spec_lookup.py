@@ -169,13 +169,120 @@ class TestLookupWarmup(unittest.TestCase):
     with Context(SPEC_LOOKUP=1):
       model.warmup(spec_k=3)
       keys = set(model.spec_jit), set(model.jit)
+      self.assertTrue({("accept_lookup", 2), ("accept_lookup", 3), ("accept_lookup", 4)} <= keys[0], keys[0])
       self.assertNotIn("_lookup_source", vars(model))
     ref = _ref(VARIED_PROMPT, 20)
     all_ids = list(VARIED_PROMPT) + ref
     for temperature in (0.0, 1.0):
-      got, iters, _ = _lookup_run(VARIED_PROMPT, 20, lambda t, n: (0, all_ids[len(t):len(t) + n]), temperature=temperature, model=model)
-      if temperature == 0.0: self.assertEqual(got, ref)
-      self.assertEqual((set(model.spec_jit), set(model.jit)), keys)  # nothing new captured on the request
+      for k in (1, 2, 3):
+        got, _, _ = _lookup_run(VARIED_PROMPT, 20, lambda t, n: (0, all_ids[len(t):len(t) + n]), temperature=temperature, k=k, model=model)
+        if temperature == 0.0: self.assertEqual(got, ref)
+        self.assertEqual((set(model.spec_jit), set(model.jit)), keys)  # nothing new captured on the request
+
+class TestLookupTier1Fast(unittest.TestCase):
+  """AG.11a: tier-1 lookup runs zero eager Tensor.realize / live-graph walks (greedy and sampled), preserves the exact
+  Leviathan marginal through the captured _accept_lookup_step graph, and keeps MTP cache state identical to pure MTP."""
+
+  def test_warm_lookup_iteration_has_zero_eager_launches(self):
+    import tinygrad.tensor as tensor_mod, tinygrad.engine.jit as jit_mod
+    from tinygrad.uop.ops import Ops
+    ref = _ref(VARIED_PROMPT, 48)
+    all_ids = list(VARIED_PROMPT) + ref
+    def oracle(n_ok:int):
+      def src(lk, toks, n):
+        true = all_ids[len(toks):len(toks) + n]
+        return 0, true[:n_ok] + [(t + 1) % VOCAB for t in true[n_ok:]]
+      return src
+    for temperature in (0.0, 1.0):
+      for n_ok in (1, 3):
+        with self.subTest(temperature=temperature, n_ok=n_ok):
+          model = _load_gdn_varied()
+          model._lookup_source = oracle(n_ok)
+          log: list[tuple[str, int]] = []
+          walks = [0]
+          orig_t, orig_j, orig_a = tensor_mod.run_linear, jit_mod.run_linear, tensor_mod._apply_map_to_tensors
+          def spy(name, orig):
+            def f(linear, *a, **kw):
+              log.append((name, sum(1 for c in linear.src if c.op is Ops.CALL)))
+              return orig(linear, *a, **kw)
+            return f
+          def spy_apply(m, name):
+            walks[0] += 1
+            return orig_a(m, name)
+          with Context(SPEC_LOOKUP=1, SPEC_LOOKUP_BACKOFF=0, SPEC_LOOKUP_W=1):
+            gen = model.speculative_generate(list(VARIED_PROMPT), k=3, temperature=temperature)
+            for _ in range(12): next(gen)  # prefill + initial capture iterations
+            tensor_mod.run_linear, jit_mod.run_linear, tensor_mod._apply_map_to_tensors = spy("eager", orig_t), spy("replay", orig_j), spy_apply
+            try:
+              per_iter = []
+              for _ in range(16):
+                n0, w0 = len(log), walks[0]
+                next(gen)
+                if len(log) > n0 or walks[0] > w0: per_iter.append((log[n0:], walks[0] - w0))
+            finally:
+              tensor_mod.run_linear, jit_mod.run_linear, tensor_mod._apply_map_to_tensors = orig_t, orig_j, orig_a
+            gen.close()
+          self.assertGreaterEqual(len(per_iter), 3)
+          for launches, n_walks in per_iter:
+            self.assertEqual([c for kind, c in launches if kind == "eager"], [], f"eager launch in warm lookup iter: {launches}")
+            self.assertEqual(n_walks, 0, f"live-graph walk in warm lookup iter: {n_walks}")
+
+  def test_captured_accept_lookup_step_marginal_matches_p(self):
+    # Distribution test directly through the captured ("accept_lookup", 4) TinyJit graph (deterministic draft d:
+    # accept with p(d), else resample from p with d zeroed and renormalized; fresh RNG draws across replays).
+    from tinygrad.uop.ops import UOp
+    from tinygrad.llm.model import _lookup_row
+    model = _load_gdn_varied()
+    model.mtp_head.ready(model, 3)
+    dev = model.output.weight.device
+    Tensor.manual_seed(11)
+    Tensor.realize(*Tensor._next_counter(dev, 0), Tensor._device_rng_counters[dev])
+    V, D, N = 5, model.token_embd.weight.shape[1], 1000
+    p = np.array([0.40, 0.10, 0.20, 0.05, 0.25], dtype=np.float32)
+    p_row = np.full(VOCAB, -1e9, dtype=np.float32)
+    p_row[:V] = np.log(p)
+    verify_logits = Tensor(np.broadcast_to(p_row, (1, 4, VOCAB)).copy(), device=dev).realize()
+    verify_h = Tensor.zeros(1, 4, D, device=model.blk[-1].device).contiguous().realize()
+    temp_t = Tensor([1.0], device=dev).realize()
+    v_mtp_pos = UOp.variable("mtp_pos", 0, model.max_context - 1)
+    bufs: dict[tuple[int, str], Tensor] = {}
+    for d in (0, 3):
+      with self.subTest(d=d):
+        chunk = _lookup_row(bufs, [0, d, 1, 2], dev)
+        emitted, accepted_first, rejected_draws = [], 0, []
+        for _ in range(N):
+          rb, _, _ = model._spec_replay(("accept_lookup", 4), model._accept_lookup_step, verify_logits, verify_h, chunk, temp_t, v_mtp_pos.bind(1))
+          m, fin = rb.tolist()
+          if m >= 1:
+            accepted_first += 1
+            emitted.append(d)
+          else:
+            emitted.append(fin)
+            rejected_draws.append(fin)
+        self.assertGreaterEqual(model.spec_jit[("accept_lookup", 4)].cnt, 2)
+        np.testing.assert_allclose(accepted_first / N, p[d], atol=0.05)
+        np.testing.assert_allclose(np.bincount(emitted, minlength=V)[:V] / N, p, atol=0.05)
+        self.assertTrue(all(x != d for x in rejected_draws), "rejected draw must never equal deterministic draft d")
+
+  def test_sampled_low_temp_matches_greedy_and_mtp_cache(self):
+    # At temperature=1e-4, p is one-hot on the greedy token: sampled tier-1 lookup must match greedy token-for-token
+    # and leave the exact same MTP KV cache as a pure MTP run.
+    ref = _ref(VARIED_PROMPT, 24)
+    all_ids = list(VARIED_PROMPT) + ref
+    Tensor.manual_seed(5)
+    got, iters, model = _lookup_run(VARIED_PROMPT, 24, lambda t, n: (0, all_ids[len(t):len(t) + n]) if len(t) < len(VARIED_PROMPT) + 8 else (-1, []),
+                                    temperature=1e-4, k=3, SPEC_LOOKUP_W=1)
+    self.assertEqual(got, ref)
+    self.assertTrue(any(si[3:] == ("lookup",) for si in iters))
+    self.assertTrue(any(len(si) == 3 for si in iters))
+    base = _load_gdn_varied()
+    gen = base.speculative_generate(list(VARIED_PROMPT), k=3, temperature=0.0)
+    self.assertEqual([v for _, v in zip(range(24), gen)], got)
+    gen.close()
+    lo, hi = len(VARIED_PROMPT), len(VARIED_PROMPT) + 12
+    a, b = (x.mtp_head.block.cache_kv[:, :, :, lo:hi].float().numpy() for x in (model, base))
+    self.assertGreater(np.abs(b).max(), 0.1)
+    np.testing.assert_allclose(a, b, atol=2e-2, rtol=2e-2)
 
 # tier 2 (wide). CPU caps a GDN model's prefill chunk at 1 (gdn_chunk_for), so these run under GDN_CHUNK=W: the wide verify, its REDO
 # and the prompt prefill share that one symbolic-width family, as on the card.
@@ -202,6 +309,30 @@ class TestLookupAcceptTensor(unittest.TestCase):
     # p(d) == 1 after the min_p cut, rejected by a uniform of exactly 1: the masked row is all -inf -> its argmax, not garbage
     m, final = lookup_accept_tensor(Tensor([[0]], dtype="int32"), logits, 1.0, Tensor([[1.0 + 1e-6]]), Tensor([[0.5, 0.5, 0.5]]), min_p=0.5)
     self.assertEqual((m.tolist(), final.tolist()), ([0], [[0]]))
+
+  def test_multi_draft_k3_marginal_and_min_p(self):
+    # k=3 deterministic drafts [d0, d1, d2]: pos 0 emitted is marginally p0, and conditioned on accepting pos 0 (m>=1),
+    # pos 1 emitted is marginally p1, with min_p truncation applied identically to generate().
+    p0, p1, p2, pb = [0.50, 0.25, 0.15, 0.05, 0.05], [0.10, 0.45, 0.25, 0.15, 0.05], [0.20, 0.20, 0.40, 0.10, 0.10], [0.2] * 5
+    def cut(d, mp): return (t := np.where(np.array(d) >= mp * max(d), d, 0.0)) / t.sum()
+    B = 20000
+    logits = Tensor(np.log(np.array([p0, p1, p2, pb], dtype=np.float32))).unsqueeze(0).expand(B, 4, 5)
+    for min_p in (0.0, 0.25):
+      with self.subTest(min_p=min_p):
+        Tensor.manual_seed(23)
+        drafts = Tensor([[0, 1, 2]], dtype="int32").expand(B, 3)
+        m, final = lookup_accept_tensor(drafts, logits, 1.0, Tensor.rand(B, 3), Tensor.rand(B, 5), min_p=min_p)
+        mn, fn = m.numpy(), final.numpy()[:, 0]
+        p0c, p1c = cut(p0, min_p), cut(p1, min_p)
+        emit0 = np.where(mn >= 1, 0, fn)
+        np.testing.assert_allclose((mn >= 1).mean(), p0c[0], atol=0.02)
+        np.testing.assert_allclose(np.bincount(emit0, minlength=5) / B, p0c, atol=0.02)
+        self.assertFalse((fn[mn == 0] == 0).any())
+        mask1 = mn >= 1
+        emit1 = np.where(mn[mask1] >= 2, 1, fn[mask1])
+        np.testing.assert_allclose((mn[mask1] >= 2).mean(), p1c[1], atol=0.025)
+        np.testing.assert_allclose(np.bincount(emit1, minlength=5) / mask1.sum(), p1c, atol=0.025)
+        self.assertFalse((fn[mn == 1] == 1).any())
 
 class TestWide(unittest.TestCase):
   N = 40

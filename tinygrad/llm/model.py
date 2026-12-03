@@ -399,6 +399,19 @@ def _read_int32_scalar(t:Tensor) -> int:
     return int(cast(Buffer, t.uop.buffer).as_memoryview().cast("i")[0])
   return int(t.item())
 
+def _lookup_row(bufs:dict[tuple[int, str], Tensor], vals:list[int], dev:str|tuple[str, ...]|None) -> Tensor:
+  """AG.11a: write a small (1, n) int32 token row into a persistent realized buffer via Buffer.copy_from
+  (no eager Tensor.realize / live-graph walk per tier-1 lookup iteration; keeps the exact 2D BUFFER JIT signature)."""
+  if not isinstance(dev, str): return Tensor([vals], dtype=dtypes.int32, device=dev).realize()
+  key = (len(vals), dev)
+  raw = struct.pack(f"<{len(vals)}i", *vals)
+  if (t := bufs.get(key)) is None:
+    t = Tensor.empty(1, len(vals), dtype=dtypes.int32, device=dev)
+    cast(Buffer, t.uop.buffer).ensure_allocated()
+    bufs[key] = t
+  cast(Buffer, t.uop.buffer).copy_from(Buffer("PYTHON", len(vals), dtypes.int32, opaque=memoryview(bytearray(raw))))
+  return t
+
 def kv_cache_dtype() -> DType:
   """Attention/MLA KV cache dtype: fp16 by default (halves the cache that scales with max_context --
   the dominant decode-memory cost). KV_F32=1 reverts to dtypes.default_float, e.g. to isolate an accuracy
@@ -2318,12 +2331,13 @@ class Transformer:
       # T4.132: the partial-accept adopt family (spec_track slot -> live GDN state; the VERIFY drives above made spec_track)
       if self.has_recurrent_block:
         for _ in range(2): self._spec_replay(("adopt",), self._adopt_step, UOp.variable("spec_m", 0, GDN_DECODE_TOKENS - 2).bind(0))
-      # T4.152: a lookup iteration per temperature (the drafts from a patched _lookup_source): it replays the chain / VERIFY / accept
-      # families warmed above; the sampled one also compiles its one-hot q kernel here
+      # T4.152 / AG.11a: warm tier-1 lookup iterations for every width 1..spec_k and both temperatures, capturing ("accept_lookup", kk+1)
       if SPEC_LOOKUP.value:
-        for temperature in (0.0, 1.0):
-          self._lookup_source = lambda lk, toks, n: (1, [0] * n) if len(toks) == 3 else (-1, [])  # type: ignore[method-assign,assignment]
-          for _ in range(2): list(zip(range(3), self.speculative_generate([0, 0], k=spec_k, temperature=temperature)))
+        with Context(SPEC_LOOKUP_W=1):
+          for temperature in (0.0, 1.0):
+            for kk in range(1, spec_k + 1):
+              self._lookup_source = lambda lk, toks, n: (1, [0] * n) if len(toks) == 3 else (-1, [])  # type: ignore[method-assign,assignment]
+              for _ in range(2): list(zip(range(3), self.speculative_generate([0, 0], k=kk, temperature=temperature)))
         del self._lookup_source
       # T4.152 tier 2: the wide iteration's graphs (the checkpoint, the accept per temperature) and eager kernels at width W, under
       # SPEC_LOOKUP_CONFIRM=0: a full accept, a partial one redone through VERIFY and one redone through the prefill family, per
@@ -2738,6 +2752,25 @@ class Transformer:
       cast(Tensor, self.mtp_head.block(self.mtp_head._block_in(self, verify_h[:, :k_eff], drafts), mtp_pos)).realize()
     return outs
 
+  def _accept_lookup_step(self, verify_logits:Tensor, verify_h:Tensor, chunk:Tensor, temp:Tensor, mtp_pos:UOp) -> tuple[Tensor, ...]:
+    """AG.11a: sampled tier-1 lookup accept as one captured graph using lookup_accept_tensor (deterministic drafts, no q_logits).
+    Replaces the eager 3x248k one-hot q_logits realize + spec_accept_tensor (~18 ms/iter on the card). Returns [m, final_m] (2,),
+    the next anchor (1,1), and h_last = verify_h[:, m] (1,1,D), and runs the same MTP cache rewrite as _accept_step."""
+    n = cast(int, chunk.shape[1])
+    k_eff, drafts = n - 1, chunk[:, 1:]
+    m_t, final = lookup_accept_tensor(drafts.to(verify_logits.device), verify_logits, temp,
+                                      Tensor.rand(1, k_eff, device=cast(str, verify_logits.device)),
+                                      Tensor.rand(1, cast(int, verify_logits.shape[-1]), device=cast(str, verify_logits.device)), min_p=MIN_P)
+    m_t = m_t.cast(dtypes.int32).contiguous()
+    anchor = final.cast(dtypes.int32).reshape(1, 1).contiguous()
+    D = cast(int, verify_h.shape[-1])
+    h_next = verify_h.gather(1, m_t.to(verify_h.device).reshape(1, 1, 1).expand(1, 1, D)).contiguous()
+    outs: tuple[Tensor, ...] = (m_t.reshape(1).cat(anchor.reshape(1)).contiguous(), anchor, h_next)
+    if k_eff:
+      assert self.mtp_head is not None
+      cast(Tensor, self.mtp_head.block(self.mtp_head._block_in(self, verify_h[:, :k_eff], drafts), mtp_pos)).realize()
+    return outs
+
   def _spec_track_slots(self, k:int) -> None:
     """T4.132: every GDN block's spec_track holds k slots -- the widest VERIFY (k+1 tokens) has k partial accepts -- not the most the
     kernels allow (k=2: 2 x 151 MB at 27B geometry instead of 3). Growing it reallocates the buffers on the next VERIFY, so the graphs
@@ -2977,6 +3010,7 @@ class Transformer:
     lk = LookupIndex(SPEC_LOOKUP_NGRAM.value) if SPEC_LOOKUP.value else None
     lk_backoff_until, lk_last_zero = 0, -1
     lk_banned: set[int] = set()
+    lk_bufs: dict[tuple[int, str], Tensor] = {}
     # tier 2 (wide): W, and the run of consecutive accepted lookup drafts from one source distance (lk_conf drafts from lk_conf_src)
     lk_w, lk_confirm, lk_conf, lk_conf_src = min(SPEC_LOOKUP_W.value or chunk_size, chunk_size), SPEC_LOOKUP_CONFIRM.value, 0, -1
     try:
@@ -3058,16 +3092,13 @@ class Transformer:
           else: drafted = cast(tuple[Tensor, ...], self._spec_replay(("chain", k_eff), self._draft_chain, h_last, tok_last, temp_t, *pos))
           chunk, buf, q_logits = drafted[0], drafted[1], drafted[2:] if not greedy else ()  # greedy reads no q
           if cand:
-            # T4.152: the lookup's tokens replace the chain's drafts in VERIFY and the accept test. The chain still runs (~2 ms on the
-            # card): its step 0 writes the MTP cache slot start_pos and the accept rewrites slots start_pos+1.. from VERIFY's hidden
-            # and these tokens, so the MTP cache stays exactly as after a normal iteration -- no catch-up. Sampled: the draft is
-            # deterministic, q = 1 on it (-inf elsewhere), so spec_accept_tensor accepts it with p(d) and resamples from p minus d.
-            chunk = Tensor([[tokens[-1]] + cand], dtype=chunk.dtype, device=chunk.device).realize()
-            buf = chunk if buf.device == chunk.device else Tensor([[tokens[-1]] + cand], dtype=buf.dtype, device=buf.device).realize()
-            if not greedy:
-              ds = [Tensor([[[d]]], dtype=dtypes.int32) for d, q in zip(cand, q_logits)]
-              Tensor.realize(*(q_logits := tuple((Tensor.arange(q.shape[-1], dtype=dtypes.int32).reshape(1, 1, -1) == d)
-                                                 .where(0.0, float("-inf")).cast(q.dtype).contiguous() for d, q in zip(ds, q_logits))))
+            # T4.152 / AG.11a: the lookup's tokens replace the chain's drafts in VERIFY and the accept test via a persistent
+            # realized buffer (zero eager Tensor.realize). The chain still writes MTP slot start_pos here; sampled acceptance
+            # uses captured lookup_accept_tensor in ("accept_lookup", n) instead of eager one-hot q_logits.
+            row = [tokens[-1]] + cand
+            chunk = _lookup_row(lk_bufs, row, chunk.device)
+            buf = chunk if buf.device == chunk.device else _lookup_row(lk_bufs, row, buf.device)
+            q_logits = ()
         else: chunk, buf, q_logits = tok_last, tok_last.to(dev).realize(), ()  # the max_context boundary: one plain step (once per request)
         if trace_on: draft_ms = (time.perf_counter() - draft_t0) * 1000
 
@@ -3094,19 +3125,27 @@ class Transformer:
         # accepted position; causal -- row m never saw a draft past it) into its own output buffers, the next chain's
         # inputs, and rewrites the MTP block's cache slots from VERIFY's hidden (see _accept_step).
         if trace_on: accept_t0 = time.perf_counter()
-        acc_args = (verify_logits, verify_h, chunk, temp_t, v_mtp_pos.bind(start_pos + 1), *q_logits)
-        accepted_t = cast(tuple[Tensor, ...], self._spec_replay(("accept", n, greedy), functools.partial(self._accept_step, greedy), *acc_args)
-                          if k_eff else self._accept_step(greedy, *acc_args))
-        tok_last, h_last = accepted_t[1], accepted_t[2]
-        readback = cast(list[int], accepted_t[0].tolist())  # THE sync: draft chain + VERIFY + the accept test
-        m, chunk_ids, final_ids = readback[0], readback[1:1 + n], readback[1 + n:]
-        assert 0 <= m <= k_eff and len(chunk_ids) == len(final_ids) == n, f"{m=} {k_eff=} {n=}"
+        if cand and not greedy:
+          accepted_t = cast(tuple[Tensor, ...], self._spec_replay(("accept_lookup", n), self._accept_lookup_step,
+                                                                  verify_logits, verify_h, chunk, temp_t, v_mtp_pos.bind(start_pos + 1)))
+          tok_last, h_last = accepted_t[1], accepted_t[2]
+          m, fin = cast(list[int], accepted_t[0].tolist())
+          chunk_ids, final_ids = [tokens[-1]] + cand, [fin]
+          assert 0 <= m <= k_eff, f"{m=} {k_eff=}"
+        else:
+          acc_args = (verify_logits, verify_h, chunk, temp_t, v_mtp_pos.bind(start_pos + 1), *q_logits)
+          accepted_t = cast(tuple[Tensor, ...], self._spec_replay(("accept", n, greedy), functools.partial(self._accept_step, greedy), *acc_args)
+                            if k_eff else self._accept_step(greedy, *acc_args))
+          tok_last, h_last = accepted_t[1], accepted_t[2]
+          readback = cast(list[int], accepted_t[0].tolist())  # THE sync: draft chain + VERIFY + the accept test
+          m, chunk_ids, final_ids = readback[0], readback[1:1 + n], readback[1 + n:]
+          assert 0 <= m <= k_eff and len(chunk_ids) == len(final_ids) == n, f"{m=} {k_eff=} {n=}"
         if debug_on:  # T4.132: a second sync, debug only -- what VERIFY actually produced for this chunk
           lg = verify_logits.float()[0]
           print(f"[SPEC_DEBUG] start_pos={start_pos} k_eff={k_eff} m={m} chunk={chunk_ids} verify_argmax={lg.argmax(-1).tolist()} final={final_ids} "
                 f"nan_per_row={(lg != lg).sum(-1).tolist()} inf_per_row={(lg.abs() == float('inf')).sum(-1).tolist()}", file=sys.stderr, flush=True)
         spec_check_ids(chunk_ids + final_ids, vocab, f"start_pos={start_pos} m={m} chunk={chunk_ids} final={final_ids}")
-        accepted = chunk_ids[1:1 + m] + [final_ids[m]]  # d0..d_{m-1} plus the bonus/correction token: m+1 total
+        accepted = chunk_ids[1:1 + m] + [final_ids[0] if cand and not greedy else final_ids[m]]  # d0..d_{m-1} plus bonus/correction: m+1 total
         if trace_on: accept_ms = (time.perf_counter() - accept_t0) * 1000
 
         # T4.132: a partial accept (m < k_eff) also folded the wrong drafts d_m.. into every GDN block's state; each block's VERIFY
