@@ -1664,7 +1664,7 @@ class HCMixer:
   nv_weight: Tensor|None = None  # Q4.4c: the norm weight's fp32 copy for the NV mixer kernels, set by prepare_nv
   def prepare_nv(self) -> None:
     w = self.norm["weight"]
-    if nv_quant_supported(w.device) and hc_mix_geometry_ok(w.shape[0] // self.hc, self.hc, self.rank):
+    if nv_quant_supported(w.device) and hc_mix_geometry_ok(int(w.shape[0]) // self.hc, self.hc, self.rank):
       self.nv_weight = w.float().contiguous().realize()
   def __call__(self, res:Tensor, want_fp16:bool=False) -> tuple[Tensor, Tensor|None]:
     B, T, C = res.shape
@@ -2863,7 +2863,7 @@ class Transformer:
       blk.prepare_nv_norms()  # T4.125b: same reason
       if isinstance(blk, GatedDeltaNetBlock): blk.prepare_nv_decode()  # T4.123f+g: same reason
       if config.hc and hasattr(blk, "ffn_gate_exps"):  # Q4.4c: qwen4exp's routed experts on the NV gemv (FFNBlock._nv_experts)
-        for w in (blk.ffn_gate_exps, blk.ffn_up_exps, blk.ffn_down_exps): w.prepare_nv()
+        for ew in (blk.ffn_gate_exps, blk.ffn_up_exps, blk.ffn_down_exps): ew.prepare_nv()
     if model.mtp_head is not None: model.mtp_head.block.prepare_nv_norms()
     for m in (model.output_norm, getattr(model.mtp_head, "hc_head", None)):  # Q4.4c: the final mixers (HCMixer.prepare_nv)
       if isinstance(m, HCMixer): m.prepare_nv()
