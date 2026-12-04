@@ -97,7 +97,8 @@ def nv_gates_open():
   with Context(NV_CUSTOM_QUANT=1), mock.patch("tinygrad.llm.model.nv_quant_supported", return_value=True), \
        mock.patch("tinygrad.llm.kernels.nv_quant.nv_quant_supported", return_value=True), \
        mock.patch("tinygrad.llm.model.nv_decode_kernel_supported", return_value=True), \
-       mock.patch("tinygrad.llm.model.nv_decode_attention_ok", return_value=True):
+       mock.patch("tinygrad.llm.model.nv_decode_attention_ok", return_value=True), \
+       mock.patch("tinygrad.llm.kernels.nv._decode_lanes", return_value=32):  # the card form of gdn_decode (the CPU form is 1 lane)
     yield
 
 def census(path:pathlib.Path, max_context:int=4096) -> dict[str, collections.Counter]:

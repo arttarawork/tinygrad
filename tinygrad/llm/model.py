@@ -1397,7 +1397,7 @@ class GatedDeltaNetBlock(FFNBlock):
                 and nv_quant_supported(self.ssm_out.weight.device))
       res = nv_gdn_decode(self.attn_qkv(x), self.attn_gate(x), beta_alpha, self.conv_state, self.recurrent_state,
                           *self.nv_decode_weights, start_pos, k_heads=self.num_k_heads, qk_eps=1e-6, norm_eps=self.ssm_norm.eps,
-                          track=self.spec_track if capture else None, q8=q8)
+                          track=self.spec_track if capture else None, q8=q8, sigmoid_gate=self.config.gdn_sigmoid_gate)
       assert not capture or T - 1 <= cast(tuple[Tensor, Tensor], self.spec_track)[1].shape[0], f"{T=}: more tokens than spec_track slots"
       if not isinstance(res, tuple): return self.ssm_out(res)
       z, zq, zd = res
@@ -1694,15 +1694,22 @@ class HCTransformerBlock(HCBlockMixin, TransformerBlock):
     if hasattr(self, "indexer"): self.indexer.init_state(self.config.max_context, x.device)
 
 class HCGatedDeltaNetBlock(HCBlockMixin, GatedDeltaNetBlock):
-  """qwen4exp GDN block: the qwen35 GDN (sigmoid output gate: config.gdn_sigmoid_gate) on the hc residual. Generic GDN glue only: the NV
-  decode/prefill glue kernels apply silu(z) (prepare_nv_decode does nothing); the fused NV scan itself is gate-free and stays."""
+  """qwen4exp GDN block: the qwen35 GDN (sigmoid output gate: config.gdn_sigmoid_gate) on the hc residual. Q4.4c: the NV decode glue
+  (nv.py's gdn_decode, sigmoid gate) serves its decode steps; prefill keeps the generic glue (nv_gdn_prep's kernels apply silu(z))."""
   def __init__(self, config:TransformerConfig, ssm:SSMConfig):
     GatedDeltaNetBlock.__init__(self, config, ssm)
     self._hc_init(config)
-    # ponytail: from_gguf row-slices the merged attn_qkv_gate/ssm_beta_alpha dequant views, which set_quantized would misread as the whole
-    # packed tensor -- these four take the generic dequant + matmul. Slice the raw blocks instead when the card path (Q4.4) wants them.
+    # from_gguf row-slices the merged attn_qkv_gate/ssm_beta_alpha dequant views, which Linear's lazy set_quantized probe would misread as
+    # the whole packed tensor -- generic dequant + matmul unless prepare_nv_decode quantizes them as row ranges of the raw blocks
     for lin in (self.attn_qkv, self.attn_gate, self.ssm_beta, self.ssm_alpha): lin.use_custom_quant = False
-  def prepare_nv_decode(self) -> None: pass
+  def prepare_nv_decode(self) -> None:
+    # Q4.4c: each row slice of a merged ggml tensor gets packed views of its own rows (set_quantized's rows), so the NV decode gemv runs it
+    for lin in (self.attn_qkv, self.attn_gate):
+      if (u := lin.weight.uop).op is Ops.SHRINK and u.marg[1] == (0, lin.in_features):  # marg: (offset, size) per axis
+        lin.set_quantized(Tensor(u.src[0]), rows=(u.marg[0][0], u.marg[0][0] + u.marg[0][1]))
+        lin.use_custom_quant = lin.ggml_type is not None
+    GatedDeltaNetBlock.prepare_nv_decode(self)
+  def _nv_prefill_ok(self, device:str|tuple[str, ...]|None) -> bool: return False
 
 def ple_row_ids(cfg:PLEConfig, tokens:list[int], start:int, n:int, images:list[tuple[int, int]]|None=None) -> list[int]:
   """The table rows of positions start..start+n-1 of `tokens`, cfg.n_heads per position (llama.cpp qwen4exp.cpp:1311-1382). ctx[0] is the
