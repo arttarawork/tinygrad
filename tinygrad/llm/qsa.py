@@ -10,10 +10,12 @@ Per query token at cache rank r (text: rank == cache index == rope position - ro
 When (r+1)%4 == 0 the token's own pool is complete and only kept if it wins the top-k (always, while n_visible <= top_k//4).
 Below the budget (r+1 <= top_k + 3) the mask equals the dense causal mask.
 
-Selection is exact: a per-row binary search on the scores' fp32 bit patterns (non-negative floats order like int32) finds the
-k-th score; ties at the threshold go to the lowest pool index (llama.cpp's std::partial_sort leaves ties unspecified).
+Selection is exact: a radix select on the scores' fp32 bit patterns (non-negative floats order like int32) finds the k-th pool score;
+ties at the threshold go to the lowest pool index (llama.cpp's std::partial_sort leaves ties unspecified). Q4.4a: decode/VERIFY steps
+gather the selected rows (update_and_gather) instead of masking dense attention (update_and_mask, kept for prefill chunks).
 """
 import math
+from typing import Callable
 from tinygrad import Tensor, nn, dtypes
 from tinygrad.dtype import DType
 from tinygrad.uop.ops import UOp
@@ -64,16 +66,14 @@ class QSAIndexer:
     kr, kp = bs["idx_k_raw"], bs["idx_k_pool"]
     return [self.k_raw[:kr.shape[0]].assign(kr.to(self.k_raw.device)), self.k_pool[:kp.shape[0]].assign(kp.to(self.k_pool.device))]
 
-  def update_and_mask(self, x:Tensor, start_pos:int|UOp, pos:Tensor, rope_delta:int|UOp=0) -> Tensor:
-    """x: (1, T, dim) the block's normed input (T a concrete int or a bound Variable). pos: a realized int32 arange of at least
-    max_context + max chunk entries (the block's FFNBlock._positions(x)). rope_delta: rope position - cache position (0 for text).
-    Returns the (1, 1, T, start_pos+T) additive mask (0 keep / -inf drop) that replaces the causal mask.
-    Every symbolic size here is T or start_pos+T: a floordiv in a buffer size (pool counts) fails the kernel-graph spec, so pools are
-    handled per cell (a pool's 4 cells carry its score 4 times; counts are in cells)."""
+  def _select(self, x:Tensor, start_pos:int|UOp, pos:Tensor, rope_delta:int|UOp, digit_bits:int) -> tuple[Tensor, Tensor, Tensor]:
+    """Writes this chunk's indexer rows; returns (picked (T, NP) bool over the fixed pool axis NP = (max_context+max_chunk)//pool, n_vis (T, 1)
+    complete pools at or before each query, qpos (T,) each query's cache rank). Every symbolic size is T or start_pos+T: a floordiv in a
+    buffer size (a pool count) fails the kernel-graph spec, so the pools are scored on the fixed NP axis, invisible pools masked out."""
     B, T, _ = x.shape
     assert B == 1, "QSA indexer cache is single-sequence"
     assert x.max_shape[1] <= self.max_chunk, f"chunk bound {x.max_shape[1]} > max_chunk {self.max_chunk}"
-    P, Dk, end, dev = self.pool, self.head_dim, start_pos + T, x.device
+    P, Dk, end = self.pool, self.head_dim, start_pos + T
     inv_freq = 1.0 / (self.rope_theta ** ((pos[:self.rope_dim // 2] * 2).float() / self.rope_dim))  # == rope_inv_freq (no yarn)
     # 1. raw keys into the cache (cell c at row c+P-1)
     k_raw = Tensor(self.k_raw.uop.after(self.k_raw[start_pos+P-1:end+P-1].uop.store(self.k_proj(x)[0].cast(self.k_raw.dtype).uop)))
@@ -82,34 +82,58 @@ class QSAIndexer:
     qpos = pos[:T] + start_pos  # type: ignore[operator]                                                                      # (T,) cache rank of each query
     pooled = _rope(self.k_norm(window), qpos - (P - 1) + rope_delta, inv_freq)  # type: ignore[operator]
     k_pool = Tensor(self.k_pool.uop.after(self.k_pool[start_pos:end].uop.store(pooled.cast(self.k_pool.dtype).uop)))
-    # 3. score of every cell's pool (T, end): its pool's key sits in the pool's last row
-    n = (self.max_context + self.max_chunk) // P
-    k_cell = k_pool.reshape(n, P, Dk)[:, P-1:P].expand(n, P, Dk).reshape(n*P, Dk)[:end].float()
+    # 3. one score per pool (T, NP): pool j's key sits in row P*j+P-1
+    # ponytail: the fixed axis makes every step cost a max_context-sized selection (262k: 65.7k pools x 128 fp32 = 34 MB read per layer)
+    # even at short fills; an NV radix-select kernel bounded by start_pos (Q4.4b) if that floor shows on the card
+    NP = (self.max_context + self.max_chunk) // P
+    keys = k_pool.reshape(NP, P, Dk)[:, P-1].float()                                                 # (NP, Dk)
     q = self.q_norm(self.q_proj(x)[0].float().reshape(T, self.n_heads, Dk))
     q = _rope(q, (qpos + rope_delta).unsqueeze(-1), inv_freq)  # type: ignore[operator]                                 # (T, H, Dk)
-    dots = q.transpose(0, 1) @ k_cell.T                                                               # (H, T, end)
-    score = (dots > 0).where(dots, 0.0).sum(0) * (1.0 / math.sqrt(Dk))                                # (T, end), >= +0.0
+    dots = q.transpose(0, 1) @ keys.T                                                                 # (H, T, NP)
+    score = (dots > 0).where(dots, 0.0).sum(0) * (1.0 / math.sqrt(Dk))                                # (T, NP), >= +0.0
+    j = Tensor.arange(NP, dtype=dtypes.int32).unsqueeze(0)                                            # (1, NP) pool index
+    n_vis = ((qpos + 1) // P).unsqueeze(-1)                                                           # (T, 1)
+    bits = (j < n_vis).where(score.bitcast(dtypes.int32), -1)                                         # non-negative floats order like int32
+    # 4. exact top-n_top: tau = the n_top-th largest bits (radix select, digit_bits per pass); with fewer visible pools tau stays 0 and
+    # every visible pool is picked. Ties at tau go to the lowest pool indices: m = the last tie index taken.
+    tau = _radix_max(lambda t: (bits.unsqueeze(1) >= t.unsqueeze(-1)).sum(-1) >= self.n_top, 31, digit_bits, x.device)
+    gt, ties = bits > tau, bits == tau
+    need = self.n_top - gt.sum(-1, keepdim=True)                                                      # (T, 1) ties to take, >= 1
+    m = _radix_max(lambda t: (ties.unsqueeze(1) & (j.unsqueeze(1) < t.unsqueeze(-1))).sum(-1) < need, NP.bit_length(), digit_bits, x.device)
+    return gt | (ties & (j <= m)), n_vis, qpos
+
+  def update_and_mask(self, x:Tensor, start_pos:int|UOp, pos:Tensor, rope_delta:int|UOp=0) -> Tensor:
+    """x: (1, T, dim) the block's normed input (T a concrete int or a bound Variable). pos: a realized int32 arange of at least
+    max_context + max chunk entries (the block's FFNBlock._positions(x)). rope_delta: rope position - cache position (0 for text).
+    Returns the (1, 1, T, start_pos+T) additive mask (0 keep / -inf drop) that replaces the causal mask (prefill chunks)."""
+    T, P, end = x.shape[1], self.pool, start_pos + x.shape[1]
+    picked, n_vis, qpos = self._select(x, start_pos, pos, rope_delta, 4)
+    NP = picked.shape[1]
+    cell_picked = picked.unsqueeze(-1).expand(T, NP, P).reshape(T, NP * P)[:, :end]                  # pool -> its P cells
     c = pos[:end].unsqueeze(0)                                                                        # (1, end) cell index
-    n_vis = ((qpos + 1) // P).unsqueeze(-1)                                                           # (T, 1) complete pools at or before r
-    visible = c < n_vis * P
-    bits = visible.where(score.bitcast(dtypes.int32), -1)
-    # ponytail: per cell = 4x the pool scoring work, and ~50 reduce passes over (T, end) for the exact search; a pool-level
-    # NV kernel with a radix select is Q4.4's job
-    # 4. exact top-n_top pools per row: the largest tau with count(bits >= tau) >= n_top pools (31 halvings of [0, +inf bits])
-    want = self.n_top * P
-    lo, hi = Tensor.zeros(T, 1, dtype=dtypes.int32, device=dev), Tensor.full((T, 1), 0x7F800000, dtype=dtypes.int32, device=dev)
-    for _ in range(31):
-      mid = lo + (hi - lo + 1) // 2
-      ok = (bits >= mid).sum(-1, keepdim=True) >= want
-      lo, hi = ok.where(mid, lo), ok.where(hi, mid - 1)
-    ties = bits == lo
-    need = want - (bits > lo).sum(-1, keepdim=True)              # tie cells to take (whole pools): lowest pool index first
-    mlo, mhi = Tensor.zeros(T, 1, dtype=dtypes.int32, device=dev), Tensor.full((T, 1), self.max_context, dtype=dtypes.int32, device=dev)
-    for _ in range(self.max_context.bit_length()):               # smallest m with count(ties & c < m) >= need: a pool boundary
-      mid = (mlo + mhi) // 2
-      ok = (ties & (c < mid)).sum(-1, keepdim=True) >= need
-      mlo, mhi = ok.where(mlo, mid + 1), ok.where(mid, mhi)
-    picked = (bits > lo) | (ties & (c < mhi))
-    # 5. visible picked pools (all of them in the dense regime) + the incomplete tail [P*n_vis, r]
-    keep = (c <= qpos.unsqueeze(-1)) & ((visible & ((n_vis <= self.n_top) | picked)) | (c >= n_vis * P))
+    keep = (c <= qpos.unsqueeze(-1)) & (cell_picked | (c >= n_vis * P))   # picked pools (all visible ones in the dense regime) + the tail
     return keep.where(0.0, float("-inf")).cast(x.dtype).reshape(1, 1, T, end)
+
+  def update_and_gather(self, x:Tensor, start_pos:int|UOp, pos:Tensor, rope_delta:int|UOp=0) -> tuple[Tensor, Tensor]:
+    """Q4.4a, for a concrete small T (decode, VERIFY): the same selection as update_and_mask as (cells, valid), both (T, top_k + pool - 1):
+    the cache rows of the picked pools (ascending) then the incomplete tail; valid marks the slots in use (invalid slots point at row 0)."""
+    T, P, n_top = x.shape[1], self.pool, self.n_top
+    assert isinstance(T, int)
+    picked, n_vis, qpos = self._select(x, start_pos, pos, rope_delta, 8)
+    rank = picked.cast(dtypes.int32).cumsum(-1)                                                       # (T, NP) picked pools up to j
+    s = pos[:n_top].reshape(1, n_top, 1)
+    idx = (rank.unsqueeze(1) <= s).sum(-1)                                                            # (T, n_top) the (s+1)-th picked pool
+    pool_ok = s[..., 0] < rank[:, -1:]
+    cells = (idx.unsqueeze(-1) * P + pos[:P]).reshape(T, n_top * P)
+    tail = n_vis * P + pos[:P-1]                                                                      # (T, P-1) the incomplete pool
+    valid = pool_ok.unsqueeze(-1).expand(T, n_top, P).reshape(T, n_top * P).cat(tail <= qpos.unsqueeze(-1), dim=1)
+    return valid.where(cells.cat(tail, dim=1), 0), valid
+
+def _radix_max(ok:Callable[[Tensor], Tensor], nbits:int, digit_bits:int, device:str|tuple[str, ...]|None) -> Tensor:
+  """The largest v in [0, 2**nbits) with ok(v), (T, 1) int32, for an ok monotone (true up to some v, false above) and true at 0 (else 0).
+  ok maps (T, n) candidates to (T, n) bools. One pass per digit_bits-wide digit, most significant first."""
+  v = Tensor.zeros(1, 1, dtype=dtypes.int32, device=device)  # broadcasts to (T, 1) after the first pass
+  for lo in reversed(range(0, nbits, digit_bits)):
+    cand = v + Tensor.arange(1 << min(digit_bits, nbits - lo), dtype=dtypes.int32).unsqueeze(0) * (1 << lo)
+    v = v + (ok(cand).sum(-1, keepdim=True) - 1).maximum(0).cast(dtypes.int32) * (1 << lo)
+  return v

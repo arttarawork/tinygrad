@@ -53,11 +53,25 @@ def make(seed=0, zero_q=False):
 
 POS = Tensor.arange(MAXCTX + 32, dtype=dtypes.int32).contiguous().realize()
 
-def run(idx:QSAIndexer, xs:np.ndarray, chunk:int, symbolic:bool) -> list[set[int]]:
+def gather_sets(idx:QSAIndexer, x:np.ndarray, sp:int, symbolic:bool) -> list[set[int]]:
+  """Q4.4a: the decode/VERIFY form -- the selected cache rows of a concrete chunk of len(x) tokens at start_pos sp"""
+  start = UOp.variable("start_pos", 0, MAXCTX - 1).bind(sp) if symbolic else sp
+  cells, valid = idx.update_and_gather(Tensor(x[None]), start, POS)
+  c, v = cells.numpy(), valid.numpy()
+  assert c.shape == (len(x), TOPK + POOL - 1), c.shape
+  out = [set(c[i][v[i]].tolist()) for i in range(len(x))]
+  assert all(len(o) == v[i].sum() for i, o in enumerate(out)), "a row selected twice"
+  return out
+
+def run(idx:QSAIndexer, xs:np.ndarray, chunk:int, symbolic:bool, gather:bool=False) -> list[set[int]]:
   got:list[set[int]] = []
   sp = 0
   while sp < len(xs):
     T = min(chunk, len(xs) - sp)
+    if gather:
+      got += gather_sets(idx, xs[sp:sp+T], sp, symbolic)
+      sp += T
+      continue
     x = Tensor(xs[None, sp:sp+T])
     if symbolic:
       x = Tensor(np.pad(xs[None, sp:sp+T], ((0, 0), (0, chunk - T), (0, 0))))[:, :UOp.variable("toks", 1, chunk).bind(T)] if chunk > 1 else x
@@ -99,6 +113,36 @@ class TestQSA(unittest.TestCase):
           got = run(idx, xs, chunk, symbolic)
           for r in range(N): self.assertEqual(got[r], want[r], f"query {r}")
           np.testing.assert_allclose(idx.k_pool[POOL-1:N:POOL].numpy(), oracle.pooled_keys(), rtol=1e-5, atol=1e-5)
+
+  def test_gather(self):
+    # Q4.4a: decode (T=1) and VERIFY-sized (T=2..4) steps through update_and_gather, both regimes, every tail length, symbolic start_pos
+    for chunk in (1, 3, 4):
+      with self.subTest(chunk=chunk):
+        idx, xs, oracle, want = make(seed=1)
+        got = run(idx, xs, chunk, symbolic=True, gather=True)
+        for r in range(N): self.assertEqual(got[r], want[r], f"query {r}")
+        np.testing.assert_allclose(idx.k_pool[POOL-1:N:POOL].numpy(), oracle.pooled_keys(), rtol=1e-5, atol=1e-5)
+
+  def test_gather_ties_and_mixed(self):
+    # all-tie scores, and a prefill through the mask form followed by gathered decode steps on the same cache
+    idx, xs, _, want = make(zero_q=True)
+    self.assertEqual(run(idx, xs, 1, symbolic=False, gather=True), want)
+    idx, xs, _, want = make(seed=2)
+    got = run(idx, xs[:21], 7, symbolic=True) + [gather_sets(idx, xs[r:r+1], r, True)[0] for r in range(21, N)]
+    self.assertEqual(got, want)
+
+  def test_gather_rollback(self):
+    # a rejected draft writes rows at r+1..r+3 (and completes pools with them); the next run rewrites them from r+1
+    idx, xs, _, want = make(seed=3)
+    rng = np.random.default_rng(7)
+    got, r = [], 0
+    while r < N:
+      T = min(3, N - r)
+      junk = rng.standard_normal((T, DIM)).astype(np.float32) * 3
+      gather_sets(idx, junk, r, True)                       # the draft that gets rejected
+      got.append(gather_sets(idx, xs[r:r+1], r, True)[0])   # one token accepted: rewrite row r only
+      r += 1
+    self.assertEqual(got, want)
 
 if __name__ == "__main__":
   unittest.main()

@@ -504,6 +504,14 @@ def kv_cache_dtype() -> DType:
 # _init_state (allocation) and _attention (the quantize-on-write/dequantize-on-read idiom).
 # T4.100: KV_INT4=1 reuses this exact same block width for its own absmax scale ("the int8-style scale
 # layout") -- only cache_kv's own per-element packing differs between the two flags, see _attention.
+def kv_dequant(pv:Tensor, sv:Tensor, dtype:DType) -> Tensor:
+  """cache_kv rows as stored (KV_INT8 int8, or KV_INT4's packed uint8 nibble pairs) and their cache_kv_scale rows -> (..., head_dim) at dtype.
+  KV_INT4: unpack the two nibbles, interleave back to head_dim, subtract the 8 bias; both: times the per-block absmax scale."""
+  if pv.dtype == dtypes.uint8: qv = Tensor.stack(pv.bitwise_and(0xF), pv.rshift(4), dim=-1).reshape(*pv.shape[:-1], pv.shape[-1] * 2).cast(dtype) - 8
+  else: qv = pv.cast(dtype)
+  blk = qv.shape[-1] // sv.shape[-1]
+  return (qv.reshape(*qv.shape[:-1], qv.shape[-1] // blk, blk) * sv.cast(dtype).unsqueeze(-1)).reshape(qv.shape)
+
 def kv_int8_block(head_dim:int) -> int:
   """Quantization block width along head_dim: 32 (every real model config in this fork has head_dim a
   multiple of 32) when it divides evenly, else the whole head_dim as a single block -- keeps tiny test
@@ -1079,11 +1087,9 @@ class TransformerBlock(FFNBlock):
         self.cache_kv[:, :, :, start_pos:start_pos+T, :].uop.store(quant.uop)))
       assigned_scale = Tensor(self.cache_kv_scale.uop.after(
         self.cache_kv_scale[:, :, :, start_pos:start_pos+T, :].uop.store(scale.squeeze(-1).cast(self.cache_kv_scale.dtype).uop)))
-      def _dequant(idx:int) -> Tensor:
-        qv, sv = assigned_kv[idx, :, :, 0:start_pos+T, :], assigned_scale[idx, :, :, 0:start_pos+T, :]
-        return (qv.cast(x.dtype).reshape(*qv.shape[:-1], qv.shape[-1] // blk, blk) * sv.cast(x.dtype).unsqueeze(-1)).reshape(qv.shape)
       nv_fast = self._nv_attn(q, assigned_kv, assigned_scale, start_pos, T)
-      if nv_fast is None: k, v = _dequant(0), _dequant(1)
+      if nv_fast is None:
+        k, v = (kv_dequant(assigned_kv[i, :, :, 0:start_pos+T, :], assigned_scale[i, :, :, 0:start_pos+T, :], x.dtype) for i in (0, 1))
     elif self.cache_kv.dtype == dtypes.uint8:
       # T4.100 KV_INT4: same kv_int8_block(head_dim)-wide absmax-scale layout as KV_INT8 above (cache_kv_scale
       # is byte-identical between the two flags -- shape, dtype, allocation, all shared, see _init_state).
@@ -1108,14 +1114,11 @@ class TransformerBlock(FFNBlock):
           self.cache_kv[:, :, :, start_pos:start_pos+T, :].uop.store(packed.uop)))
         assigned_scale = Tensor(self.cache_kv_scale.uop.after(
           self.cache_kv_scale[:, :, :, start_pos:start_pos+T, :].uop.store(scale.squeeze(-1).cast(self.cache_kv_scale.dtype).uop)))
-      def _dequant(idx:int) -> Tensor:
-        pv, sv = assigned_kv[idx, :, :, 0:start_pos+T, :], assigned_scale[idx, :, :, 0:start_pos+T, :]
-        lo, hi = pv.bitwise_and(0xF), pv.rshift(4)                                        # unpacked nibbles, both [0,15]
-        qv = Tensor.stack(lo, hi, dim=-1).reshape(*pv.shape[:-1], hd).cast(x.dtype) - 8    # interleaved back to (...,Hd), debiased
-        return (qv.reshape(*qv.shape[:-1], qv.shape[-1] // blk, blk) * sv.cast(x.dtype).unsqueeze(-1)).reshape(qv.shape)
       nv_fast = self._nv_attn(q, assigned_kv, assigned_scale, start_pos, T)
-      if nv_fast is None: k, v = _dequant(0), _dequant(1)
+      if nv_fast is None:
+        k, v = (kv_dequant(assigned_kv[i, :, :, 0:start_pos+T, :], assigned_scale[i, :, :, 0:start_pos+T, :], x.dtype) for i in (0, 1))
     else:
+      assigned_scale = None
       assigned_kv = Tensor(self.cache_kv.uop.after(
         self.cache_kv[:, :, :, start_pos:start_pos+T, :].uop.store(Tensor.stack(k, v).cast(self.cache_kv.dtype).uop)))
       # on RDNA3, hybrid models use custom flash attention kernels directly on the (compressed) KV cache
@@ -1137,7 +1140,9 @@ class TransformerBlock(FFNBlock):
     # sliding-window layers also need a mask at T==1 (decode), to drop cache entries older than the window
     mask = causal_mask(self._positions(x), T, start_pos, x.dtype, self.config.sliding_window) \
       if resolve(T != 1) or self.config.sliding_window else None
-    mask = self._key_mask(x, start_pos, T, mask, rope)
+    # Q4.4a: HCTransformerBlock's QSA decode/VERIFY steps attend over the gathered selected rows instead of a mask over every row
+    if (sparse := self._sparse_attention(x, q, start_pos, T, rope, assigned_kv, assigned_scale)) is not None: nv_fast = sparse
+    else: mask = self._key_mask(x, start_pos, T, mask, rope)
 
     if hasattr(self, "attn_sinks"):
       # attention sinks: a learned per-head logit that only contributes to the softmax denominator
@@ -1167,6 +1172,11 @@ class TransformerBlock(FFNBlock):
   def _key_mask(self, x:Tensor, start_pos:int|UOp, T:int|UOp, mask:Tensor|None, rope:int|UOp|Tensor|None=None) -> Tensor|None:
     """Q4.1a: the additive key mask the generic attention uses (None = every cached key) -- HCTransformerBlock's QSA hook"""
     return mask
+
+  def _sparse_attention(self, x:Tensor, q:Tensor, start_pos:int|UOp, T:int|UOp, rope:int|UOp|Tensor|None, assigned_kv:Tensor,
+                        assigned_scale:Tensor|None) -> Tensor|None:
+    """Q4.4a: (B,H,T,Hd) attention over rows the block selects itself (HCTransformerBlock's QSA gather), None = the masked dense path"""
+    return None
 
   def _nv_attn_prep(self, q:Tensor, k:Tensor, v:Tensor, start_pos:int|UOp, rope:int|UOp|Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]|None:
     """T4.137: (q (B,H,T,Hd) fp32, gate (B,T,H*Hd), cache_kv, cache_kv_scale after this run's store) from the projections by kernels/
@@ -1635,6 +1645,8 @@ class HCBlockMixin(FFNBlock):
     mixed, inject = self.hc_ffn(h)
     return hc_combine(h, self._feed_forward(mixed), cast(Tensor, inject))
 
+QSA_GATHER_T = 8  # Q4.4a: the largest concrete chunk HCTransformerBlock attends through gathered rows (decode 1, VERIFY k+1, spec redos)
+
 class HCTransformerBlock(HCBlockMixin, TransformerBlock):
   """qwen4exp attention block: the qwen35 gated attention on the hc residual. Generic attention only (no NV_ATTN_* kernels: prepare_nv_norms
   leaves attn_prep off, _nv_attn returns None)."""
@@ -1652,6 +1664,23 @@ class HCTransformerBlock(HCBlockMixin, TransformerBlock):
     if not hasattr(self, "indexer"): return mask
     if isinstance(rope, Tensor): raise NotImplementedError("qwen4exp: QSA indexer M-RoPE positions for image chunks are not implemented")
     return self.indexer.update_and_mask(x, start_pos, self._positions(x)).cast(x.dtype)
+  def _sparse_attention(self, x:Tensor, q:Tensor, start_pos:int|UOp, T:int|UOp, rope:int|UOp|Tensor|None, assigned_kv:Tensor,
+                        assigned_scale:Tensor|None) -> Tensor|None:
+    # Q4.4a: a decode / VERIFY step (concrete T <= QSA_GATHER_T) attends over its <= top_k + pool - 1 selected rows, gathered from the
+    # cache as stored and dequantized after the gather: the cost no longer grows with the context. Prefill chunks keep the mask form
+    # (T x 2051 gathered rows per chunk would be ~0.5 GB at T=128).
+    if not hasattr(self, "indexer") or not isinstance(T, int) or T > QSA_GATHER_T: return None
+    if isinstance(rope, Tensor): raise NotImplementedError("qwen4exp: QSA indexer M-RoPE positions for image chunks are not implemented")
+    cells, valid = self.indexer.update_and_gather(x, start_pos, self._positions(x))             # (T, S)
+    S = cast(int, cells.shape[1])
+    def rows(t:Tensor) -> Tensor:  # (B, KvH, max_context, W) -> (B, T, KvH, S, W)
+      B, KvH, _, W = t.shape
+      return t.gather(2, cells.reshape(1, 1, T * S, 1).expand(B, KvH, T * S, W)).reshape(B, KvH, T, S, W).transpose(1, 2)
+    if assigned_scale is None: k, v = rows(assigned_kv[0]).cast(x.dtype), rows(assigned_kv[1]).cast(x.dtype)
+    else: k, v = (kv_dequant(rows(assigned_kv[i]), rows(assigned_scale[i]), x.dtype) for i in (0, 1))
+    mask = valid.where(0.0, float("-inf")).cast(x.dtype).reshape(1, T, 1, 1, S)
+    attn = q.transpose(1, 2).unsqueeze(-2).scaled_dot_product_attention(k, v, attn_mask=mask, enable_gqa=True)  # (B, T, H, 1, Hd)
+    return attn.squeeze(-2).transpose(1, 2)
   def _init_state(self, x:Tensor):
     TransformerBlock._init_state(self, x)
     if hasattr(self, "indexer"): self.indexer.init_state(self.config.max_context, x.device)
