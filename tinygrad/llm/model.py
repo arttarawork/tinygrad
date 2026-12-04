@@ -12,7 +12,8 @@ from tinygrad.llm.kernels.amd import Linear, gated_delta_prefill, flash_attentio
 from tinygrad.llm.kernels.nv import gated_delta_prefill as nv_gated_delta_prefill, nv_custom_kernels_supported, nv_decode_kernel_supported, \
   gdn_decode as nv_gdn_decode, GDN_DECODE_TOKENS, GDN_DECODE_Q8
 from tinygrad.llm.kernels.nv_quant import nv_quant_supported, NV_QUANT_TYPES, add_rmsnorm_q8, register_fused_q8, split_k_partials, ffn_act_q8, \
-  clear_step_caches, _register_split_k, register_padded, padded_source, register_padded_toks, attn_merge_inputs
+  clear_step_caches, _register_split_k, register_padded, padded_source, register_padded_toks, attn_merge_inputs, q8_quantize, nv_expert_linear
+from tinygrad.llm.kernels.amd import IQ_GRID_SIZES
 from tinygrad.llm.kernels.nv_dense import nv_f16_gemv_raw
 from tinygrad.llm.kernels.nv_attn import MAX_PREFILL_ROWS, nv_decode_attention, nv_decode_attention_ok, nv_prefill_attention, nv_verify_attention, \
   NV_ATTN_FINISH, attn_finish
@@ -582,9 +583,18 @@ def causal_mask(pos:Tensor, T:int|UOp, start_pos:int|UOp, dtype:DType, sliding_w
 
 class ExpertWeights:
   """Like Linear but with num_experts dimension. Weight shape: (num_experts, out_features, in_features)."""
+  nv_probe: Linear|None = None  # Q4.4c: set_quantized's packed views of the whole (E, out, in) tensor, per-expert in/out features
   def __init__(self, num_experts:int, in_features:int, out_features:int, bias:bool=False):
     self.weight = Tensor.zeros(num_experts, out_features, in_features)
     if bias: self.bias = Tensor.zeros(num_experts, out_features)
+  def prepare_nv(self) -> None:
+    """Q4.4c: at load (outside any capture), the packed views FFNBlock._nv_experts' gemvs read -- an NV-quantized ggml format, no bias"""
+    if hasattr(self, "bias") or not nv_quant_supported(self.weight.device): return
+    probe = Linear.__new__(Linear)  # linear_rows' format probe: no random init
+    probe.set_quantized(self.weight)
+    if probe.ggml_type not in NV_QUANT_TYPES or probe.ggml_type in IQ_GRID_SIZES: return
+    probe.out_features, probe.in_features = cast(int, self.weight.shape[1]), cast(int, self.weight.shape[2])
+    self.nv_probe = probe
   def __call__(self, sel:Tensor, x:Tensor) -> Tensor:
     # sel: (B, T, k), x: (B, T, 1, in) or (B, T, k, in) -> output: (B, T, k, out)
     out = (x.unsqueeze(-2) @ self.weight[sel].transpose(-1, -2)).contiguous().squeeze(-2)
@@ -698,6 +708,8 @@ class PLEConfig:
 # this many tokens -- nv_q8_linear's dp4a gemv batch cap (kernels/nv_quant.py: tokens > 4 take the gemm/generic path), the same
 # run the GDN decode kernels cover (GDN_DECODE_TOKENS) -- i.e. a decode step (1) or speculative decoding's VERIFY (<= k+1).
 NV_SMALL_T = 4
+# Q4.4c: qwen4exp's routed experts of a decode step as sel-indexed NV q8 gemvs (FFNBlock._nv_experts); 0 = the generic gather + matmul
+NV_EXPERT_GEMV = ContextVar("NV_EXPERT_GEMV", 1)
 
 # T4.141: the same fused kernels at a PREFILL chunk's padded width (nv_prefill_tokens): every norm site (attention q/k/v, the head,
 # ffn_norm with the residual add, GDN's attn_norm) and the FFN activation hand the IMMA gemms (kernels/nv_gemm.py) their q8 activations,
@@ -805,15 +817,16 @@ class FFNBlock:
       # calls. sel must travel with h: self.weight[sel] indexes the (now-remote) weight buffer with it, so both
       # operands of that gather need to be on the same device. .to() is a no-op when already co-located.
       expert_dev = self.ffn_gate_exps.weight.device
-      h, sel = h.to(expert_dev), sel.to(expert_dev)
-      gate, up = self.ffn_gate_exps(sel, h), self.ffn_up_exps(sel, h)
-      if self.config.clamp_swiglu:
-        # gpt-oss clamped swiglu: gate*sigmoid(alpha*gate) * (up+1), both branches clamped
-        gate, up = gate.clamp(max_=self.config.swiglu_limit), up.clamp(-self.config.swiglu_limit, self.config.swiglu_limit)
-        act = gate * (self.config.swiglu_alpha * gate).sigmoid() * (up + 1)
-      else:
-        act = gate.silu() * up
-      x_down = self.ffn_down_exps(sel, act.contiguous()).to(x.device)  # (B, T, k, D), hop back to the block device
+      if (x_down := self._nv_experts(x, sel)) is None:
+        h, sel = h.to(expert_dev), sel.to(expert_dev)
+        gate, up = self.ffn_gate_exps(sel, h), self.ffn_up_exps(sel, h)
+        if self.config.clamp_swiglu:
+          # gpt-oss clamped swiglu: gate*sigmoid(alpha*gate) * (up+1), both branches clamped
+          gate, up = gate.clamp(max_=self.config.swiglu_limit), up.clamp(-self.config.swiglu_limit, self.config.swiglu_limit)
+          act = gate * (self.config.swiglu_alpha * gate).sigmoid() * (up + 1)
+        else:
+          act = gate.silu() * up
+        x_down = self.ffn_down_exps(sel, act.contiguous()).to(x.device)  # (B, T, k, D), hop back to the block device
       out = (x_down * probs.unsqueeze(-1)).sum(axis=2)  # (B, T, D)
       if hasattr(self, 'ffn_gate_shexp'):
         shexp = self.ffn_down_shexp(self.ffn_gate_shexp(x).silu().contiguous() * self.ffn_up_shexp(x))
@@ -870,6 +883,22 @@ class FFNBlock:
         return self.ffn_down(act)
     # TODO: remove the need for this contiguous
     return self.ffn_down(self.ffn_gate(x).silu().contiguous() * self.ffn_up(x))
+
+  def _nv_experts(self, x:Tensor, sel:Tensor) -> Tensor|None:
+    """Q4.4c: the routed experts of a decode step (concrete T <= NV_SMALL_T) on the card as three sel-indexed q8 gemvs (nv_quant's
+    nv_expert_linear) and one ffn_act_q8 between them, instead of three generic gather + dequant + matmul kernels and the activation:
+    x's q8 activations are the shared experts' (the same q8_quantize), SiLU(gate)*up's come out of ffn_act_q8. (B, T, k, D) or None
+    (the generic path: experts not prepared by ExpertWeights.prepare_nv, another device, prefill, NV_EXPERT_GEMV=0)."""
+    T, ws = x.shape[1], (self.ffn_gate_exps, self.ffn_up_exps, self.ffn_down_exps)
+    if not (NV_EXPERT_GEMV.value and isinstance(T, int) and T <= NV_SMALL_T and all(w.nv_probe is not None for w in ws)
+            and self.ffn_gate_exps.weight.device == x.device and nv_quant_supported(x.device)): return None
+    gp, up, dp = (cast(Linear, w.nv_probe) for w in ws)
+    B, k, D = cast(int, x.shape[0]), self.config.num_experts_per_tok, cast(int, x.shape[-1])
+    slots = sel.reshape(B * T * k)
+    xq, xd = q8_quantize(x, B * T, D)
+    E = self.config.num_experts
+    q, scale = ffn_act_q8(nv_expert_linear(gp, E, slots, xq, xd, k), nv_expert_linear(up, E, slots, xq, xd, k), B * T * k, gp.out_features)
+    return nv_expert_linear(dp, E, slots, q, scale, 1).sum(-1).reshape(B, T, k, dp.out_features)
 
   def _ffn_output(self, x:Tensor, attn_out:Tensor) -> Tensor:
     """x + attn_out -> ffn_norm -> _feed_forward -- the shared extraction point every __call__/_run uses (T4.123e,
@@ -2755,6 +2784,8 @@ class Transformer:
     for blk in model.blk:
       blk.prepare_nv_norms()  # T4.125b: same reason
       if isinstance(blk, GatedDeltaNetBlock): blk.prepare_nv_decode()  # T4.123f+g: same reason
+      if config.hc and hasattr(blk, "ffn_gate_exps"):  # Q4.4c: qwen4exp's routed experts on the NV gemv (FFNBlock._nv_experts)
+        for w in (blk.ffn_gate_exps, blk.ffn_up_exps, blk.ffn_down_exps): w.prepare_nv()
     if model.mtp_head is not None: model.mtp_head.block.prepare_nv_norms()
     if isinstance(model.output_norm, nn.RMSNorm) and model.output_norm.weight is not None and nv_quant_supported(model.output_norm.weight.device):
       model.nv_output_norm_weight = model.output_norm.weight.float().contiguous().realize()  # T4.125b: as prepare_nv_norms

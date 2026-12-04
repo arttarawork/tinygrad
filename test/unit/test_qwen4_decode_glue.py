@@ -86,5 +86,120 @@ class TestHCGDNDecode(unittest.TestCase):
       got = [fused(x, i).numpy() for i, x in enumerate(xs)]
     self.assertGreater(np.abs(got[1] - want[1]).max(), 1e-2)
 
+class TestExpertGemv(unittest.TestCase):
+  """nv_quant's MoE expert gemv (sel-indexed rows of an (E, out, in) ggml tensor): slot s of the expert kernel == the plain decode gemv over
+  expert sel[s]'s rows and activation row s // act_div, bit for bit on the PYTHON emulator; and it renders for sm_86"""
+  E, O, I = 3, 8, 512
+
+  def _kernel(self, ggml_type:int, S:int, A:int, plain:bool=False):
+    from test.unit.test_llm_nv_quant import TestKernelGraphAndRender
+    from tinygrad.uop.ops import UOp
+    from tinygrad.llm.kernels import nv_quant
+    shape, dtype = TestKernelGraphAndRender._raw_shape(ggml_type, self.O if plain else self.E*self.O, self.I)
+    g = self.I // 32
+    ph = [UOp.placeholder((S, self.O, 1), dtypes.float32, slot=0), UOp.placeholder(shape, dtype, slot=1),
+          UOp.placeholder((A, g, 8), dtypes.uint32, slot=2), UOp.placeholder((A, g), dtypes.float32, slot=3)]
+    if plain: return nv_quant._quant_decode_kernel.__wrapped__(*ph, out_features=self.O, in_features=self.I, ggml_type=ggml_type, rows_per_warp=4)
+    return nv_quant._expert_decode_kernel(*ph, UOp.placeholder((S,), dtypes.int32, slot=4), out_features=self.O, in_features=self.I,
+                                          ggml_type=ggml_type, rows_per_warp=4, act_div=S // A, experts=self.E)
+
+  def test_renders_for_sm86(self):
+    from test.unit.test_llm_nv_scan import _render_cuda
+    from tinygrad.llm.kernels.amd import Q5_K, Q6_K
+    for ggml_type in (Q4_K, Q5_K, Q6_K, Q8_0):
+      with self.subTest(ggml_type=ggml_type):
+        src = _render_cuda(self._kernel(ggml_type, 8, 1))
+        self.assertIn("__dp4a", src)
+        self.assertIn("__shfl_xor_sync(0xffffffff", src)
+
+  @unittest.skipIf(__import__("sys").version_info < (3, 12), "PYTHON emulator float16 needs 3.12+")
+  def test_slots_equal_plain_gemv_on_emulator(self):
+    import functools
+    from tinygrad.llm.kernels import nv_quant
+    from tinygrad.llm.kernels.amd import Q6_K
+    from test.unit.test_llm_nv_quant import TestKernelGraphAndRender, _emulated_warp_reduce_one_warp
+    from tinygrad.uop.ops import UOp
+    def emu_dp4a(a:UOp, b:UOp, c:UOp) -> UOp:
+      def sbytes(x:UOp) -> list[UOp]: return [(((x.cast(dtypes.uint32) >> (8*i)) & 0xff).cast(dtypes.int32) ^ 0x80) - 0x80 for i in range(4)]
+      return c + sum((p*q for p, q in zip(sbytes(a), sbytes(b))), UOp.const(0, dtypes.int32))
+    rng = np.random.default_rng(3)
+    g = self.I // 32
+    for ggml_type, S, A in ((Q4_K, 4, 2), (Q6_K, 4, 4), (Q8_0, 2, 1)):
+      shape, dtype = TestKernelGraphAndRender._raw_shape(ggml_type, self.E*self.O, self.I)
+      raw = rng.integers(0, 256, int(np.prod(shape)) * dtype.itemsize, dtype=np.uint8)
+      raw[1::2] &= 0x3b  # finite fp16 scales
+      per_expert = raw.size // self.E
+      sel = rng.integers(0, self.E, S).astype(np.int32)
+      xq, xd = rng.integers(0, 2**32, (A, g, 8), dtype=np.uint32), rng.standard_normal((A, g)).astype(np.float32)
+      def P(a): return Tensor(a, device="PYTHON")
+      with self.subTest(ggml_type=ggml_type), mock.patch.object(nv_quant, "warp_reduce", _emulated_warp_reduce_one_warp), \
+           mock.patch.object(nv_quant, "_nv_dp4a", emu_dp4a):
+        fxn = functools.partial(nv_quant._expert_decode_kernel, out_features=self.O, in_features=self.I, ggml_type=ggml_type, rows_per_warp=4,
+                                act_div=S // A, experts=self.E)
+        got = Tensor.custom_kernel(Tensor.empty(S, self.O, 1, device="PYTHON"), P(raw).bitcast(dtype).reshape(shape), P(xq), P(xd), P(sel),
+                                   fxn=fxn)[0].numpy()
+        pshape, _ = TestKernelGraphAndRender._raw_shape(ggml_type, self.O, self.I)
+        pfxn = functools.partial(nv_quant._quant_decode_kernel.__wrapped__, out_features=self.O, in_features=self.I, ggml_type=ggml_type,
+                                 rows_per_warp=4)
+        for s in range(S):
+          w = P(raw[sel[s]*per_expert:(sel[s]+1)*per_expert].copy()).bitcast(dtype).reshape(pshape)
+          a = s // (S // A)
+          want = Tensor.custom_kernel(Tensor.empty(1, self.O, 1, device="PYTHON"), w, P(xq[a:a+1]), P(xd[a:a+1]), fxn=pfxn)[0].numpy()
+          np.testing.assert_array_equal(got[s], want[0], err_msg=f"slot {s}")
+        self.assertTrue(np.isfinite(got).all() and np.abs(got).max() > 0)
+
+class TestExpertRouting(unittest.TestCase):
+  """FFNBlock._feed_forward's MoE branch at a decode step: prepared (ExpertWeights.prepare_nv) ggml experts take the three sel-indexed gemvs
+  and ffn_act_q8 under the NV gates; NV_EXPERT_GEMV=0, a prefill-sized chunk and unprepared experts keep the generic graph"""
+  def _block(self, prepare:bool=True):
+    from tinygrad.llm.model import FFNBlock, ExpertGating
+    D, H, E = 256, 256, 4
+    cfg = TransformerConfig(num_blocks=1, dim=D, hidden_dim=H, n_heads=1, n_kv_heads=1, norm_eps=1e-6, vocab_size=32, head_dim=64, rope_theta=1e4,
+                            rope_dim=64, v_head_dim=64, num_experts=E, num_experts_per_tok=2, norm_topk_prob=True,
+                            expert_gating_func=ExpertGating.SOFTMAX)
+    b = FFNBlock(cfg)
+    rng = np.random.default_rng(0)
+    for w, o, i in ((b.ffn_gate_exps, H, D), (b.ffn_up_exps, H, D), (b.ffn_down_exps, D, H)):
+      w.weight = ggml_data_to_tensor(_raw(rng, E * o, i, Q4_K), E * o * i, Q4_K).reshape(E, o, i)
+    b.ffn_gate_inp.weight = Tensor(rng.standard_normal((E, D)).astype(np.float32)).realize()
+    if prepare:
+      with mock.patch("tinygrad.llm.model.nv_quant_supported", return_value=True):
+        for w in (b.ffn_gate_exps, b.ffn_up_exps, b.ffn_down_exps): w.prepare_nv()
+    return b
+
+  @unittest.skipIf(__import__("sys").version_info < (3, 12), "PYTHON emulator float16 needs 3.12+")
+  def test_matches_generic_on_emulator(self):
+    """the whole routed-expert branch (2 tokens = VERIFY-shaped, k=2) on the PYTHON emulator vs NV_EXPERT_GEMV=0: q8 activations, so ~1%"""
+    from tinygrad import Context
+    from tinygrad.llm.kernels import nv_quant, nv_dense
+    from test.unit.test_llm_nv_quant import _emulated_warp_reduce_one_warp, _nv_gates_open
+    from tinygrad.uop.ops import UOp
+    def emu_dp4a(a:UOp, b:UOp, c:UOp) -> UOp:
+      def sbytes(x:UOp) -> list[UOp]: return [(((x.cast(dtypes.uint32) >> (8*i)) & 0xff).cast(dtypes.int32) ^ 0x80) - 0x80 for i in range(4)]
+      return c + sum((p*q for p, q in zip(sbytes(a), sbytes(b))), UOp.const(0, dtypes.int32))
+    with Context(DEV="PYTHON"):
+      b = self._block()
+      x = Tensor(np.random.default_rng(5).standard_normal((1, 2, 256)).astype(np.float16)).realize()
+      want = b._feed_forward(x).numpy()
+      with _nv_gates_open(), Context(NV_ACT_DECODE_WARPS=0), mock.patch.object(nv_quant, "warp_reduce", _emulated_warp_reduce_one_warp), \
+           mock.patch.object(nv_dense, "warp_reduce", _emulated_warp_reduce_one_warp), mock.patch.object(nv_quant, "_nv_dp4a", emu_dp4a):
+        got = b._feed_forward(x).numpy()
+    self.assertFalse(np.array_equal(got, want), "the q8 expert path did not run")
+    np.testing.assert_allclose(got, want, rtol=0.05, atol=0.05 * np.abs(want).max())
+
+  def _names(self, b, T:int=1, **ctx) -> list[str]:
+    from tinygrad import Context
+    from test.unit.test_llm_nv_quant import _decode_census, _nv_gates_open
+    with _nv_gates_open(), Context(**ctx):
+      return _decode_census(b._feed_forward(Tensor.empty(1, T, 256, dtype=dtypes.float16)))
+
+  def test_decode_takes_the_expert_gemv(self):
+    names = self._names(self._block())
+    self.assertEqual(names.count("linear_q4_k_nv_exp"), 3)
+    self.assertEqual(names.count("ffn_act_q8_nv"), 1)
+    for T, ctx, b in ((1, {"NV_EXPERT_GEMV": 0}, self._block()), (8, {}, self._block()), (1, {}, self._block(prepare=False))):
+      with self.subTest(T=T, ctx=ctx):
+        self.assertNotIn("linear_q4_k_nv_exp", self._names(b, T, **ctx))
+
 if __name__ == "__main__":
   unittest.main()
