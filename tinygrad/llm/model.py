@@ -711,6 +711,7 @@ class PLEConfig:
 NV_SMALL_T = 4
 # Q4.4c: qwen4exp's routed experts of a decode step as sel-indexed NV q8 gemvs (FFNBlock._nv_experts); 0 = the generic gather + matmul
 NV_EXPERT_GEMV = ContextVar("NV_EXPERT_GEMV", 1)
+NV_SHEXP_ACT = ContextVar("NV_SHEXP_ACT", 1)  # Q4.4c: the shared expert's SiLU(gate)*up + q8 as one ffn_act_q8 at NV decode steps; 0 = generic
 
 # T4.141: the same fused kernels at a PREFILL chunk's padded width (nv_prefill_tokens): every norm site (attention q/k/v, the head,
 # ffn_norm with the residual add, GDN's attn_norm) and the FFN activation hand the IMMA gemms (kernels/nv_gemm.py) their q8 activations,
@@ -830,7 +831,16 @@ class FFNBlock:
         x_down = self.ffn_down_exps(sel, act.contiguous()).to(x.device)  # (B, T, k, D), hop back to the block device
       out = (x_down * probs.unsqueeze(-1)).sum(axis=2)  # (B, T, D)
       if hasattr(self, 'ffn_gate_shexp'):
-        shexp = self.ffn_down_shexp(self.ffn_gate_shexp(x).silu().contiguous() * self.ffn_up_shexp(x))
+        sg, su = self.ffn_gate_shexp(x), self.ffn_up_shexp(x)
+        act = sg.silu().contiguous() * su
+        # Q4.4c: at an NV decode step (both gemvs left split-K partials) SiLU(gate)*up and ffn_down_shexp's q8 activations are one
+        # ffn_act_q8 kernel (the dense FFN's T4.127a); the generic act above is then never read. NV_SHEXP_ACT=0 = generic
+        if (NV_SHEXP_ACT.value and self.ffn_down_shexp.ggml_type in NV_QUANT_TYPES and (sgp := split_k_partials(sg)) is not None
+            and (sup := split_k_partials(su)) is not None):
+          tokens, hidden = cast(int, sgp.shape[0]), cast(int, sgp.shape[1])
+          q, scale = ffn_act_q8(sgp, sup, tokens, hidden)
+          register_fused_q8(act, tokens, hidden, q, scale)
+        shexp = self.ffn_down_shexp(act)
         if hasattr(self, 'ffn_gate_inp_shexp'): shexp = shexp * (x * self.ffn_gate_inp_shexp["weight"]).sum(axis=-1, keepdim=True).sigmoid()
         out = out + shexp
       return out

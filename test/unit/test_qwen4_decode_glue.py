@@ -152,14 +152,17 @@ class TestExpertGemv(unittest.TestCase):
 class TestExpertRouting(unittest.TestCase):
   """FFNBlock._feed_forward's MoE branch at a decode step: prepared (ExpertWeights.prepare_nv) ggml experts take the three sel-indexed gemvs
   and ffn_act_q8 under the NV gates; NV_EXPERT_GEMV=0, a prefill-sized chunk and unprepared experts keep the generic graph"""
-  def _block(self, prepare:bool=True):
+  def _block(self, prepare:bool=True, shexp:bool=False):
     from tinygrad.llm.model import FFNBlock, ExpertGating
     D, H, E = 256, 256, 4
     cfg = TransformerConfig(num_blocks=1, dim=D, hidden_dim=H, n_heads=1, n_kv_heads=1, norm_eps=1e-6, vocab_size=32, head_dim=64, rope_theta=1e4,
                             rope_dim=64, v_head_dim=64, num_experts=E, num_experts_per_tok=2, norm_topk_prob=True,
-                            expert_gating_func=ExpertGating.SOFTMAX)
+                            expert_gating_func=ExpertGating.SOFTMAX, shared_expert_dim=256 if shexp else 0)
     b = FFNBlock(cfg)
     rng = np.random.default_rng(0)
+    if shexp:  # Q8_0 shared expert (qwen4exp's format)
+      for lin in (b.ffn_gate_shexp, b.ffn_up_shexp, b.ffn_down_shexp):
+        lin.set_quantized(ggml_data_to_tensor(_raw(rng, 256, 256, Q8_0), 65536, Q8_0).reshape(256, 256))
     for w, o, i in ((b.ffn_gate_exps, H, D), (b.ffn_up_exps, H, D), (b.ffn_down_exps, D, H)):
       w.weight = ggml_data_to_tensor(_raw(rng, E * o, i, Q4_K), E * o * i, Q4_K).reshape(E, o, i)
     b.ffn_gate_inp.weight = Tensor(rng.standard_normal((E, D)).astype(np.float32)).realize()
@@ -193,6 +196,31 @@ class TestExpertRouting(unittest.TestCase):
     from test.unit.test_llm_nv_quant import _decode_census, _nv_gates_open
     with _nv_gates_open(), Context(**ctx):
       return _decode_census(b._feed_forward(Tensor.empty(1, T, 256, dtype=dtypes.float16)))
+
+  @unittest.skipIf(__import__("sys").version_info < (3, 12), "PYTHON emulator float16 needs 3.12+")
+  def test_shared_expert_act_on_emulator(self):
+    """NV_SHEXP_ACT: the shared expert's SiLU(gate)*up + q8 as one ffn_act_q8 (vs the generic act + q8_quantize: the same q8 bits up to fp
+    order), experts generic here (NV_EXPERT_GEMV=0) to isolate it"""
+    from tinygrad import Context
+    from tinygrad.llm.kernels import nv_quant, nv_dense
+    from test.unit.test_llm_nv_quant import _emulated_warp_reduce_one_warp, _nv_gates_open
+    from tinygrad.uop.ops import UOp
+    def emu_dp4a(a:UOp, b:UOp, c:UOp) -> UOp:
+      def sbytes(x:UOp) -> list[UOp]: return [(((x.cast(dtypes.uint32) >> (8*i)) & 0xff).cast(dtypes.int32) ^ 0x80) - 0x80 for i in range(4)]
+      return c + sum((p*q for p, q in zip(sbytes(a), sbytes(b))), UOp.const(0, dtypes.int32))
+    with Context(DEV="PYTHON"), mock.patch.object(nv_dense, "warp_reduce", _emulated_warp_reduce_one_warp), \
+         mock.patch.object(nv_dense, "_nv_f16_gemv_kernel", nv_dense._nv_f16_gemv_kernel.__wrapped__):  # the census tests cache a real shuffle
+      b = self._block(shexp=True)
+      x = Tensor(np.random.default_rng(6).standard_normal((1, 1, 256)).astype(np.float32)).realize()
+      with _nv_gates_open(), Context(NV_ACT_DECODE_WARPS=0, NV_EXPERT_GEMV=0, NV_GEMV_ROWS=1), \
+           mock.patch.object(nv_quant, "warp_reduce", _emulated_warp_reduce_one_warp), mock.patch.object(nv_quant, "_nv_dp4a", emu_dp4a):
+        with Context(NV_SHEXP_ACT=0): want = b._feed_forward(x).numpy()
+        got = b._feed_forward(x).numpy()
+    np.testing.assert_allclose(got, want, rtol=1e-3, atol=1e-3 * np.abs(want).max())
+    on, off = self._names(self._block(shexp=True)), self._names(self._block(shexp=True), NV_SHEXP_ACT=0)
+    self.assertEqual(on.count("ffn_act_q8_nv"), 2)  # the routed experts' and the shared expert's
+    self.assertEqual(off.count("ffn_act_q8_nv"), 1)
+    self.assertEqual(len(off) - len(on), 2)
 
   def test_decode_takes_the_expert_gemv(self):
     names = self._names(self._block())
