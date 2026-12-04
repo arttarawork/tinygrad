@@ -20,6 +20,7 @@ from tinygrad.llm.kernels.nv_gdn_prep import gdn_prefill as nv_gdn_prefill, gdn_
 from tinygrad.llm.kernels.nv_attn_prep import NV_ATTN_PREP, attn_prep, attn_prep_geometry_ok
 from tinygrad.llm.kernels.nv_sample import nv_sample, nv_sample_ok
 from tinygrad.llm.gguf import gguf_load, ggml_data_to_tensor
+from tinygrad.llm.qsa import QSAIndexer
 from tinygrad.uop.ops import resolve, Ops
 from tinygrad.helpers import Context, ContextVar, DEBUG, GlobalCounters
 import traceback
@@ -1633,26 +1634,24 @@ class HCBlockMixin(FFNBlock):
     mixed, inject = self.hc_ffn(h)
     return hc_combine(h, self._feed_forward(mixed), cast(Tensor, inject))
 
-class QSAIndexer:
-  """qwen4exp's per-attention-layer QSA indexer weights (blk.N.indexer.*). Loaded only: attention is dense causal until Q4.1b."""
-  def __init__(self, config:TransformerConfig):
-    self.q_proj = Linear(config.dim, config.indexer_heads * config.indexer_head_dim, bias=False)
-    self.k_proj = Linear(config.dim, config.indexer_head_dim, bias=False)
-    self.q_norm, self.k_norm = nn.RMSNorm(config.indexer_head_dim, config.norm_eps), nn.RMSNorm(config.indexer_head_dim, config.norm_eps)
-
 class HCTransformerBlock(HCBlockMixin, TransformerBlock):
   """qwen4exp attention block: the qwen35 gated attention on the hc residual. Generic attention only (no NV_ATTN_* kernels: prepare_nv_norms
   leaves attn_prep off, _nv_attn returns None)."""
   def __init__(self, config:TransformerConfig):
     TransformerBlock.__init__(self, config)
     self._hc_init(config)
-    if config.indexer_heads: self.indexer = QSAIndexer(config)
+    if config.indexer_heads:
+      self.indexer = QSAIndexer(config.dim, config.indexer_heads, config.indexer_head_dim, config.rope_dim, config.rope_theta,
+                                pool=config.compress_ratio, top_k=config.indexer_top_k, eps=config.norm_eps)
   def _nv_attn(self, q:Tensor, assigned_kv:Tensor, assigned_scale:Tensor|None, start_pos:int|UOp, T:int|UOp) -> Tensor|None: return None
   def _key_mask(self, x:Tensor, start_pos:int|UOp, T:int|UOp, mask:Tensor|None) -> Tensor|None:
-    # ===== QSA HOOK (Q4.1b) =====: return the (1,1,T,start_pos+T) additive selection mask (0 = selected key, -inf = dropped) from
-    # self.indexer over x (this block's attention input), the pooled indexer cache and start_pos. Until then: dense causal attention,
-    # which equals QSA while every query sees <= indexer_top_k (2048) keys.
-    return mask
+    # QSA (tinygrad/llm/qsa.py): the additive selection mask replaces the causal mask, also at T == 1. Equal to dense causal attention
+    # while the query sees <= indexer_top_k + 3 keys. ponytail: text only (rope_delta 0) -- image chunks need the rope offset (Q4.3).
+    if not hasattr(self, "indexer"): return mask
+    return self.indexer.update_and_mask(x, start_pos, self._positions(x)).cast(x.dtype)
+  def _init_state(self, x:Tensor):
+    TransformerBlock._init_state(self, x)
+    if hasattr(self, "indexer"): self.indexer.init_state(self.config.max_context, x.device)
 
 class HCGatedDeltaNetBlock(HCBlockMixin, GatedDeltaNetBlock):
   """qwen4exp GDN block: the qwen35 GDN (sigmoid output gate: config.gdn_sigmoid_gate) on the hc residual. Generic GDN glue only: the NV
