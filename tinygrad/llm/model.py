@@ -682,6 +682,7 @@ class PLEConfig:
   multipliers: tuple[int, ...]
   offsets: tuple[int, ...]
   vocab_sizes: tuple[int, ...]
+  image_token_id: int = -1  # Q4.3a: image positions hash as this id (src/llama-kv-cache.cpp:1189-1207)
   @property
   def n_heads(self) -> int: return (self.ngram - 1) * self.heads_per_ngram
 
@@ -1136,7 +1137,7 @@ class TransformerBlock(FFNBlock):
     # sliding-window layers also need a mask at T==1 (decode), to drop cache entries older than the window
     mask = causal_mask(self._positions(x), T, start_pos, x.dtype, self.config.sliding_window) \
       if resolve(T != 1) or self.config.sliding_window else None
-    mask = self._key_mask(x, start_pos, T, mask)
+    mask = self._key_mask(x, start_pos, T, mask, rope)
 
     if hasattr(self, "attn_sinks"):
       # attention sinks: a learned per-head logit that only contributes to the softmax denominator
@@ -1163,7 +1164,7 @@ class TransformerBlock(FFNBlock):
       register_fused_q8(gated, cast(int, B) * T, self.attn_output.in_features, *attn_finish(*merge, gate, T))
     return self.attn_output(gated)
 
-  def _key_mask(self, x:Tensor, start_pos:int|UOp, T:int|UOp, mask:Tensor|None) -> Tensor|None:
+  def _key_mask(self, x:Tensor, start_pos:int|UOp, T:int|UOp, mask:Tensor|None, rope:int|UOp|Tensor|None=None) -> Tensor|None:
     """Q4.1a: the additive key mask the generic attention uses (None = every cached key) -- HCTransformerBlock's QSA hook"""
     return mask
 
@@ -1644,10 +1645,12 @@ class HCTransformerBlock(HCBlockMixin, TransformerBlock):
       self.indexer = QSAIndexer(config.dim, config.indexer_heads, config.indexer_head_dim, config.rope_dim, config.rope_theta,
                                 pool=config.compress_ratio, top_k=config.indexer_top_k, eps=config.norm_eps)
   def _nv_attn(self, q:Tensor, assigned_kv:Tensor, assigned_scale:Tensor|None, start_pos:int|UOp, T:int|UOp) -> Tensor|None: return None
-  def _key_mask(self, x:Tensor, start_pos:int|UOp, T:int|UOp, mask:Tensor|None) -> Tensor|None:
+  def _key_mask(self, x:Tensor, start_pos:int|UOp, T:int|UOp, mask:Tensor|None, rope:int|UOp|Tensor|None=None) -> Tensor|None:
     # QSA (tinygrad/llm/qsa.py): the additive selection mask replaces the causal mask, also at T == 1. Equal to dense causal attention
-    # while the query sees <= indexer_top_k + 3 keys. ponytail: text only (rope_delta 0) -- image chunks need the rope offset (Q4.3).
+    # while the query sees <= indexer_top_k + 3 keys. Text only (rope_delta 0): llama.cpp rotates the indexer's queries and pooled keys
+    # with the M-RoPE (t, h, w) positions of image cells (memory-hybrid-idx.cpp:880-890), which qsa.py does not model yet (Q4.3).
     if not hasattr(self, "indexer"): return mask
+    if isinstance(rope, Tensor): raise NotImplementedError("qwen4exp: QSA indexer M-RoPE positions for image chunks are not implemented")
     return self.indexer.update_and_mask(x, start_pos, self._positions(x)).cast(x.dtype)
   def _init_state(self, x:Tensor):
     TransformerBlock._init_state(self, x)
@@ -1664,16 +1667,18 @@ class HCGatedDeltaNetBlock(HCBlockMixin, GatedDeltaNetBlock):
     for lin in (self.attn_qkv, self.attn_gate, self.ssm_beta, self.ssm_alpha): lin.use_custom_quant = False
   def prepare_nv_decode(self) -> None: pass
 
-def ple_row_ids(cfg:PLEConfig, tokens:list[int], start:int, n:int) -> list[int]:
+def ple_row_ids(cfg:PLEConfig, tokens:list[int], start:int, n:int, images:list[tuple[int, int]]|None=None) -> list[int]:
   """The table rows of positions start..start+n-1 of `tokens`, cfg.n_heads per position (llama.cpp qwen4exp.cpp:1311-1382). ctx[0] is the
   token, ctx[s] the token s back -- EOS from the first missing (before the sequence start) or EOS predecessor on (the token's own EOS
-  does not cut). mixed_n = XOR_j (ctx[j]*m[j] mod 2^64) over j < n, head h of n-gram n: mixed_n % vocab[h] + offset[h]."""
+  does not cut). mixed_n = XOR_j (ctx[j]*m[j] mod 2^64) over j < n, head h of n-gram n: mixed_n % vocab[h] + offset[h].
+  images: (offset, count) runs of image positions, which hash as cfg.image_token_id (as the token and as a predecessor)."""
   M = (1 << 64) - 1
+  def tok(i:int) -> int: return cfg.image_token_id if images and any(o <= i < o + c for o, c in images) else tokens[i]
   out: list[int] = []
   for p in range(start, start + n):
-    ctx, cut = [tokens[p]], False
+    ctx, cut = [tok(p)], False
     for s in range(1, cfg.ngram):
-      t = tokens[p - s] if p - s >= 0 and not cut else -1
+      t = tok(p - s) if p - s >= 0 and not cut else -1
       cut = cut or t < 0 or t == cfg.eos_id
       ctx.append(cfg.eos_id if cut else t)
     for ng in range(2, cfg.ngram + 1):
@@ -1719,12 +1724,13 @@ class PLEModule:
     self.conv1d = {"weight": Tensor.zeros(C, ple.conv_kernel)}
     self.hist = (ple.conv_kernel - 1) * ple.ngram
 
-  def embed(self, tokens:list[int], start:int, n:int, width:int, device:str|tuple[str, ...]|None) -> Tensor:
+  def embed(self, tokens:list[int], start:int, n:int, width:int, device:str|tuple[str, ...]|None,
+            images:list[tuple[int, int]]|None=None) -> Tensor:
     """(1, width, n_heads*head_dim) host lookup of positions start..start+n-1 (rows past n are zero), head-major per position"""
     import numpy as np
     assert self.table is not None, "PLEModule: no n-gram table attached"
     e = np.zeros((1, width, self.cfg.n_heads * self.cfg.head_dim), dtype=np.float32)
-    e[0, :n] = self.table.rows(ple_row_ids(self.cfg, tokens, start, n)).reshape(n, -1)
+    e[0, :n] = self.table.rows(ple_row_ids(self.cfg, tokens, start, n, images)).reshape(n, -1)
     return Tensor(e, device=device)
 
   spec_track: Tensor|None = None  # Q4.2: (S,B,H,C) -- a VERIFY run's conv history after each of its first T-1 tokens (GDN's spec_track)
@@ -2232,7 +2238,7 @@ def _qwen4_config(config:TransformerConfig, kv:dict) -> TransformerConfig:
     ple = PLEConfig(layer=kv[f'{a}.ple.layers'][0], ngram=kv[f'{a}.ple.ngram_size'], heads_per_ngram=kv[f'{a}.ple.heads_per_ngram'],
                     conv_kernel=kv[f'{a}.ple.conv_kernel'], head_dim=kv[f'{a}.embedding_length_per_layer_input'], eos_id=kv[f'{a}.ple.eos_token_id'],
                     multipliers=tuple(kv[f'{a}.ple.layer_multipliers']), offsets=tuple(kv[f'{a}.ple.head_offsets']),
-                    vocab_sizes=tuple(kv[f'{a}.ple.head_vocab_sizes']))
+                    vocab_sizes=tuple(kv[f'{a}.ple.head_vocab_sizes']), image_token_id=kv.get(f'{a}.ple.image_token_id', -1))
   return replace(config, hc=kv[f'{a}.hyper_connection.count'], hc_rank=kv[f'{a}.hyper_connection.low_rank'],
                  indexer_heads=kv.get(f'{a}.attention.indexer.head_count', 0), indexer_head_dim=kv.get(f'{a}.attention.indexer.key_length', 0),
                  indexer_top_k=kv.get(f'{a}.attention.indexer.top_k', 0), compress_ratio=ratios[0] if ratios else 0, ple=ple,
@@ -2821,6 +2827,7 @@ class Transformer:
       elif isinstance(b, TransformerBlock):
         bs: dict = {"cache_kv": b.cache_kv[:, :, :, :pos, :].clone(dev)}
         if hasattr(b, "cache_kv_scale"): bs["cache_kv_scale"] = b.cache_kv_scale[:, :, :, :pos, :].clone(dev)  # T6.1 KV_INT8 / T4.100 KV_INT4
+        if hasattr(b, "indexer"): bs |= b.indexer.snapshot(pos, dev)  # Q4.3a: the QSA indexer rows (qwen4exp)
         blocks.append(bs)
       else: raise TypeError(f"snapshot_state: unhandled block type {type(b).__name__}")
     snap: dict = {"tokens": list(self._cached_tokens), "pos": pos, "blocks": blocks, "rope_delta": self._rope_delta}
@@ -2896,6 +2903,7 @@ class Transformer:
         elif isinstance(b, TransformerBlock):
           bs = {"cache_kv": b.cache_kv[:, :, :, :pos, :].clone(dev)}
           if hasattr(b, "cache_kv_scale"): bs["cache_kv_scale"] = b.cache_kv_scale[:, :, :, :pos, :].clone(dev)
+          if hasattr(b, "indexer"): bs |= b.indexer.snapshot(pos, dev)  # Q4.3a: append-only like cache_kv, so copied after the reply too
         else: raise TypeError(f"finish_snapshot: unhandled block type {type(b).__name__}")
         Tensor.realize(*bs.values())
         blocks.append(bs)
@@ -2934,6 +2942,7 @@ class Transformer:
         assigns.append(b.cache_kv[:, :, :, :bs["cache_kv"].shape[3], :].assign(bs["cache_kv"].to(b.cache_kv.device)))
         if (bscale := bs.get("cache_kv_scale")) is not None:  # T6.1 KV_INT8 / T4.100 KV_INT4
           assigns.append(b.cache_kv_scale[:, :, :, :bscale.shape[3], :].assign(bscale.to(b.cache_kv_scale.device)))
+        if hasattr(b, "indexer"): assigns += b.indexer.restore(bs)  # Q4.3a
       else: raise TypeError(f"restore_state: unhandled block type {type(b).__name__}")
       Tensor.realize(*assigns)
     assigns = []
@@ -3062,8 +3071,11 @@ class Transformer:
       sp, nt = v_start_pos.bind(start_pos), vt.bind(n_toks)
       inp = t[:, sp:sp+nt] if start_pos < prompt_len or out is None else out
       # Q4.1a: the chunk's n-gram rows, chunk-max wide like the token slice's buffer (1 on a decode step)
+      # Q4.3a: image positions hash as ple.image_token_id. ponytail: a later text request resuming behind an image prefix does not know
+      # its spans -- only its first ngram-1 positions could look back into one, and a resumed prefix ends in generated text
       ple_e = None if self.ple is None else \
-        self.ple.embed(tokens, start_pos, n_toks, cast(int, vt.vmax) if start_pos < prompt_len else 1, self.blk[self.ple.cfg.layer].device)
+        self.ple.embed(tokens, start_pos, n_toks, cast(int, vt.vmax) if start_pos < prompt_len else 1, self.blk[self.ple.cfg.layer].device,
+                       [(o, c) for o, c, _ in vision.spans] if vision is not None else None)
       if plan is None: res = self(inp, sp, temp, presence_penalty=penalty, ple_e=ple_e)
       elif start_pos < prompt_len:
         e, m, p3 = plan.chunk(start_pos, n_toks)
@@ -3773,11 +3785,12 @@ def snapshot_nbytes_for(snap:dict, n_tokens:int) -> int:
     for k, v in blk.items():
       if not isinstance(v, Tensor): continue
       nb = math.prod(int(d) for d in v.shape) * v.dtype.itemsize
-      if k in ("cache_kv", "cache_k", "cache_kv_scale"): per_token += nb / pos
+      if k in ("cache_kv", "cache_k", "cache_kv_scale", "idx_k_raw", "idx_k_pool"): per_token += nb / pos
       else: fixed += nb
   # MTP cache slice (T4.66l) and any other per-token entries at the top level
   for k, v in snap.items():
-    if k != "blocks" and isinstance(v, Tensor): per_token += math.prod(int(d) for d in v.shape) * v.dtype.itemsize / pos
+    if k == "ple_conv" and isinstance(v, Tensor): fixed += math.prod(int(d) for d in v.shape) * v.dtype.itemsize  # Q4.3a: fixed-size history
+    elif k != "blocks" and isinstance(v, Tensor): per_token += math.prod(int(d) for d in v.shape) * v.dtype.itemsize / pos
   return int(fixed + per_token * n_tokens)
 
 def snapshot_matches(snap:dict, tokens:list[int]) -> bool:

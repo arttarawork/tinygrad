@@ -151,6 +151,18 @@ class FallbackTemplate:
 
 from tinygrad.llm.serve import LLMServer, STATE_CACHE_MB, SPEC_TOKENS, SPEC_TOKENS_SHORT
 
+def chat_template(ct:str, tok:SimpleTokenizer) -> jinja2.Template:
+  import jinja2
+  env = jinja2.Environment()
+  env.filters['tojson'] = lambda obj, **kwargs: json.dumps(obj, **kwargs)  # jinja2's tojson escapes <>& for HTML safety
+  env.globals['raise_exception'] = lambda msg: (_ for _ in ()).throw(RuntimeError(msg))
+  env.globals['strftime_now'] = lambda fmt: time.strftime(fmt)
+  env.globals['bos_token'] = tok.decode([tok.bos_id]) if tok.bos_id is not None else ""
+  env.globals['eos_token'] = tok.decode([tok.eos_id])
+  # Q4.3a: HF's {% generation %} block (Qwen4's template; it only marks assistant tokens for training masks) is not jinja2 -- render its body
+  ct = re.sub(r"\{%(-?)\s*generation\s*(-?)%\}", r"{%\1 if true \2%}", re.sub(r"\{%(-?)\s*endgeneration\s*(-?)%\}", r"{%\1 endif \2%}", ct))
+  return env.from_string(ct)
+
 def main():
   parser = argparse.ArgumentParser()
   parser.add_argument("--model", "-m", default=list(models.keys())[0], help=f"Model choice ({', '.join(models.keys())}) or path to a local GGUF file")
@@ -191,15 +203,7 @@ def main():
   # use the model's chat template if jinja2 is available (enables model-specific formatting)
   template: jinja2.Template|FallbackTemplate = FallbackTemplate(tok)
   if (ct := kv.get('tokenizer.chat_template')) is not None:
-    try:
-      import jinja2
-      env = jinja2.Environment()
-      env.filters['tojson'] = lambda obj, **kwargs: json.dumps(obj, **kwargs)  # jinja2's tojson escapes <>& for HTML safety
-      env.globals['raise_exception'] = lambda msg: (_ for _ in ()).throw(RuntimeError(msg))
-      env.globals['strftime_now'] = lambda fmt: time.strftime(fmt)
-      env.globals['bos_token'] = tok.decode([tok.bos_id]) if tok.bos_id is not None else ""
-      env.globals['eos_token'] = tok.decode([tok.eos_id])
-      template = env.from_string(ct)
+    try: template = chat_template(ct, tok)
     except ImportError: print("warning: jinja2 is not installed, the model's chat template is disabled")
 
   # warmup the JIT

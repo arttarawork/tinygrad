@@ -54,6 +54,16 @@ class QSAIndexer:
   @property
   def state_tensors(self) -> tuple[Tensor, Tensor]: return (self.k_raw, self.k_pool)
 
+  def snapshot(self, pos:int, device:str|None=None) -> dict[str, Tensor]:
+    """Q4.3a: clones of the rows cells 0..pos-1 own -- k_raw rows [0, pos+pool-1) (the pool-1 leading zero rows included), k_pool rows
+    [0, pos). Keys idx_* sit next to cache_kv in a Transformer snapshot block (one row per token: snapshot_nbytes_for)."""
+    return {"idx_k_raw": self.k_raw[:pos + self.pool - 1].clone(device), "idx_k_pool": self.k_pool[:pos].clone(device)}
+
+  def restore(self, bs:dict[str, Tensor]) -> list[Tensor]:
+    """Q4.3a: the inverse of snapshot -- assigns into the live cache (unrealized; the caller realizes them with its other assigns)"""
+    kr, kp = bs["idx_k_raw"], bs["idx_k_pool"]
+    return [self.k_raw[:kr.shape[0]].assign(kr.to(self.k_raw.device)), self.k_pool[:kp.shape[0]].assign(kp.to(self.k_pool.device))]
+
   def update_and_mask(self, x:Tensor, start_pos:int|UOp, pos:Tensor, rope_delta:int|UOp=0) -> Tensor:
     """x: (1, T, dim) the block's normed input (T a concrete int or a bound Variable). pos: a realized int32 arange of at least
     max_context + max chunk entries (the block's FFNBlock._positions(x)). rope_delta: rope position - cache position (0 for text).

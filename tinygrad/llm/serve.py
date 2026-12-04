@@ -364,7 +364,12 @@ EFFORT_LEVELS: dict[str, tuple[str, float]] = {
   "high": ("xhigh", 4.0), "xhigh": ("xhigh", 0.0), "max": ("xhigh", 0.0), "ultra": ("xhigh", 0.0),
 }
 
-def template_kwargs(body:dict) -> dict:
+# Q4.3a: Qwen4 (qwen4exp)'s template accepts reasoning_effort xhigh / high / low / off (default high; it raises on anything else, medium
+# included) and injects only "Reasoning effort is set to <level>." as its first system message, so the client's medium renders as the
+# template's own default (high) and keeps medium's THINK_BUDGET; none/off -> enable_thinking false -> "off" + a closed <think></think>.
+QWEN4_EFFORT_LEVELS: dict[str, tuple[str, float]] = {**EFFORT_LEVELS, "medium": ("high", 1.0), "high": ("high", 4.0)}
+
+def template_kwargs(body:dict, levels:dict[str, tuple[str, float]]=EFFORT_LEVELS) -> dict:
   # chat_template_kwargs (e.g. {"enable_thinking": false}) go to the template, as llama-server does; a top-level reasoning_effort
   # (LM Studio's /reasoning knob) overrides enable_thinking when present and, only while thinking stays on, is mapped through
   # EFFORT_LEVELS to the template's own reasoning_effort value (an explicit chat_template_kwargs.reasoning_effort still wins;
@@ -375,7 +380,7 @@ def template_kwargs(body:dict) -> dict:
   if isinstance(effort := body.get("reasoning_effort"), str):
     e = effort.strip().lower()
     kwargs["enable_thinking"] = e not in ("none", "off")
-    if kwargs["enable_thinking"]: kwargs.setdefault("reasoning_effort", EFFORT_LEVELS.get(e, ("medium", 1.0))[0])
+    if kwargs["enable_thinking"]: kwargs.setdefault("reasoning_effort", levels.get(e, levels["medium"])[0])
   return kwargs
 
 # T4.85: Hermes (and most agent clients) send no `temperature`; an absent value used to mean 0 = greedy decoding, and Qwen's
@@ -389,8 +394,12 @@ DEFAULT_TEMPERATURE = getenv("DEFAULT_TEMPERATURE", 0.0)
 # behavior, byte-identical) is what an omitted temperature means for a THINKING request only; a non-thinking request keeps
 # meaning DEFAULT_TEMPERATURE, same as before T4.92. An explicit request temperature always wins, in either mode.
 DEFAULT_TEMPERATURE_THINK = getenv("DEFAULT_TEMPERATURE_THINK", DEFAULT_TEMPERATURE)
-def request_temperature(body:dict, thinking:bool) -> float:
-  return float(body.get("temperature", DEFAULT_TEMPERATURE_THINK if thinking else DEFAULT_TEMPERATURE))
+# Q4.3a: Qwen4's generation_config / model card: thinking 1.0 (top_p 0.95), off 0.7 (top_p 0.8), top_k 20 in both -- for that arch these
+# replace the env defaults above. ponytail: top_p/top_k are not implemented by generate() (temperature + MIN_P only).
+QWEN4_TEMPERATURE = {True: 1.0, False: 0.7}
+def request_temperature(body:dict, thinking:bool, qwen4:bool=False) -> float:
+  default = QWEN4_TEMPERATURE[thinking] if qwen4 else DEFAULT_TEMPERATURE_THINK if thinking else DEFAULT_TEMPERATURE
+  return float(body.get("temperature", default))
 
 # T4.92: Qwen's model card also recommends presence_penalty=1.5 in non-thinking mode ("to reduce endless repetitions"; thinking
 # mode wants 0 -- penalizing reused reasoning vocabulary mid-thought would fight the model's own working-through-it style).
@@ -408,9 +417,9 @@ def request_presence_penalty(body:dict, thinking:bool) -> float:
 # scales it per level. T4.132: under --mtp too (run_model defers the injection to the end of a speculative batch).
 THINK_BUDGET = getenv("THINK_BUDGET", 0)
 THINK_CLOSE = "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n</think>\n\n"
-def thinking_budget(body:dict) -> int:
+def thinking_budget(body:dict, levels:dict[str, tuple[str, float]]=EFFORT_LEVELS) -> int:
   if not THINK_BUDGET: return 0
-  factor = EFFORT_LEVELS.get(str(body.get("reasoning_effort", "medium")).strip().lower(), ("medium", 1.0))[1]
+  factor = levels.get(str(body.get("reasoning_effort", "medium")).strip().lower(), levels["medium"])[1]
   return int(THINK_BUDGET * factor)
 
 # T4.89: reasoning loop breaker. The 2026-09-07 captures show Qwen's "anxious" thinking is literal sentence cycles (one 44k-char
@@ -863,9 +872,11 @@ class Handler(HTTPRequestHandler):
         f"{self.server.model.max_context}", "type":"invalid_request_error", "param":"messages", "code":"context_length_exceeded"}}
     max_tokens = body.get("max_completion_tokens") or body.get("max_tokens")
     thinking = rendered.rstrip().endswith("<think>")
+    qwen4 = getattr(self.server, "qwen4", False)
     return self.run_model(ids, body["model"], not body.get("stream") or body.get("stream_options",{}).get("include_usage", False),
-                          max_tokens=max_tokens, temperature=request_temperature(body, thinking),
-                          reasoning=thinking, record=record, vision=vision_input, think_budget=thinking_budget(body),
+                          max_tokens=max_tokens, temperature=request_temperature(body, thinking, qwen4),
+                          reasoning=thinking, record=record, vision=vision_input,
+                          think_budget=thinking_budget(body, QWEN4_EFFORT_LEVELS if qwen4 else EFFORT_LEVELS),
                           presence_penalty=request_presence_penalty(body, thinking), messages=body["messages"], render=render,
                           tools=body.get("tools"))
 
@@ -882,6 +893,8 @@ class Handler(HTTPRequestHandler):
       loaded: list[tuple[bytes, np.ndarray, tuple[int, int, int]]] = []
       try:
         images = extract_images(body["messages"])
+        if images and getattr(self.server, "qwen4", False):  # Q4.3a: see HCTransformerBlock._key_mask
+          raise ImageError("images are not supported for qwen4exp yet (QSA indexer M-RoPE)", code="vision_unavailable")
         if images and (self.server.vision is None or self.server.image_pad_id is None):
           raise ImageError("start the server with --mmproj", code="vision_unavailable")
         for data in images:
@@ -889,7 +902,7 @@ class Handler(HTTPRequestHandler):
           loaded.append((image_hash(data), patches, grid))
       except ImageError as e:
         return self._send_error(400, image_error_response(str(e), e.code))
-      kwargs = template_kwargs(body)
+      kwargs = template_kwargs(body, QWEN4_EFFORT_LEVELS if getattr(self.server, "qwen4", False) else EFFORT_LEVELS)
       if self.server.threaded:
         req = _QueuedRequest(self, body, loaded, kwargs, request_st)
         self.server.waiting.put(req)
@@ -972,6 +985,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
                threaded:bool|None=None):
     self.model, self.model_name, self.tok, self.template = model, model_name, tok, template
     self.mtp, self.spec_k = mtp, spec_k  # T4.65: --mtp/SPEC_TOKENS -- see Handler.run_model's use_spec
+    self.qwen4 = isinstance(hc := getattr(model, "hc", 0), int) and hc > 0  # Q4.3a: qwen4exp (hyper-connection streams): efforts, sampling
     self.last: tuple[str, list[int], int, list[int]]|None = None  # (rendered prompt, ids, message count, generated ids) of the last completed request
     self.turns: collections.deque = collections.deque(maxlen=SPLICE_TURNS)  # T4.118: last turn of each recent conversation
     # T4.67: cross-session state cache -- self.last above only ever remembers ONE (the most recent) sequence;
