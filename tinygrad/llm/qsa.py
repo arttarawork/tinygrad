@@ -19,6 +19,7 @@ from typing import Callable
 from tinygrad import Tensor, nn, dtypes
 from tinygrad.dtype import DType
 from tinygrad.uop.ops import UOp
+from tinygrad.llm.kernels.nv_qsa import nv_qsa_select_ok, qsa_select
 
 def _rope(x:Tensor, pos:Tensor, inv_freq:Tensor) -> Tensor:
   """NEOX rope on the first 2*len(inv_freq) dims of x's last axis (pairs i, i+rope_dim/2), the rest passes through.
@@ -66,10 +67,8 @@ class QSAIndexer:
     kr, kp = bs["idx_k_raw"], bs["idx_k_pool"]
     return [self.k_raw[:kr.shape[0]].assign(kr.to(self.k_raw.device)), self.k_pool[:kp.shape[0]].assign(kp.to(self.k_pool.device))]
 
-  def _select(self, x:Tensor, start_pos:int|UOp, pos:Tensor, rope_delta:int|UOp, digit_bits:int) -> tuple[Tensor, Tensor, Tensor]:
-    """Writes this chunk's indexer rows; returns (picked (T, NP) bool over the fixed pool axis NP = (max_context+max_chunk)//pool, n_vis (T, 1)
-    complete pools at or before each query, qpos (T,) each query's cache rank). Every symbolic size is T or start_pos+T: a floordiv in a
-    buffer size (a pool count) fails the kernel-graph spec, so the pools are scored on the fixed NP axis, invisible pools masked out."""
+  def _write_and_query(self, x:Tensor, start_pos:int|UOp, pos:Tensor, rope_delta:int|UOp) -> tuple[Tensor, Tensor, Tensor]:
+    """Writes this chunk's indexer rows; returns (k_pool after the store, q (T, H, Dk) normed + roped queries, qpos (T,) cache ranks)"""
     B, T, _ = x.shape
     assert B == 1, "QSA indexer cache is single-sequence"
     assert x.max_shape[1] <= self.max_chunk, f"chunk bound {x.max_shape[1]} > max_chunk {self.max_chunk}"
@@ -82,13 +81,21 @@ class QSAIndexer:
     qpos = pos[:T] + start_pos  # type: ignore[operator]                                                                      # (T,) cache rank of each query
     pooled = _rope(self.k_norm(window), qpos - (P - 1) + rope_delta, inv_freq)  # type: ignore[operator]
     k_pool = Tensor(self.k_pool.uop.after(self.k_pool[start_pos:end].uop.store(pooled.cast(self.k_pool.dtype).uop)))
-    # 3. one score per pool (T, NP): pool j's key sits in row P*j+P-1
-    # ponytail: the fixed axis makes every step cost a max_context-sized selection (262k: 65.7k pools x 128 fp32 = 34 MB read per layer)
-    # even at short fills; an NV radix-select kernel bounded by start_pos (Q4.4b) if that floor shows on the card
-    NP = (self.max_context + self.max_chunk) // P
-    keys = k_pool.reshape(NP, P, Dk)[:, P-1].float()                                                 # (NP, Dk)
     q = self.q_norm(self.q_proj(x)[0].float().reshape(T, self.n_heads, Dk))
     q = _rope(q, (qpos + rope_delta).unsqueeze(-1), inv_freq)  # type: ignore[operator]                                 # (T, H, Dk)
+    return k_pool, q, qpos
+
+  def _select(self, x:Tensor, start_pos:int|UOp, pos:Tensor, rope_delta:int|UOp, digit_bits:int) -> tuple[Tensor, Tensor, Tensor]:
+    """Writes this chunk's indexer rows; returns (picked (T, NP) bool over the fixed pool axis NP = (max_context+max_chunk)//pool, n_vis (T, 1)
+    complete pools at or before each query, qpos (T,) each query's cache rank). Every symbolic size is T or start_pos+T: a floordiv in a
+    buffer size (a pool count) fails the kernel-graph spec, so the pools are scored on the fixed NP axis, invisible pools masked out."""
+    P, Dk = self.pool, self.head_dim
+    k_pool, q, qpos = self._write_and_query(x, start_pos, pos, rope_delta)
+    # 3. one score per pool (T, NP): pool j's key sits in row P*j+P-1
+    # ponytail: the fixed axis makes every step cost a max_context-sized selection (262k: 65.7k pools x 128 fp32 = 34 MB read per layer)
+    # even at short fills; decode/VERIFY on NV take kernels/nv_qsa.py instead (Q4.4b), prefill chunks still pay it
+    NP = (self.max_context + self.max_chunk) // P
+    keys = k_pool.reshape(NP, P, Dk)[:, P-1].float()                                                 # (NP, Dk)
     dots = q.transpose(0, 1) @ keys.T                                                                 # (H, T, NP)
     score = (dots > 0).where(dots, 0.0).sum(0) * (1.0 / math.sqrt(Dk))                                # (T, NP), >= +0.0
     j = Tensor.arange(NP, dtype=dtypes.int32).unsqueeze(0)                                            # (1, NP) pool index
@@ -119,6 +126,9 @@ class QSAIndexer:
     the cache rows of the picked pools (ascending) then the incomplete tail; valid marks the slots in use (invalid slots point at row 0)."""
     T, P, n_top = x.shape[1], self.pool, self.n_top
     assert isinstance(T, int)
+    if nv_qsa_select_ok(x.device):  # Q4.4b: score + exact select + this table as two NV kernels bounded by the visible pools
+      k_pool, q, _ = self._write_and_query(x, start_pos, pos, rope_delta)
+      return qsa_select(q, k_pool, start_pos, P, n_top)
     picked, n_vis, qpos = self._select(x, start_pos, pos, rope_delta, 8)
     rank = picked.cast(dtypes.int32).cumsum(-1)                                                       # (T, NP) picked pools up to j
     s = pos[:n_top].reshape(1, n_top, 1)
