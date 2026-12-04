@@ -667,14 +667,15 @@ def _linear_imma_nv(out:UOp, raw:UOp, xq:UOp, xd:UOp, *extra:UOp, ggml_type:int,
 
 @functools.cache
 def _wmma_kernel(out:UOp, raw:UOp, x:UOp, grid:UOp|None=None, *, out_features:int, in_features:int, ggml_type:int,
-                  token_tile:int) -> UOp:
+                  token_tile:int, output_tiles:int=0) -> UOp:
   # grid: the IQ3 codebook (nv.py iq_grid) as a 4th kernel input for IQ3_XXS/IQ3_S (T4.98k); the decoder receives it by keyword.
   # token_tile is a required plain-int keyword (the caller computes it from NV_WMMA_TOKEN_TILE via _token_tile_for) so it joins
   # this functools.cache key -- never read the ContextVar in here, a cache hit would then serve a stale tile for a later call
   # with a different knob value, and no local default here means a caller can never silently mis-tile a different `tokens`.
   dequant4, _, name = WMMA_FORMATS[ggml_type]
   if ggml_type in IQ_GRID_SIZES: dequant4 = functools.partial(dequant4, grid=grid)
-  layout = _wmma_layout_nv(out, out_features, token_tile, _output_tiles_for(out_features))
+  # output_tiles (Q4.5b): 8-output n-tiles per warp, 0 = _output_tiles_for's rule (every pre-Q4.5b caller)
+  layout = _wmma_layout_nv(out, out_features, token_tile, output_tiles or _output_tiles_for(out_features))
   return _quant_linear_wmma_nv(out, raw, x, out_features, in_features, layout, dequant4, name)
 
 def _imma_weight(layer:Linear) -> Tensor|None:
@@ -709,11 +710,14 @@ def _imma_splitk(steps:int, blocks:int) -> int:
   candidates = [k for k in range(1, 9) if steps % k == 0]
   return next((k for k in candidates if blocks * k >= target), candidates[-1])
 
-def nv_wmma_linear(layer:Linear, x:Tensor) -> Tensor|None:
+def nv_wmma_linear(layer:Linear, x:Tensor, token_tile:int=0, output_tiles:int=0) -> Tensor|None:
   """WMMA gemm for every format in WMMA_FORMATS at prefill (tokens > 4, multiple of 16 -- or symbolic, padded to
   `x.max_shape` the way amd.py's q8_linear pads for a symbolic chunk size). Returns None when it doesn't cover this
   call (unsupported format, an out_features/in_features that isn't tile/block-aligned, tokens<=4, or an arch below
-  sm_80) so Linear.__call__ (amd.py) falls back to the generic dequant+matmul path or nv_quant.py's decode gemv."""
+  sm_80) so Linear.__call__ (amd.py) falls back to the generic dequant+matmul path or nv_quant.py's decode gemv.
+  token_tile / output_tiles (Q4.5b, the fp16 kernel only): a caller's own tile for a low-N, high-K shape (the HC mixer's down
+  projection: 256 outputs over 8192 inputs is 16 one-warp blocks at the default 64 x 32 tile); 0, or a value that does not divide
+  the call, = the default rule."""
   fmt = WMMA_FORMATS.get(layer.ggml_type) if layer.ggml_type is not None else None
   if not NV_WMMA.value or fmt is None: return None
   out_features, in_features = layer.out_features, layer.in_features
@@ -759,9 +763,11 @@ def nv_wmma_linear(layer:Linear, x:Tensor) -> Tensor|None:
   grids = (iq_grid(layer.ggml_type, cast(str, x.device)).uop,) if layer.ggml_type in IQ_GRID_SIZES else ()  # T4.98k: IQ3 codebook input
   all_srcs = (out, raw, xh.uop, *grids)
   params = tuple(UOp.placeholder_like(src, slot=i) for i, src in enumerate(all_srcs))
-  token_tile = _token_tile_for(cast(int, tokens), NV_WMMA_TOKEN_TILE.value)  # read the knob here, never inside the cached builder
+  token_tile = token_tile if token_tile in (16, 32, 64) and cast(int, tokens) % token_tile == 0 else \
+    _token_tile_for(cast(int, tokens), NV_WMMA_TOKEN_TILE.value)  # read the knob here, never inside the cached builder
+  if output_tiles < 1 or out_features % (WMMA_N * output_tiles): output_tiles = 0
   kernel = _wmma_kernel(*params, out_features=out_features, in_features=in_features, ggml_type=layer.ggml_type,
-                         token_tile=token_tile).call(*all_srcs)
+                         token_tile=token_tile, output_tiles=output_tiles).call(*all_srcs)
   result = Tensor(out.after(kernel)).reshape(*x_pad.shape[:-1], out_features)
   if symbolic: result = result.shrink(tuple((0, s) for s in (*x.shape[:-1], out_features)))
   return result if layer.bias is None else result + layer.bias

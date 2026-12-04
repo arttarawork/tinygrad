@@ -21,6 +21,7 @@ from tinygrad.llm.kernels.nv_gdn_prep import gdn_prefill as nv_gdn_prefill, gdn_
 from tinygrad.llm.kernels.nv_attn_prep import NV_ATTN_PREP, attn_prep, attn_prep_geometry_ok
 from tinygrad.llm.kernels.nv_hc import NV_HC_MIX, hc_mix_geometry_ok, hc_norm_q8, hc_lo_q8, hc_mix_q8
 from tinygrad.llm.kernels.nv_sample import nv_sample, nv_sample_ok
+from tinygrad.llm.kernels.nv_gemm import nv_wmma_linear
 from tinygrad.llm.gguf import gguf_load, ggml_data_to_tensor
 from tinygrad.llm.qsa import QSAIndexer
 from tinygrad.uop.ops import resolve, Ops
@@ -1652,6 +1653,12 @@ def hc_combine(res:Tensor, y:Tensor, inject:Tensor) -> Tensor:
   hc = cast(int, inject.shape[-1])
   return (res.reshape(B, T, hc, cast(int, C) // hc) + y.unsqueeze(2) * (2 * inject.sigmoid()).unsqueeze(-1)).reshape(B, T, C)
 
+# Q4.5b: a prefill chunk's mixer down projection (hc*dim -> rank + hc, Q8_0) on the WMMA gemm as two row slices of the merged weight --
+# rows [0, rank) and the last 8 rows (whose last hc are the inject logits): 260 outputs is not a whole 8-output n-tile, so the merged
+# Linear fell to the generic matmul (r_toks_260_16_16_32, 2.25 ms per call on the card). 0 = the generic matmul
+NV_HC_PREFILL = ContextVar("NV_HC_PREFILL", 1)
+NV_HC_PREFILL_TILE = ContextVar("NV_HC_PREFILL_TILE", 16)  # tokens per warp of the down gemm (16/32/64; card knob, 2 n-tiles per warp)
+
 class HCMixer:
   """build_hc_mix (qwen4exp.cpp:359-428): the hyper-connection mixer that replaces a layer norm. (B,T,hc*E) residual -> the block
   input (B,T,E) = the mean over streams of norm(res) * sigmoid(up(silu(down(norm(res)) / hc))), and the (B,T,hc) inject logits
@@ -1662,10 +1669,17 @@ class HCMixer:
     self.down = Linear(hc * dim, rank + (hc if inject else 0), bias=False)
     self.up = Linear(rank, hc * dim, bias=False)
   nv_weight: Tensor|None = None  # Q4.4c: the norm weight's fp32 copy for the NV mixer kernels, set by prepare_nv
+  nv_down_rows: tuple[Linear, Linear|None]|None = None  # Q4.5b: (rows [0, rank), the last 8 rows or None) of down, set by prepare_nv
   def prepare_nv(self) -> None:
     w = self.norm["weight"]
-    if nv_quant_supported(w.device) and hc_mix_geometry_ok(int(w.shape[0]) // self.hc, self.hc, self.rank):
-      self.nv_weight = w.float().contiguous().realize()
+    if not nv_quant_supported(w.device): return
+    if hc_mix_geometry_ok(int(w.shape[0]) // self.hc, self.hc, self.rank): self.nv_weight = w.float().contiguous().realize()
+    # Q4.5b: packed row views of the merged down weight (Linear.set_quantized's rows; no copy) for the prefill gemm
+    dec, n = self.down.weight if self.down.dequant_weight is None else self.down.dequant_weight, self.down.out_features
+    lo, inj = Linear(self.down.in_features, self.rank, bias=False), Linear(self.down.in_features, 8, bias=False) if n > self.rank else None
+    lo.set_quantized(dec, rows=(0, self.rank))
+    if inj is not None: inj.set_quantized(dec, rows=(n - 8, n))
+    if lo.ggml_type is not None and (inj is None or inj.ggml_type is not None): self.nv_down_rows = (lo, inj)
   def __call__(self, res:Tensor, want_fp16:bool=False) -> tuple[Tensor, Tensor|None]:
     B, T, C = res.shape
     xn = hc_rms(res, self.norm["weight"], self.hc, self.eps).reshape(B, T, C)
@@ -1677,6 +1691,12 @@ class HCMixer:
       flat = res.reshape(tokens, C).float()
       q, scale, inv = hc_norm_q8(flat, cast(Tensor, self.nv_weight), self.hc, self.eps)
       register_fused_q8(xn, tokens, cast(int, C), q, scale)
+    if (rows := self.nv_down_rows) is not None and NV_HC_PREFILL.value and not nv and B == 1 and (isinstance(T, UOp) or T > NV_SMALL_T):
+      def down(lin:Linear, tiles:int) -> Tensor:
+        return out if (out := nv_wmma_linear(lin, xn, NV_HC_PREFILL_TILE.value, tiles)) is not None else lin(xn)
+      act = (down(rows[0], 2) / self.hc).silu()
+      inject = None if rows[1] is None else down(rows[1], 1)[..., 8 - self.hc:] / self.hc
+      return (xn * self.up(act).sigmoid()).reshape(B, T, self.hc, cast(int, C) // self.hc).mean(2), inject
     lo_raw = self.down(xn)
     lo = lo_raw / self.hc
     act, inject = lo[..., :self.rank].silu(), (lo[..., self.rank:] if lo.shape[-1] > self.rank else None)
