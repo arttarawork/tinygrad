@@ -2837,12 +2837,13 @@ class Transformer:
       snap["mtp_cache_kv"] = self.mtp_head.block.cache_kv[:, :, :, :pos, :].clone(dev)
       if hasattr(self.mtp_head.block, "cache_kv_scale"):  # T6.1 KV_INT8 / T4.100 KV_INT4
         snap["mtp_cache_kv_scale"] = self.mtp_head.block.cache_kv_scale[:, :, :, :pos, :].clone(dev)
+      if hasattr(self.mtp_head.block, "indexer"): snap |= {"mtp_"+k: v for k, v in self.mtp_head.block.indexer.snapshot(pos, dev).items()}
     # T4.112 (09-13): one realize PER BLOCK, not one batched realize -- the planner folded all 32 attention-block clone temporaries
     # (the contiguous NV-side slices before the copy to STATE_CACHE_DEVICE) into a single 405 MB buffer at 21.6k tokens (1.1 GB at
     # 60k), which does not fit beside a 262144-token KV cache on the 3090 and turned every snapshot into an allocator OOM flush
     # (41 s on the wire). Per block the temporary is one slice (~25 MB) and always fits; the extra realizes cost milliseconds.
     for bs in blocks: Tensor.realize(*bs.values())
-    if (mtp := [snap[key] for key in ("mtp_cache_kv", "mtp_cache_kv_scale") if key in snap]): Tensor.realize(*mtp)
+    if (mtp := [snap[key] for key in ("mtp_cache_kv", "mtp_cache_kv_scale", "mtp_idx_k_raw", "mtp_idx_k_pool") if key in snap]): Tensor.realize(*mtp)
     return snap
 
   def _snapshot_gdn_step(self) -> tuple[Tensor, ...]:
@@ -2913,7 +2914,8 @@ class Transformer:
         snap["mtp_cache_kv"] = self.mtp_head.block.cache_kv[:, :, :, :pos, :].clone(dev)
         if hasattr(self.mtp_head.block, "cache_kv_scale"):
           snap["mtp_cache_kv_scale"] = self.mtp_head.block.cache_kv_scale[:, :, :, :pos, :].clone(dev)
-        Tensor.realize(*(snap[k] for k in ("mtp_cache_kv", "mtp_cache_kv_scale") if k in snap))
+        if hasattr(self.mtp_head.block, "indexer"): snap |= {"mtp_"+k: v for k, v in self.mtp_head.block.indexer.snapshot(pos, dev).items()}
+        Tensor.realize(*(snap[k] for k in ("mtp_cache_kv", "mtp_cache_kv_scale", "mtp_idx_k_raw", "mtp_idx_k_pool") if k in snap))
       return snap
     finally: self.release_staged_snapshot(staged)
 
@@ -2951,6 +2953,8 @@ class Transformer:
       assigns.append(mtp_block.cache_kv[:, :, :, :mk.shape[3], :].assign(mk.to(mtp_block.cache_kv.device)))
       if (mks := snap.get("mtp_cache_kv_scale")) is not None:  # T6.1 KV_INT8 / T4.100 KV_INT4
         assigns.append(mtp_block.cache_kv_scale[:, :, :, :mks.shape[3], :].assign(mks.to(mtp_block.cache_kv_scale.device)))
+    if "mtp_idx_k_raw" in snap and self.mtp_head is not None:  # Q4.2: the qwen4exp MTP block's own QSA indexer rows
+      assigns += cast(HCTransformerBlock, self.mtp_head.block).indexer.restore({k[4:]: snap[k] for k in ("mtp_idx_k_raw", "mtp_idx_k_pool")})
     if self.ple is not None: assigns.append(self.ple.conv_state.assign(snap["ple_conv"].to(self.ple.conv_state.device)))  # Q4.1a
     if assigns: Tensor.realize(*assigns)
     self._cached_tokens = list(snap["tokens"])
