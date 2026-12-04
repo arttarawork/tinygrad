@@ -2135,7 +2135,7 @@ class Qwen4MTPHead(MTPHead):
     return self.eh_proj(e.unsqueeze(2).expand(B, T, hc, E).cat(hn, dim=-1)).reshape(B, T, cast(int, hc) * cast(int, E))
 
 def spec_accept_tensor(draft_ids:Tensor, q_logits:Tensor, p_logits:Tensor, temperature:float|Tensor, u_accept:Tensor, u_sample:Tensor,
-                       min_p:float=0.0) -> tuple[Tensor, Tensor]:
+                       min_p:float=0.0, filt:Tensor|None=None) -> tuple[Tensor, Tensor]:
   """Leviathan et al. ("Fast Inference from Transformers via Speculative Decoding", 2023) speculative-sampling accept/resample
   test -- on device, batched over a leading dim (T4.132; T4.65's host-side numpy form before it) -- speculative_generate's
   temperature>0 path (see SPEC_NOTES.md section 6 for how this wires into the position ledger).
@@ -2154,7 +2154,9 @@ def spec_accept_tensor(draft_ids:Tensor, q_logits:Tensor, p_logits:Tensor, tempe
   from r/sum(r) (sample_logits' own transform); log 0 = -inf keeps an excluded token out, and an all-zero residual row (p == q
   exactly) falls back to argmax p, as the numpy form did. min_p > 0 (T4.132: generate()'s MIN_P tail cut, sample_logits) is applied
   to p and q alike before the softmax, so the emitted marginal is generate(temperature, MIN_P)'s truncated p (the proof holds for
-  any p/q; the caller must have drawn draft_ids from the same truncated q).
+  any p/q; the caller must have drawn draft_ids from the same truncated q). Q4.3b: filt ([top_k, top_p], sample_filter_mask) cuts p
+  only -- the target is generate()'s filtered distribution, q stays the draft's own unfiltered draw (the proof holds for any q; a draft
+  outside p's support has p = 0 and is always rejected, and max(0, p-q) is 0 there, so nothing outside the support is ever emitted).
 
   Proof this reproduces p exactly (Leviathan et al., Theorem 1): accept x with probability min(1,p(x)/q(x)),
   so P(emit x, accepted) = q(x)*min(1,p(x)/q(x)) = min(p(x),q(x)). P(reject) = 1 - sum_y min(p(y),q(y)), and
@@ -2166,11 +2168,12 @@ def spec_accept_tensor(draft_ids:Tensor, q_logits:Tensor, p_logits:Tensor, tempe
   checks this empirically since it's the theorem the whole sampled path's correctness rests on."""
   B, k = cast(int, draft_ids.shape[0]), cast(int, draft_ids.shape[1])
   def gumbel(u:Tensor) -> Tensor: return u.maximum(1e-12).log().neg().log().neg()
-  def log_dist(logits:Tensor) -> Tensor:  # log softmax(logits/temperature), the min-p tail cut first (sample_logits' own mask)
+  def log_dist(logits:Tensor, filt:Tensor|None=None) -> Tensor:  # log softmax(logits/temperature), sample_logits' own masks first
     scaled = logits / temperature
+    if filt is not None: scaled = sample_filter_mask(logits, filt).where(scaled, float("-inf"))
     if min_p > 0: scaled = (scaled >= scaled.max(-1, keepdim=True) + math.log(min_p)).where(scaled, float("-inf"))
     return scaled.log_softmax(-1)
-  lp = log_dist(p_logits)                                                                  # (B,k+1,V)
+  lp = log_dist(p_logits, filt)                                                            # (B,k+1,V)
   bonus = (lp[:, k] + gumbel(u_sample[:, k])).argmax(-1, keepdim=True)                      # (B,1) ~ p_k
   if k == 0: return Tensor.zeros(B, dtype=dtypes.int32, device=draft_ids.device), bonus
   lq = log_dist(q_logits)                                                                  # (B,k,V)
@@ -2186,15 +2189,16 @@ def spec_accept_tensor(draft_ids:Tensor, q_logits:Tensor, p_logits:Tensor, tempe
   return m, correction.contiguous().cat(bonus.contiguous(), dim=-1)
 
 def lookup_accept_tensor(draft_ids:Tensor, p_logits:Tensor, temperature:float|Tensor, u_accept:Tensor, u_sample:Tensor,
-                         min_p:float=0.0) -> tuple[Tensor, Tensor]:
+                         min_p:float=0.0, filt:Tensor|None=None) -> tuple[Tensor, Tensor]:
   """T4.152: spec_accept_tensor for a DETERMINISTIC draft (q = 1 on each draft id: prompt lookup's), without a q tensor and with one
   sampled row. Accept draft i with probability p_i(d_i) (u <= p, in logs); at the first rejection m emit a sample from p_m with d_m
   zeroed and renormalised (= normalize(max(0, p - q))), after a full accept a sample from the bonus row p_k -- the Leviathan proof with
   q one-hot, so the emitted marginal is p, MIN_P cut as generate()'s. A row whose only mass was d (p(d) == 1, rejected only by a
   uniform rounding to 1) falls back to its argmax. draft_ids (B,k), p_logits (B,k+1,V), u_accept (B,k), u_sample (B,V) -> m (B,),
-  final (B,1)."""
+  final (B,1). Q4.3b: filt cuts p like generate()'s sampler (top_k / top_p, then MIN_P)."""
   B, k, V = cast(int, draft_ids.shape[0]), cast(int, draft_ids.shape[1]), cast(int, p_logits.shape[-1])
   scaled = p_logits / temperature
+  if filt is not None: scaled = sample_filter_mask(p_logits, filt).where(scaled, float("-inf"))
   if min_p > 0: scaled = (scaled >= scaled.max(-1, keepdim=True) + math.log(min_p)).where(scaled, float("-inf"))
   lp = scaled.log_softmax(-1)                                                              # (B,k+1,V)
   accept = u_accept.maximum(1e-12).log() <= lp[:, :k].gather(-1, draft_ids.unsqueeze(-1)).squeeze(-1)
@@ -2214,7 +2218,40 @@ MIN_P = getenv("MIN_P", 0.0)  # T4.85: min-p tail cut for sampled decoding (0 = 
 # rate moves. Read when the ("chain", k) family captures (one process per value for an A/B).
 SPEC_DRAFT_TEMP_SCALE = getenv("SPEC_DRAFT_TEMP_SCALE", 1.0)
 
-def sample_logits(logits:Tensor, temperature:Tensor, min_p:float=0.0) -> Tensor:
+# Q4.3b: top_k / top_p. SAMPLE_FILTER=1 (default on for hc-stream models, i.e. qwen4exp) makes every temperature input of the process
+# [temperature, top_k, top_p] instead of [temperature] (Transformer._temp_input), so the values are per request inside the same jit
+# families; off, every graph is byte-identical to before. SAMPLE_K_MAX bounds the filter's candidate set (read when a family captures).
+SAMPLE_FILTER = getenv("SAMPLE_FILTER", 0)
+SAMPLE_K_MAX = getenv("SAMPLE_K_MAX", 64)
+
+def split_temp(temp:Tensor) -> tuple[Tensor, Tensor|None]:
+  """Q4.3b: (temperature (1,), [top_k, top_p] (2,) or None). A plain (1,) input comes back as the same object: no new op."""
+  return (temp, None) if temp.shape[-1] == 1 else (temp[:1], temp[1:])
+
+def sample_filter_mask(logits:Tensor, filt:Tensor, kmax:int=0) -> Tensor:
+  """Q4.3b: bool mask of the tokens llama.cpp's top_k then top_p keep (common/sampling.cpp's default chain is top_k, top_p, min_p, then
+  temperature, so top_p's probabilities are softmax(raw logits), renormalized over the top_k survivors as llama-sampler.cpp does).
+  filt = [top_k, top_p]; top_k <= 0 and top_p >= 1 are off; the top token always survives. Sort-free: the kmax largest DISTINCT values
+  by kmax chained masked maxes, their multiplicities in one compare-sum, then cumulative counts / masses over those kmax values give the
+  threshold logit. Ties at the cut are kept whole (llama.cpp breaks them arbitrarily).
+  ponytail: exact while the cut falls inside the kmax largest distinct values (top_k <= kmax always does); a larger top_k, or top_p with
+  top_k off whose nucleus needs more than kmax values, is cut at the kmax-th value. Raise SAMPLE_K_MAX if that ever matters."""
+  kmax = kmax or SAMPLE_K_MAX
+  f = filt.to(logits.device)
+  top_k, top_p = f[0:1], f[1:2]
+  vals = [logits.max(-1, keepdim=True)]
+  for _ in range(kmax - 1): vals.append((logits < vals[-1]).where(logits, float("-inf")).max(-1, keepdim=True))
+  u = vals[0].cat(*vals[1:], dim=-1)                                     # (..., K) distinct values, descending (-inf once exhausted)
+  cnt = (logits.unsqueeze(-2) == u.unsqueeze(-1)).sum(-1).float()        # (..., K) how many tokens hold each value
+  keep_k = (top_k <= 0) | (cnt.cumsum(-1) - cnt < top_k)
+  w = cnt * (u - u[..., :1]).exp()
+  z = (top_k > 0).where(keep_k.where(w, 0).sum(-1, keepdim=True), (logits - u[..., :1]).exp().sum(-1, keepdim=True))
+  mass = keep_k.where(w, 0) / z
+  keep = (keep_k & ((top_p >= 1) | (mass.cumsum(-1) - mass < top_p))) | (u == u[..., :1])  # the top value always
+  thr = ((top_k <= 0) & (top_p >= 1)).where(float("-inf"), keep.where(u, float("inf")).min(-1, keepdim=True))
+  return logits >= thr
+
+def sample_logits(logits:Tensor, temperature:Tensor, min_p:float=0.0, filt:Tensor|None=None) -> Tensor:
   """One sampled token id per row of `logits` (B, vocab) -> (B, 1). Gumbel-max: argmax(logits/temp - log(-log(u))) is a sample
   from softmax(logits/temp). min_p > 0 first drops every token whose probability is below min_p x the top token's (the tail
   that makes a 0.6-temperature sample emit garbage); there is no sort here (the tensor library has none), so this is the
@@ -2223,6 +2260,7 @@ def sample_logits(logits:Tensor, temperature:Tensor, min_p:float=0.0) -> Tensor:
   in scaled and its normalizer cancels out of the ratio), so the mask is computed directly on `scaled` -- no exp/sum/divide
   over the whole vocab."""
   scaled = logits / temperature.maximum(1e-12)
+  if filt is not None: scaled = sample_filter_mask(logits, filt).where(scaled, float("-inf"))  # Q4.3b: top_k / top_p, then min_p
   if min_p > 0:
     scaled = (scaled >= scaled.max(-1, keepdim=True) + math.log(min_p)).where(scaled, float("-inf"))
   return (scaled - (Tensor.rand_like(logits).maximum(1e-12).log().neg()).log()).argmax(-1, keepdim=True)
@@ -2352,6 +2390,8 @@ class Transformer:
     self.spec_jit: dict[tuple, Callable[..., Tensor|tuple[Tensor, ...]|None]] = {}
     self.spec_slots = 0  # T4.132: GatedDeltaNetBlock.spec_track's slot count, see _spec_track_slots
     self._gdn_stage_busy: bool = False  # AG.12: guards ("snapshot_gdn",) reusable output pool against overlapping callers
+    # Q4.3b: top_k / top_p ride in every temperature input of this process (SAMPLE_FILTER); set before the first generate / warmup
+    self.sample_filter: bool = bool(SAMPLE_FILTER) or bool(self.hc)
 
   def forward(self, tokens:Tensor, start_pos:int|UOp, temperature:Tensor|None, spec:bool=False, rope_start:int|UOp|None=None,
               vis_e:Tensor|None=None, vis_m:Tensor|None=None, vis_pos:Tensor|None=None,
@@ -2430,12 +2470,14 @@ class Transformer:
     # Tensor (T4.105), so its graph carries both the argmax and the Gumbel sampler and picks at runtime: temperature <= 0 = greedy.
     # The unused branch costs a vocab-sized argmax/softmax per token (~1 % of a decode step); it buys one jit family instead of two.
     # T4.146: on the card the same pick as three kernels (nv_sample: the head's split-K sum, the vocab-wide argmax and Gumbel draw)
-    if presence_penalty is None and nv_sample_ok(logits):
+    # Q4.3b: a sample_filter process's packed [temperature, top_k, top_p] takes the generic sampler (nv_sample has no filter)
+    temperature, filt = (None, None) if temperature is None else split_temp(temperature)
+    if presence_penalty is None and filt is None and nv_sample_ok(logits):
       tok = nv_sample(logits, None if temperature is None else temperature.to(logits.device), MIN_P, split_k_partials(out))
     elif temperature is None: tok = logits.argmax(-1, keepdim=True)
     else:
       temperature = temperature.to(logits.device)
-      tok = (temperature > 0).reshape(1, 1).where(sample_logits(logits, temperature, MIN_P), logits.argmax(-1, keepdim=True))
+      tok = (temperature > 0).reshape(1, 1).where(sample_logits(logits, temperature, MIN_P, filt), logits.argmax(-1, keepdim=True))
     # T4.132: with an MTP head every plain call also returns its per-position pre-norm hidden (B,T,D) -- MTPHead.prefill's input -- so
     # speculative_generate's prompt prefill replays generate()'s own families (the prefill family captured first and pruned: the T4.128
     # memory path; at a 1-token chunk width, CPU's, the decode family) instead of keeping two more 128-wide spec families. The token is
@@ -3021,7 +3063,7 @@ class Transformer:
     it.close()
 
   def generate(self, tokens:list[int], chunk_size:int|None=None, temperature:float=0.0, drain_every:int=1, vision:VisionInput|None=None,
-               presence_penalty:float=0.0):
+               presence_penalty:float=0.0, top_k:int=0, top_p:float=1.0):
     """chunk_size (T4.124a): None (the default, every pre-T4.124a caller) resolves to PREFILL_CHUNK.value (itself 32 by default) --
     byte-identical to the old chunk_size=32 default. Pass an explicit width to override PREFILL_CHUNK for one call.
     vision (T5.3): the prompt's images -- see VisionInput. None (every pre-T5.3 caller) is the byte-identical text path.
@@ -3057,7 +3099,7 @@ class Transformer:
     # create helper tensors on the block devices that consume them, so device_map'd models don't replay a cross-device copy every step
     # T4.105: always a Tensor -- temperature 0 is decided INSIDE the captured graph (forward's where-select), so greedy and sampled
     # requests share one jit family (the greedy family's own planned arena was ~1.6 GB at a 131k window on the 3090)
-    temp = Tensor([temperature], device=self.blk[-1].device)
+    temp = self._temp_input(temperature, top_k, top_p, self.blk[-1].device)
     # T4.92: penalty_mask must be reset IN PLACE, never reassigned -- a jit family already captured with presence_penalty active
     # baked in a read of THIS buffer object; reassigning self.penalty_mask here would silently detach every future replay of
     # that graph from the reset (same reasoning as T4.66i's in-place MTP cache-reset, see its comment). hasattr guards the
@@ -3157,6 +3199,13 @@ class Transformer:
   # chain, VERIFY, the accept test (+ the next iteration's inputs + the MTP cache rewrite), and on a partial accept the adopt -- 3-4
   # replays and the one readback. Step 6's form (one replay per draft step, the chunk cat, the anchor upload, h_last's copy and the
   # rewrite's input prep as eager realizes) cost ~20 ms of host time per eager realize on the card's host (10-30 phase table).
+  def _temp_input(self, temperature:float, top_k:int, top_p:float, device) -> Tensor:
+    """Q4.3b: the families' temperature input -- [temperature] (every pre-Q4.3b graph), or under sample_filter [temperature, top_k,
+    top_p] (split_temp; top_k 0 / top_p 1 = off inside the graph). The shape is fixed per process, so one family serves every setting."""
+    if self.sample_filter: return Tensor([temperature, float(top_k), float(top_p)], device=device)
+    if top_k > 0 or top_p < 1: raise ValueError("top_k / top_p need Transformer.sample_filter (SAMPLE_FILTER=1) before the first call")
+    return Tensor([temperature], device=device)
+
   def _draft_step(self, h:Tensor, tok:Tensor, pos:UOp, temp:Tensor) -> tuple[Tensor, Tensor, Tensor]:
     """One MTP draft step: (h, the token at pos) -> the drafted id (B,1), its logits (B,1,vocab) and the head block's output x (B,1,dim,
     T4.136: MTPHead.draft_step's, the next step's hidden under SPEC_CHAIN_H; an instance-patched draft -- the eager oracles, logits
@@ -3173,6 +3222,7 @@ class Transformer:
     if "draft" in vars(mh): logits, x = mh.draft(self, h, tok, pos), h
     else: (logits, x), ids = mh.draft_step(self, h, tok, pos), mh.draft_ids
     s = SPEC_DRAFT_TEMP_SCALE  # T4.145: != 1.0 draws sharper/flatter than the target; q = logits / s keeps the accept exact
+    temp = split_temp(temp)[0]  # Q4.3b: the draft is never top_k / top_p filtered -- the accept cuts p only (spec_accept_tensor)
     if nv_sample_ok(lg := logits[:, -1, :]):  # T4.146: forward()'s kernels (temp * s > 0 iff temp > 0: the same pick)
       d = nv_sample(lg, (temp * s if s != 1.0 else temp).to(lg.device), MIN_P)
     else: d = (temp > 0).reshape(1, 1).where(sample_logits(lg, temp * s if s != 1.0 else temp, MIN_P), logits.argmax(-1))
@@ -3221,8 +3271,9 @@ class Transformer:
     else:
       vocab = cast(int, verify_logits.shape[-1])
       q = Tensor.stack(*[ql[:, -1, :] for ql in q_logits], dim=1) if q_logits else verify_logits[:, :0]  # (1, k_eff, vocab)
+      temp, filt = split_temp(temp)
       m_t, final = spec_accept_tensor(drafts, q, verify_logits, temp, Tensor.rand(1, k_eff, device=cast(str, chunk.device)),
-                                      Tensor.rand(1, n, vocab, device=cast(str, chunk.device)), min_p=MIN_P)
+                                      Tensor.rand(1, n, vocab, device=cast(str, chunk.device)), min_p=MIN_P, filt=filt)
     # .contiguous(): at n == 2, m is a bool cast to int, and the gather fused onto it came out as an INDEX by the bool (codegen
     # verification error on CPU) -- materialized, the gather reads an int
     m_t = m_t.cast(dtypes.int32).contiguous()
@@ -3249,8 +3300,10 @@ class Transformer:
       m_t = (am[:, :k_eff] == drafts).cast(dtypes.int32).contiguous().cumprod(-1).sum(-1).cast(dtypes.int32).contiguous()
       final = am.gather(1, m_t.reshape(1, 1))
     else:
+      temp, filt = split_temp(temp)
       m_t, final = lookup_accept_tensor(drafts, verify_logits, temp, Tensor.rand(1, k_eff, device=cast(str, verify_logits.device)),
-                                        Tensor.rand(1, cast(int, verify_logits.shape[-1]), device=cast(str, verify_logits.device)), min_p=MIN_P)
+                                        Tensor.rand(1, cast(int, verify_logits.shape[-1]), device=cast(str, verify_logits.device)),
+                                        min_p=MIN_P, filt=filt)
       m_t = m_t.cast(dtypes.int32).contiguous()
     anchor = final.cast(dtypes.int32).reshape(1, 1).contiguous()
     D = cast(int, verify_h.shape[-1])
@@ -3303,8 +3356,9 @@ class Transformer:
       m_t = (am[:, :W-1] == drafts).cast(dtypes.int32).contiguous().cumprod(-1).sum(-1).cast(dtypes.int32).contiguous()  # see lookup_accept_tensor
       final = am.gather(1, m_t.reshape(1, 1))
     else:
+      temp, filt = split_temp(temp)
       m_t, final = lookup_accept_tensor(drafts, logits, temp, Tensor.rand(1, W - 1, device=cast(str, logits.device)),
-                                        Tensor.rand(1, cast(int, logits.shape[-1]), device=cast(str, logits.device)), min_p=MIN_P)
+                                        Tensor.rand(1, cast(int, logits.shape[-1]), device=cast(str, logits.device)), min_p=MIN_P, filt=filt)
     anchor = final.cast(dtypes.int32).reshape(1, 1).contiguous()
     h_next = hidden.gather(1, m_t.to(hidden.device).reshape(1, 1, 1).expand(1, 1, D)).contiguous()
     return m_t.reshape(1).cat(anchor.reshape(1)).contiguous(), anchor, h_next
@@ -3334,7 +3388,7 @@ class Transformer:
 
   def speculative_generate(self, tokens:list[int], k:int=3, chunk_size:int|None=None, temperature:float=0.0, k_init:int|None=None,
                            lookup_views:Callable[[], tuple[Sequence[LookupView], Sequence[LookupView]]]
-                                       |tuple[Sequence[LookupView], Sequence[LookupView]]|None=None):
+                                       |tuple[Sequence[LookupView], Sequence[LookupView]]|None=None, top_k:int=0, top_p:float=1.0):
     """T4.64/T4.65: MTP speculative decoding -- drafts up to `k` tokens per iteration via self.mtp_head and
     verifies all of them in one extra main-model forward instead of paying one forward per token. See
     SPEC_NOTES.md for the full position ledger, the causal-mask argument for why neither the main model's
@@ -3399,7 +3453,7 @@ class Transformer:
     # map (assert_all_same_devices) the FIRST time a partial accept (m<k_eff) is followed by another
     # iteration -- see test_spec_decode.py's TestSpecDeviceMap for the reproduction.
     out_dev = self.output.weight.device
-    temp_t = Tensor([temperature], device=out_dev)  # T4.132: the sampled path's draws (sample_logits) run on device, from this
+    temp_t = self._temp_input(temperature, top_k, top_p, out_dev)  # T4.132: the sampled path's draws (sample_logits) run on device, from this
 
     v_start_pos = UOp.variable("start_pos", 0, self.max_context - 1)
     v_toks = UOp.variable("toks", 1, chunk_size)
@@ -3455,7 +3509,7 @@ class Transformer:
     # memory peak, OOM at 262k on the card (10-30).
     prompt_len = len(tokens)
     t = _packed_int32_row(tokens, self.max_context, dev)
-    temp_pf = Tensor([temperature], device=self.blk[-1].device)  # generate()'s temperature input (its device: part of the family's key)
+    temp_pf = self._temp_input(temperature, top_k, top_p, self.blk[-1].device)  # generate()'s temperature input (its device: in the family key)
     start_pos = self.get_start_pos(tokens)
     # T5.3: this path has no rope_start/vision plumbing -- a cached prefix that contains images would decode at the wrong rope positions
     if start_pos > 0 and self._rope_delta: start_pos = 0
