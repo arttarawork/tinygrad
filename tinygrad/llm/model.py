@@ -1639,9 +1639,17 @@ class HCBlockMixin(FFNBlock):
   @property
   def device(self) -> str|tuple[str, ...]|None: return self.hc_attn.norm["weight"].device
   def prepare_nv_norms(self) -> None: pass
-  def _normed_for_attention(self, x:Tensor) -> Tensor: return self.hc_attn(x)[0]
+  _hc_attn_last: tuple[Tensor, Tensor|None]|None = None
+  def _normed_for_attention(self, x:Tensor) -> Tensor:
+    # Q4.4c: keep this call's inject logits for _ffn_output -- calling hc_attn(x) twice dedups the generic graph but not the NV gemv
+    # (its Tensor.empty output is a new buffer per call): one extra down gemv + its sums per block per step on the card
+    mixed, inject = self.hc_attn(x)
+    self._hc_attn_last = (x, inject)
+    return mixed
   def _ffn_output(self, x:Tensor, attn_out:Tensor) -> Tensor:
-    h = hc_combine(x, attn_out, cast(Tensor, self.hc_attn(x)[1]))  # the same mixer graph as _normed_for_attention's (dedup'd)
+    last, self._hc_attn_last = self._hc_attn_last, None
+    inject = last[1] if last is not None and last[0] is x else self.hc_attn(x)[1]
+    h = hc_combine(x, attn_out, cast(Tensor, inject))
     mixed, inject = self.hc_ffn(h)
     return hc_combine(h, self._feed_forward(mixed), cast(Tensor, inject))
 
