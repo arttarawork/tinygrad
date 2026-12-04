@@ -1742,6 +1742,7 @@ class HCBlockMixin(FFNBlock):
     mixed, inject = self.hc_ffn(h)
     return hc_combine(h, self._feed_forward(mixed), cast(Tensor, inject))
 
+NV_QSA_PREFILL = ContextVar("NV_QSA_PREFILL", 1)  # Q4.5b: HCTransformerBlock's prefill chunk: QSA bitmap + NV prefill attention; 0 = mask form
 QSA_GATHER_T = 8  # Q4.4a: the largest concrete chunk HCTransformerBlock attends through gathered rows (decode 1, VERIFY k+1, spec redos)
 
 class HCTransformerBlock(HCBlockMixin, TransformerBlock):
@@ -1774,8 +1775,16 @@ class HCTransformerBlock(HCBlockMixin, TransformerBlock):
     # Q4.4a: a decode / VERIFY step (concrete T <= QSA_GATHER_T) attends over its <= top_k + pool - 1 selected rows, gathered from the
     # cache as stored and dequantized after the gather: the cost no longer grows with the context. Prefill chunks keep the mask form
     # (T x 2051 gathered rows per chunk would be ~0.5 GB at T=128).
-    if not hasattr(self, "indexer") or not isinstance(T, int) or T > QSA_GATHER_T: return None
+    if not hasattr(self, "indexer"): return None
     if isinstance(rope, Tensor): raise NotImplementedError("qwen4exp: QSA indexer M-RoPE positions for image chunks are not implemented")
+    if not isinstance(T, int) or T > QSA_GATHER_T:
+      # Q4.5b: a prefill chunk on the NV prefill attention kernels with the selection as a key-pool bitmap (NV_QSA_PREFILL; 0 = the
+      # additive mask over generic attention, _key_mask)
+      N, P = cast(int, self.cache_kv.shape[3]), self.indexer.pool
+      if not (NV_QSA_PREFILL.value and nv_decode_attention_ok(q.device, self.config.head_dim, self.cache_kv) and N % (32 * P) == 0
+              and q.max_shape[2] <= MAX_PREFILL_ROWS): return None
+      bitmap = self.indexer.update_and_bitmap(x, start_pos, self._positions(x), N)
+      return nv_prefill_attention(q, assigned_kv, assigned_scale, start_pos+T, start_pos, pool_mask=bitmap, pool=P).cast(q.dtype)
     cells, valid = self.indexer.update_and_gather(x, start_pos, self._positions(x))             # (T, S)
     S = cast(int, cells.shape[1])
     def rows(t:Tensor) -> Tensor:  # (B, KvH, max_context, W) -> (B, T, KvH, S, W)

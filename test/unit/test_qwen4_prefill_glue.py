@@ -1,10 +1,11 @@
 """Q4.5b: the non-expert part of a qwen4exp PREFILL chunk on the NV paths --
 (1) the HC mixer's down projection as two row slices of the merged weight on the WMMA gemm,
 (2) HCGatedDeltaNetBlock's prefill chunk on nv_gdn_prep's kernels (gdn_post's sigmoid gate),
-(3) the BF16 projections (PLE key, the QSA indexer's q/k) on the fp16 WMMA gemm from prepared fp16 copies.
+(3) the BF16 projections (PLE key, the QSA indexer's q/k) on the fp16 WMMA gemm from prepared fp16 copies,
+(4) QSA prefill attention as a key-pool bitmap on the NV prefill attention kernels.
 CPU / NULL / PYTHON emulator only: the NV gates are mocked open, nothing touches a device. Each lever is checked against its switch-off
 graph."""
-import contextlib, unittest
+import contextlib, math, sys, unittest
 from unittest import mock
 import numpy as np
 from tinygrad import Tensor, Context, UOp, dtypes
@@ -255,6 +256,114 @@ class TestDenseWMMA(unittest.TestCase):
     pos = Tensor.arange(256, dtype=dtypes.int32).realize()
     x = Tensor(rng.standard_normal((1, 32, 64)).astype(np.float32)).realize()
     np.testing.assert_array_equal(a.update_and_mask(x, 0, pos).numpy(), b.update_and_mask(x, 0, pos).numpy())
+
+def _np_masked_attention(q:np.ndarray, kv:np.ndarray, valid:int, q_start:int, bitmap:np.ndarray, P:int) -> np.ndarray:
+  """(H,M,D): row r sees keys j <= q_start + r, j < valid, with bit (j//P)%32 of bitmap[r, j//(32P)] set"""
+  Hq, M, Dh = q.shape
+  G = Hq // kv.shape[1]
+  out = np.zeros((Hq, M, Dh), np.float64)
+  for h in range(Hq):
+    k, v = kv[0, h // G].astype(np.float64), kv[1, h // G].astype(np.float64)
+    for r in range(M):
+      js = np.arange(min(q_start + r + 1, valid))
+      js = js[(bitmap[r, js // (32 * P)] >> ((js // P) % 32).astype(np.uint32)) & 1 == 1]
+      s_ = k[js] @ q[h, r].astype(np.float64) / math.sqrt(Dh)
+      p_ = np.exp(s_ - s_.max())
+      out[h, r] = (p_ / p_.sum()) @ v[js]
+  return out
+
+def _random_bitmap(rng, M:int, N:int, P:int) -> np.ndarray:
+  bits = rng.integers(0, 2, (M, N // P)).astype(bool)
+  bits[:, 0] = True  # every row keeps a key (a real selection always picks >= 1 visible pool, or the tail)
+  return (bits.reshape(M, -1, 32).astype(np.uint64) << np.arange(32, dtype=np.uint64)).sum(-1).astype(np.uint32)
+
+class TestQSAPrefillAttention(unittest.TestCase):
+  P = 4
+  def test_bitmap_equals_mask(self):
+    """update_and_bitmap + the kernels' causal limit keeps exactly the cells update_and_mask keeps: dense regime, past the top-k budget,
+    a remainder chunk, a chunk ending at the cache's end"""
+    from tinygrad.llm.qsa import QSAIndexer
+    rng = np.random.default_rng(7)
+    N, Pl = 128, self.P
+    a, b = (QSAIndexer(64, n_heads=2, head_dim=32, rope_dim=16, pool=Pl, top_k=16) for _ in range(2))
+    w_q, w_k = rng.standard_normal((64, 64)).astype(np.float32), rng.standard_normal((32, 64)).astype(np.float32)
+    for m in (a, b):
+      m.q_proj.weight, m.k_proj.weight = Tensor(w_q), Tensor(w_k)
+      m.init_state(N, max_chunk=32)
+    pos = Tensor.arange(N + 64, dtype=dtypes.int32).realize()
+    xs = Tensor(rng.standard_normal((1, N, 64)).astype(np.float32)).realize()
+    v_t, v_sp = UOp.variable("toks", 1, 32), UOp.variable("start_pos", 0, N - 1)
+    for sp, n in ((0, 32), (32, 32), (64, 21), (85, 32), (117, 11)):
+      with self.subTest(start_pos=sp, toks=n):
+        x = xs[:, sp:sp+32][:, :v_t.bind(n)]
+        mask = a.update_and_mask(x, v_sp.bind(sp), pos)
+        mask = mask.pad_to(mask.max_shape).numpy()[0, 0, :n, :sp + n]
+        bm = b.update_and_bitmap(x, v_sp.bind(sp), pos, N)
+        bm = bm.pad_to(bm.max_shape).numpy()[:n]
+        js = np.arange(sp + n)
+        bit = (bm[:, js // (32 * Pl)] >> ((js // Pl) % 32).astype(np.uint32)) & 1
+        causal = js[None, :] <= (sp + np.arange(n))[:, None]
+        np.testing.assert_array_equal(mask == 0, (bit == 1) & causal)
+        if sp >= 85: self.assertTrue(((mask != 0) & causal).any(), "past the budget: some causal cells dropped")
+
+  def test_partial_kernel_on_cpu(self):
+    """the T4.107b kernel (lanes=1, the CPU form) with the bitmap against the masked numpy softmax, every cache dtype"""
+    from test.unit.test_llm_nv_attn import _random_cache
+    from tinygrad.llm.kernels import nv_attn
+    rng = np.random.default_rng(3)
+    Hq, KVH, Dh, N, M = 4, 2, 64, 256, 8
+    for dtype in (dtypes.uint8, dtypes.int8, dtypes.float16):
+      for q_start in (100, 0, 242):
+        with self.subTest(dtype=dtype, q_start=q_start):
+          kv, scale, ref_kv = _random_cache(rng, dtype, KVH, N, Dh, "CPU")
+          q_np = (rng.standard_normal((1, Hq, M, Dh)) * 2).astype(np.float16)
+          bm = _random_bitmap(rng, M, N, self.P)
+          got = nv_attn.nv_prefill_attention(Tensor(q_np), kv, scale, q_start + M, q_start, lanes=1, pool_mask=Tensor(bm), pool=self.P).numpy()[0]
+          np.testing.assert_allclose(got, _np_masked_attention(q_np[0], ref_kv, q_start + M, q_start, bm, self.P), rtol=2e-3, atol=2e-3)
+
+  @unittest.skipIf(sys.version_info < (3, 12), "the PYTHON emulator has no float16 before 3.12")
+  def test_gqa_kernel_on_emulator(self):
+    """the shared-tile kernel (fp16 S and the int8 S path) with the bitmap, EXECUTED on the PYTHON emulator against numpy"""
+    from test.unit.test_llm_nv_attn import _random_cache, _emulated_shfl_xor
+    from tinygrad.llm.kernels import nv_attn
+    for dtype, int8, Hq, KVH, Dh, N, T, q_start, warps, keys in ((dtypes.float16, 0, 2, 1, 32, 256, 16, 128, 1, 32),
+                                                                  (dtypes.uint8, 1, 6, 1, 64, 512, 32, 300, 4, 32),
+                                                                  (dtypes.uint8, 0, 4, 1, 64, 512, 32, 37, 2, 16)):
+      with self.subTest(dtype=dtype, int8=int8, q_start=q_start):
+        rng = np.random.default_rng(q_start)
+        kv, scale, ref_kv = _random_cache(rng, dtype, KVH, N, Dh, "PYTHON")
+        q_np = (rng.standard_normal((1, Hq, T, Dh)) * 2).astype(np.float16)
+        bm = _random_bitmap(rng, T, N, self.P)
+        with mock.patch.object(nv_attn, "_shfl_xor", _emulated_shfl_xor), \
+             mock.patch.object(nv_attn, "_prefill_gqa_kernel", nv_attn._prefill_gqa_kernel.__wrapped__), \
+             Context(NV_ATTN_WMMA=1, NV_ATTN_GQA=1, NV_ATTN_GQA_WARPS=warps, NV_ATTN_GQA_KEYS=keys, NV_ATTN_GQA_INT8=int8):
+          got = nv_attn.nv_prefill_attention(Tensor(q_np, device="PYTHON"), kv, scale, q_start + T, q_start,
+                                             pool_mask=Tensor(bm, device="PYTHON"), pool=self.P).numpy()[0]
+        ref = _np_masked_attention(q_np[0], ref_kv, q_start + T, q_start, bm, self.P)
+        np.testing.assert_allclose(got, ref, rtol=5e-3, atol=5e-3 * max(1.0, float(np.abs(ref_kv[1]).max())))
+
+  def test_kernels_bind_every_parameter(self):
+    """the card geometry (24 heads / 4 kv heads of 256, int4 cache, chunk 128): GQA int8 / fp16 S with and without toks, the T4.107b
+    kernel -- the bitmap rides after the scale, every parameter rendered"""
+    from test.unit.test_llm_nv_attn import _cache, B, H, D
+    from tinygrad.llm.kernels import nv_attn
+    from tinygrad.llm.kernels.amd import kernel_var
+    N, M = 4096, 128
+    kv, scale = _cache(dtypes.uint8, N)
+    chunks = min(nv_attn.PREFILL_CHUNKS * 32 // M, N // nv_attn.BLOCK_N)
+    srcs = [Tensor.empty(B, H, M, chunks, D, dtype=dtypes.float32).uop, Tensor.empty(B, H, M, chunks, 2, dtype=dtypes.float32).uop,
+            Tensor.empty(B, H, M, D, dtype=dtypes.float16).uop, kv.uop, scale.uop, Tensor.empty(M, N // 128, dtype=dtypes.uint32).uop]
+    toks = UOp.variable("toks", 1, M)
+    for int8, tk in ((1, None), (0, None), (1, kernel_var(toks))):
+      params = [UOp.placeholder_like(s, slot=i) for i, s in enumerate(srcs)]
+      if tk is not None: params.append(UOp.placeholder_like(Tensor(toks.bind(5)).uop, slot=6))
+      params[3] = UOp.placeholder((2, B, 4, N, D // 8), dtypes.uint32, slot=3)
+      sink = nv_attn._prefill_gqa_kernel(*params, valid_kv_len=N, q_start=N - M, max_kv_len=N, warps=8, keys=32, int8=int8, toks=tk, pool=4)
+      with self.subTest(kernel="gqa", int8=int8, toks=tk is not None):
+        self.assertEqual(_globals(sink), tuple(range(len(params) - (1 if tk is not None else 0))))
+    params = [UOp.placeholder_like(s, slot=i) for i, s in enumerate(srcs)]
+    sink = nv_attn._prefill_partial_kernel(*params, valid_kv_len=N, q_start=N - M, max_kv_len=N, q_rows=1, pool=4)
+    self.assertEqual(_globals(sink), tuple(range(6)))
 
 if __name__ == "__main__":
   unittest.main()

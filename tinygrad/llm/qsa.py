@@ -127,6 +127,17 @@ class QSAIndexer:
     keep = (c <= qpos.unsqueeze(-1)) & (cell_picked | (c >= n_vis * P))   # picked pools (all visible ones in the dense regime) + the tail
     return keep.where(0.0, float("-inf")).cast(x.dtype).reshape(1, 1, T, end)
 
+  def update_and_bitmap(self, x:Tensor, start_pos:int|UOp, pos:Tensor, n_keys:int, rope_delta:int|UOp=0) -> Tensor:
+    """Q4.5b: update_and_mask's selection for the NV prefill attention kernels (nv_attn.py pool_bit): (T, n_keys/(32*pool)) uint32, bit
+    j%32 of word j//32 = pool j is picked or not yet complete (j >= n_vis) -- the kernel's causal limit drops the future cells, so a key
+    passes exactly where update_and_mask keeps it. n_keys: the attention cache's length (a multiple of 32*pool)."""
+    P, T = self.pool, x.shape[1]
+    assert n_keys % (32 * P) == 0 and n_keys // P <= (self.max_context + self.max_chunk) // P
+    picked, n_vis, _ = self._select(x, start_pos, pos, rope_delta, 4)
+    j = Tensor.arange(n_keys // P, dtype=dtypes.int32).unsqueeze(0)
+    keep = (picked[:, :n_keys // P] | (j >= n_vis)).cast(dtypes.uint32).reshape(T, n_keys // (32 * P), 32)
+    return keep.lshift(Tensor.arange(32, dtype=dtypes.uint32)).sum(-1, dtype=dtypes.uint32)  # distinct bits: the sum is the OR
+
   def update_and_gather(self, x:Tensor, start_pos:int|UOp, pos:Tensor, rope_delta:int|UOp=0) -> tuple[Tensor, Tensor]:
     """Q4.4a, for a concrete small T (decode, VERIFY): the same selection as update_and_mask as (cells, valid), both (T, top_k + pool - 1):
     the cache rows of the picked pools (ascending) then the incomplete tail; valid marks the slots in use (invalid slots point at row 0)."""
