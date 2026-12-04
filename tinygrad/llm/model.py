@@ -3216,7 +3216,7 @@ class Transformer:
     prefix with argmax(row i) == d_{i+1}, final = argmax(row m); sampled: lookup_accept_tensor. Returns the readback [m, final], the next
     anchor (1,1) and the hidden at row m (1,1,D), the next draft chain's h_last."""
     W, D = cast(int, hidden.shape[1]), cast(int, hidden.shape[-1])
-    logits = self.output(nv_fused_norm(self.output_norm, self.nv_output_norm_weight, hidden, self.output))  # (1,W,vocab)
+    logits = self.output(nv_fused_norm(cast(nn.RMSNorm, self.output_norm), self.nv_output_norm_weight, hidden, self.output))  # (1,W,vocab)
     drafts = ids[:, 1:W].to(logits.device)
     if greedy:
       am = logits.argmax(-1).cast(dtypes.int32)

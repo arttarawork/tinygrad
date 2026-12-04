@@ -69,14 +69,14 @@ class QSAIndexer:
     k_raw = Tensor(self.k_raw.uop.after(self.k_raw[start_pos+P-1:end+P-1].uop.store(self.k_proj(x)[0].cast(self.k_raw.dtype).uop)))
     # 2. for every cell c of the chunk the pooled key of cells c-P+1..c, rotated to c-P+1; read only where c ends a pool
     window = Tensor.stack(*[k_raw[start_pos+k:end+k] for k in range(P)]).float().mean(0)            # (T, Dk)
-    qpos = pos[:T] + start_pos                                                                        # (T,) cache rank of each query
-    pooled = _rope(self.k_norm(window), qpos - (P - 1) + rope_delta, inv_freq)
+    qpos = pos[:T] + start_pos  # type: ignore[operator]                                                                      # (T,) cache rank of each query
+    pooled = _rope(self.k_norm(window), qpos - (P - 1) + rope_delta, inv_freq)  # type: ignore[operator]
     k_pool = Tensor(self.k_pool.uop.after(self.k_pool[start_pos:end].uop.store(pooled.cast(self.k_pool.dtype).uop)))
     # 3. score of every cell's pool (T, end): its pool's key sits in the pool's last row
     n = (self.max_context + self.max_chunk) // P
     k_cell = k_pool.reshape(n, P, Dk)[:, P-1:P].expand(n, P, Dk).reshape(n*P, Dk)[:end].float()
     q = self.q_norm(self.q_proj(x)[0].float().reshape(T, self.n_heads, Dk))
-    q = _rope(q, (qpos + rope_delta).unsqueeze(-1), inv_freq)                                   # (T, H, Dk)
+    q = _rope(q, (qpos + rope_delta).unsqueeze(-1), inv_freq)  # type: ignore[operator]                                 # (T, H, Dk)
     dots = q.transpose(0, 1) @ k_cell.T                                                               # (H, T, end)
     score = (dots > 0).where(dots, 0.0).sum(0) * (1.0 / math.sqrt(Dk))                                # (T, end), >= +0.0
     c = pos[:end].unsqueeze(0)                                                                        # (1, end) cell index
