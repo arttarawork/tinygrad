@@ -71,6 +71,16 @@ class TestFilterMask(unittest.TestCase):
     self.assertEqual(int(mask(l, 0, 0.99, kmax=4).sum()), 4)
     self.assertEqual(int(mask(l, 3, 1.0, kmax=4).sum()), 3)  # top_k <= kmax stays exact
 
+  def test_radix_exact_past_kmax(self):
+    # Q4.4c: the radix thresholds have no kmax ceiling -- a wide nucleus, a large top_k, a vocab past one 256-row (padded), ties, signs
+    l = np.arange(20, dtype=np.float32)[::-1] * 0.01
+    np.testing.assert_array_equal(mask(l, 0, 0.99), oracle_mask(l, 0, 0.99))
+    rng = np.random.default_rng(3)
+    big = np.round(rng.standard_normal((2, 1000)) * 3, 1).astype(np.float32)  # rounded: many ties
+    for k, p in ((0, 0.999), (300, 1.0), (300, 0.97), (0, 0.5), (1, 0.9)):
+      got = mask(big, k, p)
+      for r in range(2): np.testing.assert_array_equal(got[r], oracle_mask(big[r], k, p), err_msg=f"{k=} {p=} row {r}")
+
   def test_batched_rows(self):
     rng = np.random.default_rng(1)
     l = rng.standard_normal((2, 3, 30)).astype(np.float32)

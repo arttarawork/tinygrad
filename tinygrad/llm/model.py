@@ -2267,6 +2267,24 @@ SPEC_DRAFT_TEMP_SCALE = getenv("SPEC_DRAFT_TEMP_SCALE", 1.0)
 # families; off, every graph is byte-identical to before. SAMPLE_K_MAX bounds the filter's candidate set (read when a family captures).
 SAMPLE_FILTER = getenv("SAMPLE_FILTER", 0)
 SAMPLE_K_MAX = getenv("SAMPLE_K_MAX", 64)
+# Q4.4c: 1 = the exact radix-select thresholds (8 passes over the vocab, ~25 launches; no kmax ceiling); 0 = the kmax chained masked maxes
+SAMPLE_FILTER_RADIX = getenv("SAMPLE_FILTER_RADIX", 1)
+
+def _radix_max_key(key:Tensor, weight:Tensor, target:Tensor) -> Tensor:
+  """Q4.4c: per row, the largest uint32 t with sum(weight[key >= t]) >= target (weight >= 0; 0 when no t > 0 qualifies), MSB first in
+  4 passes of 256 thresholds. Each pass sums the vocab in rows of 1024 (one kernel), then the ~243 row sums (one kernel, 256 short
+  loops), then counts the thresholds that still reach the target (the digit): fused, the row sums became one thread's 247k-step loop."""
+  V = cast(int, key.shape[-1])
+  n = min(1024, V)
+  lead = key.shape[:-1]
+  key, weight = (t.pad(((0, 0),) * len(lead) + ((0, -V % n),)).reshape(*lead, 1, -1, n) for t in (key, weight))  # pad: weight 0
+  P = target.zeros_like().cast(dtypes.uint32)
+  bins = Tensor.arange(256).cast(dtypes.uint32)  # device-free constant
+  for shift in (24, 16, 8, 0):
+    t = (P + bins * (1 << shift)).reshape(*lead, 256, 1, 1)
+    F = (key >= t).where(weight, 0).sum(-1).contiguous().sum(-1).contiguous()  # (..., 256): weight at or above each threshold
+    P = P + (F[..., 1:] >= target).sum(-1, keepdim=True).cast(dtypes.uint32) * (1 << shift)  # F falls with t: the count is the digit
+  return P
 
 def split_temp(temp:Tensor) -> tuple[Tensor, Tensor|None]:
   """Q4.3b: (temperature (1,), [top_k, top_p] (2,) or None). A plain (1,) input comes back as the same object: no new op."""
@@ -2279,10 +2297,23 @@ def sample_filter_mask(logits:Tensor, filt:Tensor, kmax:int=0) -> Tensor:
   by kmax chained masked maxes, their multiplicities in one compare-sum, then cumulative counts / masses over those kmax values give the
   threshold logit. Ties at the cut are kept whole (llama.cpp breaks them arbitrarily).
   ponytail: exact while the cut falls inside the kmax largest distinct values (top_k <= kmax always does); a larger top_k, or top_p with
-  top_k off whose nucleus needs more than kmax values, is cut at the kmax-th value. Raise SAMPLE_K_MAX if that ever matters."""
-  kmax = kmax or SAMPLE_K_MAX
+  top_k off whose nucleus needs more than kmax values, is cut at the kmax-th value. Raise SAMPLE_K_MAX if that ever matters.
+  Q4.4c: SAMPLE_FILTER_RADIX (default 1) replaces that chain with two exact radix selects and no ceiling; a kmax argument or 0 keeps the chain."""
   f = filt.to(logits.device)
   top_k, top_p = f[0:1], f[1:2]
+  if SAMPLE_FILTER_RADIX and not kmax:
+    # Q4.4c: exact. A token survives top_k iff fewer than top_k tokens beat it, top_p iff the survivors above it hold < top_p of their
+    # mass: both are "key >= the largest t whose weight at or above t still reaches the target" on the order-preserving uint32 of the
+    # fp32 bits, with weight 1 (count) or exp(l - max) over the top_k survivors (mass)
+    def ordered(x:Tensor) -> Tensor:
+      b = x.float().bitcast(dtypes.uint32)
+      return (b >= 0x80000000).where(0xFFFFFFFF - b, b + 0x80000000)
+    key, m = ordered(logits), logits.float().max(-1, keepdim=True)
+    thr_k = (top_k > 0).where(_radix_max_key(key, key.ones_like().float(), top_k.expand(m.shape)), 0)
+    w = (key >= thr_k).where((logits.float() - m).exp(), 0)
+    thr_p = (top_p < 1).where(_radix_max_key(key, w, top_p * w.sum(-1, keepdim=True)), 0)
+    return key >= thr_k.maximum(thr_p).minimum(ordered(m))            # the top token always
+  kmax = kmax or SAMPLE_K_MAX
   vals = [logits.max(-1, keepdim=True)]
   for _ in range(kmax - 1): vals.append((logits < vals[-1]).where(logits, float("-inf")).max(-1, keepdim=True))
   u = vals[0].cat(*vals[1:], dim=-1)                                     # (..., K) distinct values, descending (-inf once exhausted)
