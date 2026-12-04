@@ -365,13 +365,13 @@ class TestHCMixer(unittest.TestCase):
     T, hc, dim, rank = 1, 4, 2048, 256
     sinks = [nv_hc._hc_norm_q8_kernel(ph((T, hc*dim//32, 8), u32, 0), ph((T, hc*dim//32), f32, 1), ph((T, hc), f32, 2), ph((T, hc*dim), f32, 3),
                                       ph((hc*dim,), f32, 4), tokens=T, hc=hc, dim=dim, eps=1e-6),
-             nv_hc._hc_lo_q8_kernel(ph((T, rank//32, 8), u32, 0), ph((T, rank//32), f32, 1), ph((T, hc), f32, 2), ph((T, rank+hc, 8), f32, 3),
+             nv_hc._hc_lo_q8_kernel(ph((T, rank//32, 8), u32, 0), ph((T, rank//32), f32, 1), ph((T, rank+hc, 8), f32, 2), ph((T, hc), f32, 3),
                                     tokens=T, rank=rank, n_inject=hc, hc=hc, C=8),
              nv_hc._hc_mix_q8_kernel(ph((T, dim), f32, 0), ph((T, dim//32, 8), u32, 1), ph((T, dim//32), f32, 2), ph((T, hc*dim), f32, 3),
                                      ph((T, hc), f32, 4), ph((hc*dim,), f32, 5), ph((T, hc*dim, 1), f32, 6), ph((T, dim), f16, 7), tokens=T, hc=hc,
                                      dim=dim, C=1)]
     # pinned: the lane (the AxisType.WARP range) is threadIdx.x, and the gated stores (wsum, inv, inject) keep their `if`
-    pins = {"hc_norm_q8_nv": "3fa6a95fffef102556a38efbc0857cf5", "hc_lo_q8_nv": "e6b4d5fdf6ca480de1aba800a87f7082",
+    pins = {"hc_norm_q8_nv": "3fa6a95fffef102556a38efbc0857cf5", "hc_lo_q8_nv": "0c3c74078319479de09de75cba02b3ca",
             "hc_mix_q8_nv": "29a8d706a1bb01d91905e9aac0f65a9a"}
     for sink in sinks:
       src = _render_cuda(sink)
@@ -380,6 +380,32 @@ class TestHCMixer(unittest.TestCase):
         self.assertIn("__shfl_xor_sync", src)
         if sink.arg.name != "hc_mix_q8_nv": self.assertIn("if (", src)
         self.assertEqual(hashlib.md5(src.encode()).hexdigest(), pins[sink.arg.name])
+
+  def test_every_parameter_bound(self):
+    """the jit's graph runner (engine/jit.py GraphRunner -> HCQGraph fill_kernargs) binds a call's buffers to the kernel's parameters by
+    POSITION, the eager runner by ProgramInfo.globals; the renderer drops a parameter nothing loads or stores. A dropped parameter before a
+    used one shifts every later buffer on the card only (12-04: the final mixer's unused inject slot fed hc_lo the 4-byte inject buffer as
+    its partials -> NaN logits; the emulator runs eagerly and never saw it). Every variant: globals == all its parameters."""
+    from tinygrad.uop.ops import UOp
+    from tinygrad.codegen import full_rewrite_to_sink, ProgramInfo
+    from tinygrad.renderer.cstyle import CUDARenderer
+    from tinygrad.helpers import DEV
+    from tinygrad.llm.kernels import nv_hc
+    with mock.patch("tinygrad.runtime.support.compiler_cuda._get_server", return_value=None): r = CUDARenderer(DEV.target("NV", arch="sm_86"))
+    def ph(shape, dt, slot): return UOp.placeholder(shape, dt, slot=slot)
+    f32, u32, f16 = dtypes.float32, dtypes.uint32, dtypes.float16
+    hc, dim, rank = 4, 2048, 256
+    for T in (1, 3):
+      norm = nv_hc._hc_norm_q8_kernel(ph((T, hc*dim//32, 8), u32, 0), ph((T, hc*dim//32), f32, 1), ph((T, hc), f32, 2), ph((T, hc*dim), f32, 3),
+                                      ph((hc*dim,), f32, 4), tokens=T, hc=hc, dim=dim, eps=1e-6)
+      los = [nv_hc._hc_lo_q8_kernel(ph((T, rank//32, 8), u32, 0), ph((T, rank//32), f32, 1), ph((T, rank+n, 8), f32, 2),
+                                    *([ph((T, n), f32, 3)] if n else []), tokens=T, rank=rank, n_inject=n, hc=hc, C=8) for n in (hc, 0)]
+      mixes = [nv_hc._hc_mix_q8_kernel(ph((T, dim), f32, 0), ph((T, dim//32, 8), u32, 1), ph((T, dim//32), f32, 2), ph((T, hc*dim), f32, 3),
+                                       ph((T, hc), f32, 4), ph((hc*dim,), f32, 5), ph((T, hc*dim, 1), f32, 6),
+                                       *([ph((T, dim), f16, 7)] if fp16 else []), tokens=T, hc=hc, dim=dim, C=1) for fp16 in (True, False)]
+      for sink, n in zip([norm, *los, *mixes], (5, 4, 3, 8, 7)):
+        with self.subTest(T=T, kernel=sink.arg.name, params=n):
+          self.assertEqual(ProgramInfo.from_sink(full_rewrite_to_sink(sink, r), r.target).globals, tuple(range(n)))
 
   def test_routing(self):
     from test.unit.test_llm_nv_quant import _decode_census, _nv_gates_open

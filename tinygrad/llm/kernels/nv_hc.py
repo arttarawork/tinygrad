@@ -59,15 +59,19 @@ def _hc_norm_q8_kernel(q:UOp, scale:UOp, inv:UOp, res:UOp, weight:UOp, *, tokens
   return UOp.group(*stores).end(lane, warp, tok).sink(arg=KernelInfo(name="hc_norm_q8_nv", opts_to_apply=()))
 
 @functools.cache
-def _hc_lo_q8_kernel(q:UOp, scale:UOp, inject:UOp, partials:UOp, *, tokens:int, rank:int, n_inject:int, hc:int, C:int) -> UOp:
+def _hc_lo_q8_kernel(q:UOp, scale:UOp, partials:UOp, inject:UOp|None=None, *, tokens:int, rank:int, n_inject:int, hc:int, C:int) -> UOp:
   """lo = sum_c partials / hc (the generic reduce's order, then the divide): silu(lo[:rank]) quantized, lo[rank:] the inject logits
-  (stored by the 8 lanes of each token's first group; n_inject 0 = the final mixer, none)"""
+  (stored by the 8 lanes of each token's first group; n_inject 0 = the final mixer, none). inject is the LAST parameter and only passed
+  when stored: the renderer drops a parameter no load/store reads, and the jit's graph runner binds a call's buffers by position (the
+  eager runner by ProgramInfo.globals) -- an unused inject in slot 2 shifted partials onto it on the card (NaN logits, 12-04)."""
   groups = rank // Q8_GROUP_SIZE
   rngs, tg, wl = _words(tokens * groups, 1)
   tok, grp = tg // groups, tg % groups
   def lo(row:UOp) -> UOp: return sum((partials[tok, row, c].load() for c in range(C)), UOp.const(0, dtypes.float32)) / hc
   stores = _q8_stores(q, scale, tok, grp, wl, tuple(lo(grp*32 + wl*4 + i).silu() for i in range(4)))
-  if n_inject: stores.append(inject[tok, wl.valid(grp.eq(0) & (wl < n_inject))].store(lo(rank + wl.minimum(n_inject - 1))))
+  if n_inject:
+    assert inject is not None
+    stores.append(inject[tok, wl.valid(grp.eq(0) & (wl < n_inject))].store(lo(rank + wl.minimum(n_inject - 1))))
   return UOp.group(*stores).end(*rngs).sink(arg=KernelInfo(name="hc_lo_q8_nv", opts_to_apply=()))
 
 @functools.cache
@@ -105,10 +109,11 @@ def hc_lo_q8(partials:Tensor, rank:int, hc:int) -> tuple[Tensor, Tensor, Tensor|
   """the down gemv's partials (tokens, rank + n_inject, C) -> (q, scale) of silu(lo[:rank]), inject (tokens, n_inject) or None"""
   tokens, rows, C = cast(tuple[int, int, int], partials.shape)
   n_inject, d = rows - rank, partials.device
-  outs = [Tensor.empty(tokens, rank // 32, 8, dtype=dtypes.uint32, device=d), Tensor.empty(tokens, rank // 32, dtype=dtypes.float32, device=d),
-          Tensor.empty(tokens, max(n_inject, 1), dtype=dtypes.float32, device=d)]
-  q, scale, inject = _run(functools.partial(_hc_lo_q8_kernel, tokens=tokens, rank=rank, n_inject=n_inject, hc=hc, C=C), outs, partials)
-  return q, scale, inject if n_inject else None
+  q, scale = Tensor.empty(tokens, rank // 32, 8, dtype=dtypes.uint32, device=d), Tensor.empty(tokens, rank // 32, dtype=dtypes.float32, device=d)
+  inject = [Tensor.empty(tokens, n_inject, dtype=dtypes.float32, device=d)] if n_inject else []
+  got = Tensor.custom_kernel(q, scale, partials, *inject, fxn=functools.partial(_hc_lo_q8_kernel, tokens=tokens, rank=rank, n_inject=n_inject,
+                                                                                hc=hc, C=C))
+  return got[0], got[1], (got[3] if n_inject else None)
 
 def hc_mix_q8(res:Tensor, inv:Tensor, weight:Tensor, gate_partials:Tensor, hc:int, want_fp16:bool=False) -> tuple[Tensor, Tensor, Tensor]:
   """-> mixed (tokens, dim) fp32 (want_fp16: its fp16 copy instead) and its (q, scale) -- quantized from the fp32 values either way"""
