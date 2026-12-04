@@ -1,0 +1,133 @@
+# Q4.4c: the kernels of ONE qwen4exp T=1 decode step at the real geometry (hidden 2048, 4 streams, mixer rank 256, 256 experts x 512, top 8
+# + shared, GDN 32 v-heads / 16 groups / state 128, attention 16 x 256 / 2 kv heads + the QSA indexer), on a zero-filled 2-block GGUF
+# (one GDN block, one attention block; the card file's per-tensor formats). Runs on DEV=NULL:CUDA:sm_86 -- the CUDA renderer's kernel
+# names, so they match the card profile -- with every NV gate mocked open; nothing executes. Usage:
+#   DEV=NULL:CUDA:sm_86 NULL_ALLOW_COPYOUT=1 PYTHONPATH=. python extra/qwen4_decode_census.py [gguf path]
+# Prints the decode jit's kernels per block (attention / GDN / head) with launch counts. ~1.1 GB file in /tmp unless a path is given.
+import os, re, sys, pathlib, collections, tempfile, contextlib
+from unittest import mock
+import numpy as np
+
+A = "qwen4exp"
+DIM, HC, RANK, NH, NKV, HD, ROPE = 2048, 4, 256, 16, 2, 256, 64
+NE, NU, EFF, SFF = 256, 8, 512, 512
+SK, SS, SG, SV, SI = 4, 128, 16, 32, 4096
+IDXH, IDXD, VOCAB = 4, 128, 1024
+
+def build(path:pathlib.Path) -> None:
+  import gguf
+  Q = gguf.GGMLQuantizationType
+  w = gguf.GGUFWriter(str(path), A)
+  w.add_block_count(2)
+  w.add_context_length(1 << 20)
+  w.add_embedding_length(DIM)
+  w.add_head_count(NH)
+  w.add_head_count_kv(NKV)
+  w.add_key_length(HD)
+  w.add_value_length(HD)
+  w.add_layer_norm_rms_eps(1e-6)
+  w.add_rope_dimension_count(ROPE)
+  w.add_rope_freq_base(1e7)
+  w.add_expert_count(NE)
+  w.add_expert_used_count(NU)
+  w.add_expert_feed_forward_length(EFF)
+  w.add_uint32(f"{A}.expert_shared_feed_forward_length", SFF)
+  for k, v in (("conv_kernel", SK), ("state_size", SS), ("group_count", SG), ("time_step_rank", SV), ("inner_size", SI)):
+    w.add_uint32(f"{A}.ssm.{k}", v)
+  w.add_array(f"{A}.attention.recurrent_layers", [True, False])
+  w.add_uint32(f"{A}.full_attention_interval", 4)
+  w.add_uint32(f"{A}.hyper_connection.count", HC)
+  w.add_uint32(f"{A}.hyper_connection.low_rank", RANK)
+  w.add_uint32(f"{A}.attention.indexer.head_count", IDXH)
+  w.add_uint32(f"{A}.attention.indexer.key_length", IDXD)
+  w.add_uint32(f"{A}.attention.indexer.top_k", 2048)
+  w.add_array(f"{A}.attention.compress_ratios", [0, 4])
+  w.add_token_list([f"<t{i}>" for i in range(VOCAB)])
+  def t(name:str, *shape:int, q=Q.F32):  # shape in the torch order (out, in); quant blocks along the last axis
+    bs, ts = gguf.GGML_QUANT_SIZES[q]
+    if q in (Q.F32, Q.F16): w.add_tensor(name, np.zeros(shape, np.float32 if q == Q.F32 else np.float16))
+    else: w.add_tensor(name, np.zeros((*shape[:-1], shape[-1] // bs * ts), np.uint8), raw_dtype=q)
+  C, conv_ch = HC * DIM, SI + 2 * SG * SS
+  for i in range(2):
+    p = f"blk.{i}"
+    for s in ("attn", "ffn"):
+      t(f"{p}.hc_{s}_norm.weight", C)
+      t(f"{p}.hc_{s}_down_inject.weight", RANK + HC, C, q=Q.Q8_0)
+      t(f"{p}.hc_{s}_up.weight", C, RANK, q=Q.Q8_0)
+    t(f"{p}.ffn_gate_inp.weight", NE, DIM)
+    t(f"{p}.ffn_gate_exps.weight", NE, EFF, DIM, q=Q.Q4_K)
+    t(f"{p}.ffn_up_exps.weight", NE, EFF, DIM, q=Q.Q4_K)
+    t(f"{p}.ffn_down_exps.weight", NE, DIM, EFF, q=Q.Q6_K)
+    t(f"{p}.ffn_gate_inp_shexp.weight", DIM)
+    t(f"{p}.ffn_gate_shexp.weight", SFF, DIM, q=Q.Q8_0)
+    t(f"{p}.ffn_up_shexp.weight", SFF, DIM, q=Q.Q8_0)
+    t(f"{p}.ffn_down_shexp.weight", DIM, SFF, q=Q.Q8_0)
+    if i == 0:
+      t(f"{p}.attn_qkv_gate.weight", conv_ch + SI, DIM, q=Q.Q8_0)
+      t(f"{p}.ssm_conv1d.weight", conv_ch, SK)
+      t(f"{p}.ssm_dt.bias", SV)
+      t(f"{p}.ssm_a", SV)
+      t(f"{p}.ssm_beta_alpha.weight", 2 * SV, DIM, q=Q.Q8_0)
+      t(f"{p}.ssm_norm.weight", SI // SV)
+      t(f"{p}.ssm_out.weight", DIM, SI, q=Q.Q8_0)
+    else:
+      t(f"{p}.attn_q.weight", NH * HD * 2, DIM, q=Q.Q8_0)
+      t(f"{p}.attn_k.weight", NKV * HD, DIM, q=Q.Q8_0)
+      t(f"{p}.attn_v.weight", NKV * HD, DIM, q=Q.Q8_0)
+      t(f"{p}.attn_output.weight", DIM, NH * HD, q=Q.Q8_0)
+      t(f"{p}.attn_q_norm.weight", HD)
+      t(f"{p}.attn_k_norm.weight", HD)
+      t(f"{p}.indexer.q_proj.weight", IDXH * IDXD, DIM, q=Q.F16)
+      t(f"{p}.indexer.k_proj.weight", IDXD, DIM, q=Q.F16)
+      t(f"{p}.indexer.q_norm.weight", IDXD)
+      t(f"{p}.indexer.k_norm.weight", IDXD)
+  t("output_hc_norm.weight", C)
+  t("output_hc_down.weight", RANK, C, q=Q.Q8_0)
+  t("output_hc_up.weight", C, RANK, q=Q.Q8_0)
+  t("token_embd.weight", VOCAB, DIM, q=Q.F16)
+  t("output.weight", VOCAB, DIM, q=Q.Q8_0)
+  w.write_header_to_file()
+  w.write_kv_data_to_file()
+  w.write_tensors_to_file()
+  w.close()
+
+@contextlib.contextmanager
+def nv_gates_open():
+  from tinygrad import Context
+  with Context(NV_CUSTOM_QUANT=1), mock.patch("tinygrad.llm.model.nv_quant_supported", return_value=True), \
+       mock.patch("tinygrad.llm.kernels.nv_quant.nv_quant_supported", return_value=True), \
+       mock.patch("tinygrad.llm.model.nv_decode_kernel_supported", return_value=True), \
+       mock.patch("tinygrad.llm.model.nv_decode_attention_ok", return_value=True), \
+       mock.patch("tinygrad.llm.kernels.nv._decode_lanes", return_value=32):  # the card form of gdn_decode (the CPU form is 1 lane)
+    yield
+
+def census(path:pathlib.Path, max_context:int=4096) -> dict[str, collections.Counter]:
+  """kernel name -> count per decode step, grouped by the block that owns it (from the linear's call order: blocks run in sequence)"""
+  from tinygrad import Tensor, dtypes
+  from tinygrad.llm.model import Transformer
+  from tinygrad.uop.ops import Ops
+  from tinygrad.llm import gguf as tg_gguf
+  orig = tg_gguf._parse_header
+  def header(h:Tensor): return orig(Tensor(path)[:h.shape[0]].to("CPU").realize())  # NULL reads back nothing: parse the header on CPU
+  with nv_gates_open(), mock.patch.object(tg_gguf, "_parse_header", header):
+    model, _ = Transformer.from_gguf(path, max_context)
+    toks = list(range(1, 9))
+    it = model.generate(toks, temperature=0.0)
+    for _ in range(3): next(it)  # prefill + the decode family's eager + capture calls
+    jit = model.jit[(False, False, None, False)]
+    calls = []
+    for call in jit.captured.linear.src:
+      if call.op is not Ops.CALL: continue
+      if call.src[0].op is Ops.CUSTOM_FUNCTION and call.src[0].arg == "graph": calls += [c for c in call.src[0].src[0].src if c.op is Ops.CALL]
+      else: calls.append(call)
+    names = [re.sub(r"\x1b\[[0-9;]*m", "", c.src[0].arg.name if hasattr(c.src[0].arg, "name") else str(c.src[0].op)) for c in calls]
+    bufs = [" ".join(f"{b.dtype.name}[{b.max_numel()}]" for b in c.src[1:] if b.dtype not in dtypes.weaks) for c in calls]
+  if os.getenv("SEQ"): print("\n".join(f"{i:4d} {n:32s} {b}" for i, (n, b) in enumerate(zip(names, bufs))))
+  return {"all": collections.Counter(names)}, names
+
+if __name__ == "__main__":
+  path = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path(tempfile.gettempdir()) / "qwen4_census.gguf"
+  if not path.exists(): build(path)
+  cnt, names = census(path)
+  print(f"{len(names)} launches / decode step")
+  for k, v in cnt["all"].most_common(): print(f"{v:4d}  {k}")

@@ -82,7 +82,8 @@ def _iq4_bytes(packed:UOp, shift:int) -> UOp:
 
 # ******** q8-activation quant linear (verbatim amd.py structure; warp_reduce is the only device-specific piece) ********
 
-def _decode_linear(out:UOp, xq:UOp, xd:UOp, out_features:int, group_count:int, group_dot, name:str, rows_per_warp:int=1) -> UOp:
+def _decode_linear(out:UOp, xq:UOp, xd:UOp, out_features:int, group_count:int, group_dot, name:str, rows_per_warp:int=1,
+                   sel:UOp|None=None, act_div:int=1, experts:int=0) -> UOp:
   # T4.125d: R output rows per warp amortise the per-group activation load (xwords/xd) over R weight dots instead of
   # one -- a lane's 18-byte Q4_0 weight block is smaller than the 32 B of activation words + scale it loads to dot
   # it, so at R=1 the gemv moves more activation bytes than weight bytes per dot (llama.cpp's mmvq does the same
@@ -90,14 +91,19 @@ def _decode_linear(out:UOp, xq:UOp, xd:UOp, out_features:int, group_count:int, g
   # before .end() -- NOT a new LOCAL range: the lane range stays exactly the 32-wide one this function always built,
   # because warp_reduce's butterfly shuffle combines whichever 32 threads the hardware warp maps these lanes to
   # regardless of R (nv-custom-kernel-lane-split memory note: shuffle reductions here are lane-identity-agnostic).
+  # Q4.4c: sel (S,) int32 = the MoE expert gemv. out (S, out_features, C): row o of slot s dots weight row sel[s]*out_features + o (the
+  # (E, out, in) expert tensor's rows) with activation row s // act_div (act_div = top-k: every slot of a token reads its x; 1: its own
+  # act row; sel is clamped to [0, experts): an out-of-range id reads a real expert, never past the weight). The R rows of a warp stay
+  # inside one slot (R | out_features), so the hoisted activation load still serves all R.
+  slots = cast(int, out.shape[0]) if sel is not None else 1
   R = rows_per_warp if out_features % rows_per_warp == 0 else 1  # fall back when R doesn't divide out_features
-  row_groups = out_features // R
+  row_groups = slots * out_features // R
   chunks = (group_count+31)//32
   # T4.132: tokens > 1 (speculative decoding's VERIFY, <= 4 tokens) are a Python loop inside the warp, not a range: each warp dots its
   # weight rows with every token's activation, so the weights stream from DRAM once per call instead of once per token (a width-4
   # VERIFY cost ~4 decode steps on the card: +18 ms per extra token). group_dot's weight loads/unpack don't depend on the token, so the
   # T copies hash-cons to one load. tokens == 1 builds exactly the graph it always did.
-  tokens = cast(int, out.shape[0])
+  tokens = cast(int, out.shape[0]) if sel is None else 1
   token_output_chunk, lane = UOp.range((tokens if tokens == 1 else 1)*row_groups*chunks, 0), UOp.range(32, 1, axis_type=AxisType.LOCAL)
   token, output, chunk = token_output_chunk // (row_groups*chunks), (token_output_chunk//chunks) % row_groups, token_output_chunk % chunks
   group = lane+chunk*32
@@ -110,7 +116,13 @@ def _decode_linear(out:UOp, xq:UOp, xd:UOp, out_features:int, group_count:int, g
     return dot if group_count % 32 == 0 else (group < group_count).where(dot, UOp.const(0, dtypes.float32))
   rows = tuple(output if R == 1 else output*R + r for r in range(R))  # R==1: no extra output*1+0 node -- bit-for-bit the old row index
   stores = []
-  for tok in ((token,) if tokens == 1 else range(tokens)):
+  if sel is not None:
+    slot = rows[0] // out_features
+    tok, wbase = slot // act_div, sel[slot].cast(dtypes.weakint).maximum(0).minimum(experts-1) * out_features - slot * out_features
+    xwords, xs = _nv_load(xq[tok, safe_group, 0], 8), xd[tok, safe_group]
+    totals = tuple(warp_reduce(value(tok, wbase + row, xwords, xs), full_wave=True) for row in rows)
+    stores += [out[slot, row - slot*out_features, chunk.valid(lane.eq(0))].store(total.cast(out.dtype)) for row, total in zip(rows, totals)]
+  for tok in (() if sel is not None else (token,) if tokens == 1 else range(tokens)):
     xwords, xs = _nv_load(xq[tok, safe_group, 0], 8), xd[tok, safe_group]
     totals = tuple(warp_reduce(value(tok, row, xwords, xs), full_wave=True) for row in rows)
     stores += [out[tok, row, chunk.valid(lane.eq(0))].store(total.cast(out.dtype)) for row, total in zip(rows, totals)]
@@ -576,7 +588,7 @@ def ffn_act_q8(gate_partials:Tensor, up_partials:Tensor, tokens:int, hidden_dim:
 
 @functools.cache
 def _quant_decode_kernel(out:UOp, raw:UOp, xq:UOp, xd:UOp, grid:UOp|None=None, *, out_features:int, in_features:int, ggml_type:int,
-                          rows_per_warp:int=1) -> UOp:
+                          rows_per_warp:int=1, sel:UOp|None=None, act_div:int=1, experts:int=0) -> UOp:
   # grid: the IQ3 codebook (nv.py iq_grid) as a 5th kernel input for IQ3_XXS/IQ3_S (T4.98k), None for every other format
   group_count = in_features // Q8_GROUP_SIZE
   def group_dot(token:UOp, output:UOp, group:UOp, xwords:UOp, xs:UOp) -> UOp:
@@ -768,7 +780,28 @@ def _quant_decode_kernel(out:UOp, raw:UOp, xq:UOp, xd:UOp, grid:UOp|None=None, *
   names = {Q4_K: "linear_q4_k_nv", Q5_K: "linear_q5_k_nv", IQ4_XS: "linear_iq4_xs_nv", Q6_K: "linear_q6_nv",
            Q8_0: "linear_q8_0_nv", Q4_0: "linear_q4_0_nv", Q4_1: "linear_q4_1_nv", IQ4_NL: "linear_iq4_nl_nv",
            Q3_K: "linear_q3_k_nv", IQ3_XXS: "linear_iq3_xxs_nv", IQ3_S: "linear_iq3_s_nv"}
-  return _decode_linear(out, xq, xd, out_features, group_count, group_dot, names[ggml_type], rows_per_warp=rows_per_warp)
+  if sel is None: return _decode_linear(out, xq, xd, out_features, group_count, group_dot, names[ggml_type], rows_per_warp=rows_per_warp)
+  return _decode_linear(out, xq, xd, out_features, group_count, group_dot, names[ggml_type] + "_exp", rows_per_warp=rows_per_warp, sel=sel,
+                        act_div=act_div, experts=experts)
+
+def _expert_decode_kernel(out:UOp, raw:UOp, xq:UOp, xd:UOp, sel:UOp, *, out_features:int, in_features:int, ggml_type:int, rows_per_warp:int,
+                          act_div:int, experts:int) -> UOp:
+  return _quant_decode_kernel(out, raw, xq, xd, out_features=out_features, in_features=in_features, ggml_type=ggml_type,
+                              rows_per_warp=rows_per_warp, sel=sel, act_div=act_div, experts=experts)
+
+def nv_expert_linear(probe:Linear, experts:int, sel:Tensor, xq:Tensor, xd:Tensor, act_div:int) -> Tensor:
+  """Q4.4c: the MoE expert gemv -- slot s = sel[s] of a (E, out, in) ggml expert tensor (probe: a Linear whose set_quantized ran on it, so
+  out_features/in_features are per expert) times q8 activation row s // act_div. Returns the split-K partials (S, out, C) fp32 (C = in/1024
+  chunks, as nv_q8_linear's); sum(-1) is the (S, out) result, or hand them to ffn_act_q8 / a consumer that sums in-kernel."""
+  assert probe.ggml_type in NV_QUANT_TYPES and probe.ggml_type not in IQ_GRID_SIZES, probe.ggml_type
+  weight = cast(Tensor, probe.packed_u16) if probe.ggml_type in (Q4_0, IQ4_NL, Q6_K) else probe.weight
+  S, O, I = cast(int, sel.shape[0]), probe.out_features, probe.in_features
+  out = Tensor.empty(S, O, (I+1023)//1024, dtype=dtypes.float32, device=xq.device).uop
+  srcs = (out, weight.uop.buf_uop, xq.uop, xd.uop, sel.cast(dtypes.int32).contiguous().uop)
+  params = tuple(UOp.placeholder_like(src, slot=i) for i, src in enumerate(srcs))
+  kernel = _expert_decode_kernel(*params, out_features=O, in_features=I, ggml_type=probe.ggml_type, rows_per_warp=NV_GEMV_ROWS.value,
+                                 act_div=act_div, experts=experts).call(*srcs)
+  return Tensor(out.after(kernel))
 
 def nv_q8_linear(layer:Linear, x:Tensor) -> Tensor|None:
   """amd.py's q8_linear decode branch, ported to NV, restricted to small batches (tokens<=4): the WMMA gemm path

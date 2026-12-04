@@ -219,10 +219,12 @@ def _gdn_conv_decode_kernel(conv_out:UOp, conv_state:UOp, qkv:UOp, weight:UOp, *
 
 @functools.cache
 def _gdn_decode_kernel(z:UOp, state:UOp, conv_out:UOp, beta_alpha:UOp, dt_bias:UOp, ssm_a:UOp, gate:UOp, norm_weight:UOp, *rest:UOp,
-                       start_pos:UOp, k_heads:int, qk_eps:float, norm_eps:float, lanes:int=32, row_tile:int=8, tokens:int=1, q8:bool=False) -> UOp:
+                       start_pos:UOp, k_heads:int, qk_eps:float, norm_eps:float, lanes:int=32, row_tile:int=8, tokens:int=1, q8:bool=False,
+                       sigmoid_gate:bool=False) -> UOp:
   """model.py's decode graph from conv_out on, per (b, v-head h): q/k = conv_out's k-head h % k_heads l2-normalized (q * key_dim^-0.5),
   v = conv_out's v channels, beta = sigmoid(beta) in its own dtype, alpha = exp(softplus(alpha + dt_bias) * ssm_a), the fused scan's
-  one-token step on state (B,H,V,K) in place (zeroed at start_pos 0), then z (B,H*V) = rmsnorm(core) * norm_weight * SiLU(sum_p gate).
+  one-token step on state (B,H,V,K) in place (zeroed at start_pos 0), then z (B,H*V) = rmsnorm(core) * norm_weight * SiLU(sum_p gate)
+  (Q4.4c: sigmoid_gate -- qwen4exp's sigmoid(sum_p gate) instead).
   T4.127b: beta_alpha (B, 2*heads) is ssm_beta(x)/ssm_alpha(x) run as ONE f16 gemv over their concatenated weight
   (model.py's GatedDeltaNetBlock.prepare_nv_decode/nv_f16_gemv_raw) -- beta at column h, alpha at column heads+h,
   plain indexing into the one buffer (no copy kernel).
@@ -287,7 +289,8 @@ def _gdn_decode_kernel(z:UOp, state:UOp, conv_out:UOp, beta_alpha:UOp, dt_bias:U
       partial = partial.after(partial[slot].store(squares).barrier())
       squares = _added(partial[w if tokens == 1 else t*waves + w].load() for w in range(waves))
     inv = (squares * (1/value_dim) + norm_eps).rsqrt()  # nn.RMSNorm: x * (mean(x^2) + eps).rsqrt(), then * weight
-    zh = [(o*inv*norm_weight[row].load() * _added(gt[r, h*value_dim + row, p].load() for p in range(parts)).silu()).cast(z.dtype)
+    def act(g:UOp) -> UOp: return g.sigmoid() if sigmoid_gate else g.silu()
+    zh = [(o*inv*norm_weight[row].load() * act(_added(gt[r, h*value_dim + row, p].load() for p in range(parts)))).cast(z.dtype)
           for row,o in zip(rows, outs)]
     z_stores += [z[r, (h*value_dim + row).valid(lane.eq(0))].store(x) for row, x in zip(rows, zh)]
     if q8:
@@ -324,7 +327,7 @@ def _decode_lanes(device) -> int: return 32 if isinstance(device, str) and devic
 
 def gdn_decode(qkv:Tensor, out_gate:Tensor, beta_alpha:Tensor|tuple[Tensor, Tensor], conv_state:Tensor, state:Tensor, conv_weight:Tensor,
                norm_weight:Tensor, dt_bias:Tensor, ssm_a:Tensor, start_pos:UOp, k_heads:int, qk_eps:float, norm_eps:float,
-               track:tuple[Tensor, Tensor]|None=None, q8:bool=False) -> Tensor|tuple[Tensor, Tensor, Tensor]:
+               track:tuple[Tensor, Tensor]|None=None, q8:bool=False, sigmoid_gate:bool=False) -> Tensor|tuple[Tensor, Tensor, Tensor]:
   """One GatedDeltaNet decode token (T == 1) -- T4.132: or a run of T <= GDN_DECODE_TOKENS tokens, sequential inside the kernels -- from
   the projections: qkv = attn_qkv(x), out_gate = attn_gate(x), beta_alpha = ssm_beta(x) and ssm_alpha(x) run as ONE f16 gemv (T4.127b,
   model.py's prepare_nv_decode/nv_f16_gemv_raw) over their concatenated weight -- (B,T,2*heads), beta at [:heads], alpha at [heads:].
@@ -367,6 +370,6 @@ def gdn_decode(qkv:Tensor, out_gate:Tensor, beta_alpha:Tensor|tuple[Tensor, Tens
   res = Tensor.custom_kernel(z, state, conv_out, beta_alpha.reshape(batch*tokens, 2*heads), dt_bias, ssm_a,
                              _split_k_partials(out_gate), norm_weight, *xq8, *state_track, bound,
                              fxn=functools.partial(_gdn_decode_kernel, start_pos=var, k_heads=k_heads, qk_eps=qk_eps, norm_eps=norm_eps, lanes=lanes,
-                                                   tokens=tokens, q8=q8))
+                                                   tokens=tokens, q8=q8, sigmoid_gate=sigmoid_gate))
   z = res[0].reshape(batch, tokens, heads*value_dim)
   return (z, res[8], res[9]) if q8 else z

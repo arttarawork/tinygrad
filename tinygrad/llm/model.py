@@ -12,12 +12,14 @@ from tinygrad.llm.kernels.amd import Linear, gated_delta_prefill, flash_attentio
 from tinygrad.llm.kernels.nv import gated_delta_prefill as nv_gated_delta_prefill, nv_custom_kernels_supported, nv_decode_kernel_supported, \
   gdn_decode as nv_gdn_decode, GDN_DECODE_TOKENS, GDN_DECODE_Q8
 from tinygrad.llm.kernels.nv_quant import nv_quant_supported, NV_QUANT_TYPES, add_rmsnorm_q8, register_fused_q8, split_k_partials, ffn_act_q8, \
-  clear_step_caches, _register_split_k, register_padded, padded_source, register_padded_toks, attn_merge_inputs
+  clear_step_caches, _register_split_k, register_padded, padded_source, register_padded_toks, attn_merge_inputs, q8_quantize, nv_expert_linear
+from tinygrad.llm.kernels.amd import IQ_GRID_SIZES
 from tinygrad.llm.kernels.nv_dense import nv_f16_gemv_raw
 from tinygrad.llm.kernels.nv_attn import MAX_PREFILL_ROWS, nv_decode_attention, nv_decode_attention_ok, nv_prefill_attention, nv_verify_attention, \
   NV_ATTN_FINISH, attn_finish
 from tinygrad.llm.kernels.nv_gdn_prep import gdn_prefill as nv_gdn_prefill, gdn_post as nv_gdn_post, GDN_NV_PREP
 from tinygrad.llm.kernels.nv_attn_prep import NV_ATTN_PREP, attn_prep, attn_prep_geometry_ok
+from tinygrad.llm.kernels.nv_hc import NV_HC_MIX, hc_mix_geometry_ok, hc_norm_q8, hc_lo_q8, hc_mix_q8
 from tinygrad.llm.kernels.nv_sample import nv_sample, nv_sample_ok
 from tinygrad.llm.gguf import gguf_load, ggml_data_to_tensor
 from tinygrad.llm.qsa import QSAIndexer
@@ -582,9 +584,18 @@ def causal_mask(pos:Tensor, T:int|UOp, start_pos:int|UOp, dtype:DType, sliding_w
 
 class ExpertWeights:
   """Like Linear but with num_experts dimension. Weight shape: (num_experts, out_features, in_features)."""
+  nv_probe: Linear|None = None  # Q4.4c: set_quantized's packed views of the whole (E, out, in) tensor, per-expert in/out features
   def __init__(self, num_experts:int, in_features:int, out_features:int, bias:bool=False):
     self.weight = Tensor.zeros(num_experts, out_features, in_features)
     if bias: self.bias = Tensor.zeros(num_experts, out_features)
+  def prepare_nv(self) -> None:
+    """Q4.4c: at load (outside any capture), the packed views FFNBlock._nv_experts' gemvs read -- an NV-quantized ggml format, no bias"""
+    if hasattr(self, "bias") or not nv_quant_supported(self.weight.device): return
+    probe = Linear.__new__(Linear)  # linear_rows' format probe: no random init
+    probe.set_quantized(self.weight)
+    if probe.ggml_type not in NV_QUANT_TYPES or probe.ggml_type in IQ_GRID_SIZES: return
+    probe.out_features, probe.in_features = cast(int, self.weight.shape[1]), cast(int, self.weight.shape[2])
+    self.nv_probe = probe
   def __call__(self, sel:Tensor, x:Tensor) -> Tensor:
     # sel: (B, T, k), x: (B, T, 1, in) or (B, T, k, in) -> output: (B, T, k, out)
     out = (x.unsqueeze(-2) @ self.weight[sel].transpose(-1, -2)).contiguous().squeeze(-2)
@@ -698,6 +709,9 @@ class PLEConfig:
 # this many tokens -- nv_q8_linear's dp4a gemv batch cap (kernels/nv_quant.py: tokens > 4 take the gemm/generic path), the same
 # run the GDN decode kernels cover (GDN_DECODE_TOKENS) -- i.e. a decode step (1) or speculative decoding's VERIFY (<= k+1).
 NV_SMALL_T = 4
+# Q4.4c: qwen4exp's routed experts of a decode step as sel-indexed NV q8 gemvs (FFNBlock._nv_experts); 0 = the generic gather + matmul
+NV_EXPERT_GEMV = ContextVar("NV_EXPERT_GEMV", 1)
+NV_SHEXP_ACT = ContextVar("NV_SHEXP_ACT", 1)  # Q4.4c: the shared expert's SiLU(gate)*up + q8 as one ffn_act_q8 at NV decode steps; 0 = generic
 
 # T4.141: the same fused kernels at a PREFILL chunk's padded width (nv_prefill_tokens): every norm site (attention q/k/v, the head,
 # ffn_norm with the residual add, GDN's attn_norm) and the FFN activation hand the IMMA gemms (kernels/nv_gemm.py) their q8 activations,
@@ -805,18 +819,28 @@ class FFNBlock:
       # calls. sel must travel with h: self.weight[sel] indexes the (now-remote) weight buffer with it, so both
       # operands of that gather need to be on the same device. .to() is a no-op when already co-located.
       expert_dev = self.ffn_gate_exps.weight.device
-      h, sel = h.to(expert_dev), sel.to(expert_dev)
-      gate, up = self.ffn_gate_exps(sel, h), self.ffn_up_exps(sel, h)
-      if self.config.clamp_swiglu:
-        # gpt-oss clamped swiglu: gate*sigmoid(alpha*gate) * (up+1), both branches clamped
-        gate, up = gate.clamp(max_=self.config.swiglu_limit), up.clamp(-self.config.swiglu_limit, self.config.swiglu_limit)
-        act = gate * (self.config.swiglu_alpha * gate).sigmoid() * (up + 1)
-      else:
-        act = gate.silu() * up
-      x_down = self.ffn_down_exps(sel, act.contiguous()).to(x.device)  # (B, T, k, D), hop back to the block device
+      if (x_down := self._nv_experts(x, sel)) is None:
+        h, sel = h.to(expert_dev), sel.to(expert_dev)
+        gate, up = self.ffn_gate_exps(sel, h), self.ffn_up_exps(sel, h)
+        if self.config.clamp_swiglu:
+          # gpt-oss clamped swiglu: gate*sigmoid(alpha*gate) * (up+1), both branches clamped
+          gate, up = gate.clamp(max_=self.config.swiglu_limit), up.clamp(-self.config.swiglu_limit, self.config.swiglu_limit)
+          act = gate * (self.config.swiglu_alpha * gate).sigmoid() * (up + 1)
+        else:
+          act = gate.silu() * up
+        x_down = self.ffn_down_exps(sel, act.contiguous()).to(x.device)  # (B, T, k, D), hop back to the block device
       out = (x_down * probs.unsqueeze(-1)).sum(axis=2)  # (B, T, D)
       if hasattr(self, 'ffn_gate_shexp'):
-        shexp = self.ffn_down_shexp(self.ffn_gate_shexp(x).silu().contiguous() * self.ffn_up_shexp(x))
+        sg, su = self.ffn_gate_shexp(x), self.ffn_up_shexp(x)
+        act = sg.silu().contiguous() * su
+        # Q4.4c: at an NV decode step (both gemvs left split-K partials) SiLU(gate)*up and ffn_down_shexp's q8 activations are one
+        # ffn_act_q8 kernel (the dense FFN's T4.127a); the generic act above is then never read. NV_SHEXP_ACT=0 = generic
+        if (NV_SHEXP_ACT.value and self.ffn_down_shexp.ggml_type in NV_QUANT_TYPES and (sgp := split_k_partials(sg)) is not None
+            and (sup := split_k_partials(su)) is not None):
+          tokens, hidden = cast(int, sgp.shape[0]), cast(int, sgp.shape[1])
+          q, scale = ffn_act_q8(sgp, sup, tokens, hidden)
+          register_fused_q8(act, tokens, hidden, q, scale)
+        shexp = self.ffn_down_shexp(act)
         if hasattr(self, 'ffn_gate_inp_shexp'): shexp = shexp * (x * self.ffn_gate_inp_shexp["weight"]).sum(axis=-1, keepdim=True).sigmoid()
         out = out + shexp
       return out
@@ -870,6 +894,22 @@ class FFNBlock:
         return self.ffn_down(act)
     # TODO: remove the need for this contiguous
     return self.ffn_down(self.ffn_gate(x).silu().contiguous() * self.ffn_up(x))
+
+  def _nv_experts(self, x:Tensor, sel:Tensor) -> Tensor|None:
+    """Q4.4c: the routed experts of a decode step (concrete T <= NV_SMALL_T) on the card as three sel-indexed q8 gemvs (nv_quant's
+    nv_expert_linear) and one ffn_act_q8 between them, instead of three generic gather + dequant + matmul kernels and the activation:
+    x's q8 activations are the shared experts' (the same q8_quantize), SiLU(gate)*up's come out of ffn_act_q8. (B, T, k, D) or None
+    (the generic path: experts not prepared by ExpertWeights.prepare_nv, another device, prefill, NV_EXPERT_GEMV=0)."""
+    T, ws = x.shape[1], (self.ffn_gate_exps, self.ffn_up_exps, self.ffn_down_exps)
+    if not (NV_EXPERT_GEMV.value and isinstance(T, int) and T <= NV_SMALL_T and all(w.nv_probe is not None for w in ws)
+            and self.ffn_gate_exps.weight.device == x.device and nv_quant_supported(x.device)): return None
+    gp, up, dp = (cast(Linear, w.nv_probe) for w in ws)
+    B, k, D = cast(int, x.shape[0]), self.config.num_experts_per_tok, cast(int, x.shape[-1])
+    slots = sel.reshape(B * T * k)
+    xq, xd = q8_quantize(x, B * T, D)
+    E = self.config.num_experts
+    q, scale = ffn_act_q8(nv_expert_linear(gp, E, slots, xq, xd, k), nv_expert_linear(up, E, slots, xq, xd, k), B * T * k, gp.out_features)
+    return nv_expert_linear(dp, E, slots, q, scale, 1).sum(-1).reshape(B, T, k, dp.out_features)
 
   def _ffn_output(self, x:Tensor, attn_out:Tensor) -> Tensor:
     """x + attn_out -> ffn_norm -> _feed_forward -- the shared extraction point every __call__/_run uses (T4.123e,
@@ -1397,7 +1437,7 @@ class GatedDeltaNetBlock(FFNBlock):
                 and nv_quant_supported(self.ssm_out.weight.device))
       res = nv_gdn_decode(self.attn_qkv(x), self.attn_gate(x), beta_alpha, self.conv_state, self.recurrent_state,
                           *self.nv_decode_weights, start_pos, k_heads=self.num_k_heads, qk_eps=1e-6, norm_eps=self.ssm_norm.eps,
-                          track=self.spec_track if capture else None, q8=q8)
+                          track=self.spec_track if capture else None, q8=q8, sigmoid_gate=self.config.gdn_sigmoid_gate)
       assert not capture or T - 1 <= cast(tuple[Tensor, Tensor], self.spec_track)[1].shape[0], f"{T=}: more tokens than spec_track slots"
       if not isinstance(res, tuple): return self.ssm_out(res)
       z, zq, zd = res
@@ -1621,13 +1661,38 @@ class HCMixer:
     self.norm = {"weight": Tensor.ones(hc * dim)}
     self.down = Linear(hc * dim, rank + (hc if inject else 0), bias=False)
     self.up = Linear(rank, hc * dim, bias=False)
-  def __call__(self, res:Tensor) -> tuple[Tensor, Tensor|None]:
+  nv_weight: Tensor|None = None  # Q4.4c: the norm weight's fp32 copy for the NV mixer kernels, set by prepare_nv
+  def prepare_nv(self) -> None:
+    w = self.norm["weight"]
+    if nv_quant_supported(w.device) and hc_mix_geometry_ok(w.shape[0] // self.hc, self.hc, self.rank):
+      self.nv_weight = w.float().contiguous().realize()
+  def __call__(self, res:Tensor, want_fp16:bool=False) -> tuple[Tensor, Tensor|None]:
     B, T, C = res.shape
     xn = hc_rms(res, self.norm["weight"], self.hc, self.eps).reshape(B, T, C)
-    lo = self.down(xn) / self.hc
-    gate = self.up(lo[..., :self.rank].silu())
+    # Q4.4c: at a decode/VERIFY step on NV (NV_HC_MIX) three kernels replace the glue around the two q8 gemvs; each graph below they stand
+    # in for is then never read (register_fused_q8 / split_k_partials, as at the dense blocks' norm sites)
+    nv = self.nv_weight is not None and NV_HC_MIX.value and isinstance(T, int) and B * T <= NV_SMALL_T and nv_quant_supported(res.device)
+    if nv:
+      tokens = cast(int, B * T)
+      flat = res.reshape(tokens, C).float()
+      q, scale, inv = hc_norm_q8(flat, cast(Tensor, self.nv_weight), self.hc, self.eps)
+      register_fused_q8(xn, tokens, cast(int, C), q, scale)
+    lo_raw = self.down(xn)
+    lo = lo_raw / self.hc
+    act, inject = lo[..., :self.rank].silu(), (lo[..., self.rank:] if lo.shape[-1] > self.rank else None)
+    if nv and (pd := split_k_partials(lo_raw)) is not None:
+      q, scale, inj = hc_lo_q8(pd, self.rank, self.hc)
+      register_fused_q8(act, tokens, self.rank, q, scale)
+      if inj is not None: inject = inj.reshape(B, T, -1)
+    gate = self.up(act)
+    if nv and (pg := split_k_partials(gate)) is not None:
+      # want_fp16: the fp16 copy the GDN block's x.half() reads, its q8 quantized from the fp32 values (the dense GDN norm site's choice)
+      mixed, q, scale = hc_mix_q8(flat, inv, cast(Tensor, self.nv_weight), pg, self.hc, want_fp16)
+      mixed = mixed.reshape(B, T, -1)
+      register_fused_q8(mixed, tokens, cast(int, C) // self.hc, q, scale)
+      return mixed, inject
     mixed = (xn * gate.sigmoid()).reshape(B, T, self.hc, cast(int, C) // self.hc).mean(2)
-    return mixed, (lo[..., self.rank:] if lo.shape[-1] > self.rank else None)
+    return mixed, inject
 
 class HCBlockMixin(FFNBlock):
   """Q4.1a: a block on the hc-stream residual (B,T,hc*E): hc_attn/hc_ffn mixers in place of attn_norm/ffn_norm (qwen4exp.cpp:532-563).
@@ -1638,10 +1703,20 @@ class HCBlockMixin(FFNBlock):
     self.hc_ffn = HCMixer(config.dim, config.hc, config.hc_rank, config.norm_eps, inject=True)
   @property
   def device(self) -> str|tuple[str, ...]|None: return self.hc_attn.norm["weight"].device
-  def prepare_nv_norms(self) -> None: pass
-  def _normed_for_attention(self, x:Tensor) -> Tensor: return self.hc_attn(x)[0]
+  def prepare_nv_norms(self) -> None:
+    for m in (self.hc_attn, self.hc_ffn): m.prepare_nv()  # Q4.4c
+  _hc_attn_last: tuple[Tensor, Tensor|None]|None = None
+  _attn_fp16 = False  # Q4.4c: HCGatedDeltaNetBlock reads x.half(): the NV mixer hands it its fp16 copy
+  def _normed_for_attention(self, x:Tensor) -> Tensor:
+    # Q4.4c: keep this call's inject logits for _ffn_output -- calling hc_attn(x) twice dedups the generic graph but not the NV gemv
+    # (its Tensor.empty output is a new buffer per call): one extra down gemv + its sums per block per step on the card
+    mixed, inject = self.hc_attn(x, self._attn_fp16)
+    self._hc_attn_last = (x, inject)
+    return mixed
   def _ffn_output(self, x:Tensor, attn_out:Tensor) -> Tensor:
-    h = hc_combine(x, attn_out, cast(Tensor, self.hc_attn(x)[1]))  # the same mixer graph as _normed_for_attention's (dedup'd)
+    last, self._hc_attn_last = self._hc_attn_last, None
+    inject = last[1] if last is not None and last[0] is x else self.hc_attn(x)[1]
+    h = hc_combine(x, attn_out, cast(Tensor, inject))
     mixed, inject = self.hc_ffn(h)
     return hc_combine(h, self._feed_forward(mixed), cast(Tensor, inject))
 
@@ -1656,6 +1731,14 @@ class HCTransformerBlock(HCBlockMixin, TransformerBlock):
     if config.indexer_heads:
       self.indexer = QSAIndexer(config.dim, config.indexer_heads, config.indexer_head_dim, config.rope_dim, config.rope_theta,
                                 pool=config.compress_ratio, top_k=config.indexer_top_k, eps=config.norm_eps)
+  def prepare_nv_norms(self) -> None:
+    HCBlockMixin.prepare_nv_norms(self)
+    # Q4.4c: attn_prep (q/k norms, rope, gate split and the KV_INT4 store in one kernel) at decode/VERIFY steps: its q and stored cache are
+    # what _sparse_attention gathers from, the selection (qsa.py) reads only x. NV_ATTN_PREP=0 = the generic glue
+    qn, kn = self.attn_q_norm.weight, self.attn_k_norm.weight
+    if self.config.qk_norm == self.config.head_dim and self.config.attn_output_gate and qn is not None and kn is not None \
+       and nv_quant_supported(qn.device):
+      self.nv_qk_norm_weights = (qn.float().contiguous().realize(), kn.float().contiguous().realize())
   def _nv_attn(self, q:Tensor, assigned_kv:Tensor, assigned_scale:Tensor|None, start_pos:int|UOp, T:int|UOp) -> Tensor|None: return None
   def _key_mask(self, x:Tensor, start_pos:int|UOp, T:int|UOp, mask:Tensor|None, rope:int|UOp|Tensor|None=None) -> Tensor|None:
     # QSA (tinygrad/llm/qsa.py): the additive selection mask replaces the causal mask, also at T == 1. Equal to dense causal attention
@@ -1686,15 +1769,23 @@ class HCTransformerBlock(HCBlockMixin, TransformerBlock):
     if hasattr(self, "indexer"): self.indexer.init_state(self.config.max_context, x.device)
 
 class HCGatedDeltaNetBlock(HCBlockMixin, GatedDeltaNetBlock):
-  """qwen4exp GDN block: the qwen35 GDN (sigmoid output gate: config.gdn_sigmoid_gate) on the hc residual. Generic GDN glue only: the NV
-  decode/prefill glue kernels apply silu(z) (prepare_nv_decode does nothing); the fused NV scan itself is gate-free and stays."""
+  """qwen4exp GDN block: the qwen35 GDN (sigmoid output gate: config.gdn_sigmoid_gate) on the hc residual. Q4.4c: the NV decode glue
+  (nv.py's gdn_decode, sigmoid gate) serves its decode steps; prefill keeps the generic glue (nv_gdn_prep's kernels apply silu(z))."""
   def __init__(self, config:TransformerConfig, ssm:SSMConfig):
     GatedDeltaNetBlock.__init__(self, config, ssm)
     self._hc_init(config)
-    # ponytail: from_gguf row-slices the merged attn_qkv_gate/ssm_beta_alpha dequant views, which set_quantized would misread as the whole
-    # packed tensor -- these four take the generic dequant + matmul. Slice the raw blocks instead when the card path (Q4.4) wants them.
+    # from_gguf row-slices the merged attn_qkv_gate/ssm_beta_alpha dequant views, which Linear's lazy set_quantized probe would misread as
+    # the whole packed tensor -- generic dequant + matmul unless prepare_nv_decode quantizes them as row ranges of the raw blocks
     for lin in (self.attn_qkv, self.attn_gate, self.ssm_beta, self.ssm_alpha): lin.use_custom_quant = False
-  def prepare_nv_decode(self) -> None: pass
+  _attn_fp16 = True
+  def prepare_nv_decode(self) -> None:
+    # Q4.4c: each row slice of a merged ggml tensor gets packed views of its own rows (set_quantized's rows), so the NV decode gemv runs it
+    for lin in (self.attn_qkv, self.attn_gate):
+      if nv_quant_supported(lin.weight.device) and (u := lin.weight.uop).op is Ops.SHRINK and u.marg[1] == (0, lin.in_features):  # marg: (off, size)
+        lin.set_quantized(Tensor(u.src[0]), rows=(u.marg[0][0], u.marg[0][0] + u.marg[0][1]))
+        lin.use_custom_quant = lin.ggml_type is not None
+    GatedDeltaNetBlock.prepare_nv_decode(self)
+  def _nv_prefill_ok(self, device:str|tuple[str, ...]|None) -> bool: return False
 
 def ple_row_ids(cfg:PLEConfig, tokens:list[int], start:int, n:int, images:list[tuple[int, int]]|None=None) -> list[int]:
   """The table rows of positions start..start+n-1 of `tokens`, cfg.n_heads per position (llama.cpp qwen4exp.cpp:1311-1382). ctx[0] is the
@@ -2223,6 +2314,24 @@ SPEC_DRAFT_TEMP_SCALE = getenv("SPEC_DRAFT_TEMP_SCALE", 1.0)
 # families; off, every graph is byte-identical to before. SAMPLE_K_MAX bounds the filter's candidate set (read when a family captures).
 SAMPLE_FILTER = getenv("SAMPLE_FILTER", 0)
 SAMPLE_K_MAX = getenv("SAMPLE_K_MAX", 64)
+# Q4.4c: 1 = the exact radix-select thresholds (8 passes over the vocab, ~25 launches; no kmax ceiling); 0 = the kmax chained masked maxes
+SAMPLE_FILTER_RADIX = getenv("SAMPLE_FILTER_RADIX", 1)
+
+def _radix_max_key(key:Tensor, weight:Tensor, target:Tensor) -> Tensor:
+  """Q4.4c: per row, the largest uint32 t with sum(weight[key >= t]) >= target (weight >= 0; 0 when no t > 0 qualifies), MSB first in
+  4 passes of 256 thresholds. Each pass sums the vocab in rows of 1024 (one kernel), then the ~243 row sums (one kernel, 256 short
+  loops), then counts the thresholds that still reach the target (the digit): fused, the row sums became one thread's 247k-step loop."""
+  V = cast(int, key.shape[-1])
+  n = min(1024, V)
+  lead = key.shape[:-1]
+  key, weight = (t.pad(((0, 0),) * len(lead) + ((0, -V % n),)).reshape(*lead, 1, -1, n) for t in (key, weight))  # pad: weight 0
+  P = target.zeros_like().cast(dtypes.uint32)
+  bins = Tensor.arange(256).cast(dtypes.uint32)  # device-free constant
+  for shift in (24, 16, 8, 0):
+    t = (P + bins * (1 << shift)).reshape(*lead, 256, 1, 1)
+    F = (key >= t).where(weight, 0).sum(-1).contiguous().sum(-1).contiguous()  # (..., 256): weight at or above each threshold
+    P = P + (F[..., 1:] >= target).sum(-1, keepdim=True).cast(dtypes.uint32) * (1 << shift)  # F falls with t: the count is the digit
+  return P
 
 def split_temp(temp:Tensor) -> tuple[Tensor, Tensor|None]:
   """Q4.3b: (temperature (1,), [top_k, top_p] (2,) or None). A plain (1,) input comes back as the same object: no new op."""
@@ -2235,10 +2344,23 @@ def sample_filter_mask(logits:Tensor, filt:Tensor, kmax:int=0) -> Tensor:
   by kmax chained masked maxes, their multiplicities in one compare-sum, then cumulative counts / masses over those kmax values give the
   threshold logit. Ties at the cut are kept whole (llama.cpp breaks them arbitrarily).
   ponytail: exact while the cut falls inside the kmax largest distinct values (top_k <= kmax always does); a larger top_k, or top_p with
-  top_k off whose nucleus needs more than kmax values, is cut at the kmax-th value. Raise SAMPLE_K_MAX if that ever matters."""
-  kmax = kmax or SAMPLE_K_MAX
+  top_k off whose nucleus needs more than kmax values, is cut at the kmax-th value. Raise SAMPLE_K_MAX if that ever matters.
+  Q4.4c: SAMPLE_FILTER_RADIX (default 1) replaces that chain with two exact radix selects and no ceiling; a kmax argument or 0 keeps the chain."""
   f = filt.to(logits.device)
   top_k, top_p = f[0:1], f[1:2]
+  if SAMPLE_FILTER_RADIX and not kmax:
+    # Q4.4c: exact. A token survives top_k iff fewer than top_k tokens beat it, top_p iff the survivors above it hold < top_p of their
+    # mass: both are "key >= the largest t whose weight at or above t still reaches the target" on the order-preserving uint32 of the
+    # fp32 bits, with weight 1 (count) or exp(l - max) over the top_k survivors (mass)
+    def ordered(x:Tensor) -> Tensor:
+      b = x.float().bitcast(dtypes.uint32)
+      return (b >= 0x80000000).where(0xFFFFFFFF - b, b + 0x80000000)
+    key, m = ordered(logits), logits.float().max(-1, keepdim=True)
+    thr_k = (top_k > 0).where(_radix_max_key(key, key.ones_like().float(), top_k.expand(m.shape)), 0)
+    w = (key >= thr_k).where((logits.float() - m).exp(), 0)
+    thr_p = (top_p < 1).where(_radix_max_key(key, w, top_p * w.sum(-1, keepdim=True)), 0)
+    return key >= thr_k.maximum(thr_p).minimum(ordered(m))            # the top token always
+  kmax = kmax or SAMPLE_K_MAX
   vals = [logits.max(-1, keepdim=True)]
   for _ in range(kmax - 1): vals.append((logits < vals[-1]).where(logits, float("-inf")).max(-1, keepdim=True))
   u = vals[0].cat(*vals[1:], dim=-1)                                     # (..., K) distinct values, descending (-inf once exhausted)
@@ -2740,7 +2862,11 @@ class Transformer:
     for blk in model.blk:
       blk.prepare_nv_norms()  # T4.125b: same reason
       if isinstance(blk, GatedDeltaNetBlock): blk.prepare_nv_decode()  # T4.123f+g: same reason
+      if config.hc and hasattr(blk, "ffn_gate_exps"):  # Q4.4c: qwen4exp's routed experts on the NV gemv (FFNBlock._nv_experts)
+        for w in (blk.ffn_gate_exps, blk.ffn_up_exps, blk.ffn_down_exps): w.prepare_nv()
     if model.mtp_head is not None: model.mtp_head.block.prepare_nv_norms()
+    for m in (model.output_norm, getattr(model.mtp_head, "hc_head", None)):  # Q4.4c: the final mixers (HCMixer.prepare_nv)
+      if isinstance(m, HCMixer): m.prepare_nv()
     if isinstance(model.output_norm, nn.RMSNorm) and model.output_norm.weight is not None and nv_quant_supported(model.output_norm.weight.device):
       model.nv_output_norm_weight = model.output_norm.weight.float().contiguous().realize()  # T4.125b: as prepare_nv_norms
     return model, kv

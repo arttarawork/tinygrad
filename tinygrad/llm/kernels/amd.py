@@ -89,7 +89,10 @@ class Linear(nn.Linear):
   def __init__(self, in_features:int, out_features:int, bias=True):
     super().__init__(in_features, out_features, bias)
     self.in_features, self.out_features = in_features, out_features
-  def set_quantized(self, decoded:Tensor):
+  def set_quantized(self, decoded:Tensor, rows:tuple[int, int]|None=None):
+    """rows (Q4.4c): this Linear is rows [r0, r1) of `decoded`, a whole (R, in) tensor's dequant graph -- the packed views start at row
+    r0's first block (row r = in/block_elems consecutive blocks) and cover r1-r0 rows, and dequant_weight is decoded[r0:r1]. A row
+    start that is not 4-byte aligned leaves the Linear unquantized (the generic path)."""
     graph = decoded.uop.toposort()
     # identify the format from the ggml_data_to_tensor reshape's own block width (BLOCK_BYTES), not the packed
     # byte total (T4.98c: Q4_0's total bytes for a tensor equals Q4_K's -- 18*8 == 144 -- only the reshape's
@@ -103,6 +106,11 @@ class Linear(nn.Linear):
     assert raw.dtype == dtypes.uint8, raw.op
     raw_offset = raw.contiguous_view_offset()
     assert raw_offset is not None and raw_offset % 4 == 0 and raw.buf_uop.dtype == dtypes.uint8
+    nbytes = raw.max_numel() * raw.dtype.itemsize
+    if rows is not None:
+      row_bytes = nbytes // cast(int, decoded.shape[0])
+      if (rows[0] * row_bytes) % 4: return
+      raw_offset, nbytes, decoded = raw_offset + rows[0] * row_bytes, (rows[1] - rows[0]) * row_bytes, decoded[rows[0]:rows[1]]
     self.dequant_weight = decoded
     self.ggml_type = BLOCK_BYTES[cast(int, reshape.shape[1])]
     if self.ggml_type == Q4_0 and _is_iq4_nl(graph): self.ggml_type = IQ4_NL
@@ -113,7 +121,7 @@ class Linear(nn.Linear):
     # (20 bytes) IS 4-byte aligned but kept on the byte view anyway -- simplest, matches Q4_0's kernel structure
     # (T4.98i). IQ4_NL shares Q4_0's 18-byte width so it's on the byte view too, no choice involved.
     packed_dtype = dtypes.uint32 if self.ggml_type in (Q4_K, Q5_K, IQ4_XS) else dtypes.uint8
-    buffer, nbytes = cast(Buffer, raw.buf_uop.buffer), raw.max_numel() * raw.dtype.itemsize
+    buffer = cast(Buffer, raw.buf_uop.buffer)
     self.weight = Tensor(UOp.from_buffer(buffer.view(nbytes // packed_dtype.itemsize, packed_dtype, raw_offset)))
     self.packed_bytes = Tensor(UOp.from_buffer(buffer.view(nbytes, dtypes.uint8, raw_offset))) if packed_dtype != dtypes.uint8 else None
     # T4.125a: a uint16 view of the same buffer (no copy) for the three formats whose decode gemv (nv_quant.py)
