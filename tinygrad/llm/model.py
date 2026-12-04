@@ -1734,7 +1734,7 @@ class HCGatedDeltaNetBlock(HCBlockMixin, GatedDeltaNetBlock):
   def prepare_nv_decode(self) -> None:
     # Q4.4c: each row slice of a merged ggml tensor gets packed views of its own rows (set_quantized's rows), so the NV decode gemv runs it
     for lin in (self.attn_qkv, self.attn_gate):
-      if (u := lin.weight.uop).op is Ops.SHRINK and u.marg[1] == (0, lin.in_features):  # marg: (offset, size) per axis
+      if nv_quant_supported(lin.weight.device) and (u := lin.weight.uop).op is Ops.SHRINK and u.marg[1] == (0, lin.in_features):  # marg: (off, size)
         lin.set_quantized(Tensor(u.src[0]), rows=(u.marg[0][0], u.marg[0][0] + u.marg[0][1]))
         lin.use_custom_quant = lin.ggml_type is not None
     GatedDeltaNetBlock.prepare_nv_decode(self)
