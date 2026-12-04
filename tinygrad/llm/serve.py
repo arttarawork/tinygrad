@@ -728,7 +728,7 @@ class Handler(HTTPRequestHandler):
     # prompt for the rest of this function; cli.py's generate() callers still rely on the mutation and are untouched.
     shadow_cache = sc if isinstance(sc := getattr(self.server, "_shadow_cache", None), _ShadowViewCache) else None
     lookup_views = _make_lookup_views(messages, tok, shadow_cache) if use_spec else None
-    top = {"top_k": top_k, "top_p": top_p} if top_k > 0 or top_p < 1 else {}
+    top: dict = {"top_k": top_k, "top_p": top_p} if top_k > 0 or top_p < 1 else {}
     gen = _spec_gen(model, self.server, list(ids), temperature, lookup_views=lookup_views, **top) if use_spec \
       else model.generate(list(ids), temperature=0.0 if vision is not None else temperature, vision=vision, presence_penalty=presence_penalty,
                           **top)
