@@ -20,8 +20,9 @@ if getenv("FAST_ATTN"):
 class SimpleTokenizer:
   def __init__(self, normal_tokens:dict[str, int], special_tokens:dict[str, int], preset:str="llama3",
                bos_id:int|None=None, eos_id:int=0, eot_id:int|None=None):
-    marks = preset in ("qwen35", "qwen35moe")  # upstream 9819959e2: these tokenizers count combining marks (M) as letters
-    preset = {"qwen35":"qwen2","qwen35moe":"qwen2"}.get(preset, preset)
+    marks = preset in ("qwen35", "qwen35moe", "qwen4")  # upstream 9819959e2: these tokenizers count combining marks (M) as letters
+    # Q4.1a: qwen4 = the qwen35 regex + ignore_merges (llama-vocab.cpp:2585-2589) -- which _encode_word already does for every preset
+    preset = {"qwen35":"qwen2","qwen35moe":"qwen2","qwen4":"qwen2"}.get(preset, preset)
     if preset not in ("llama3","llama-v3","llama-bpe","qwen2","olmo","kimi-k2","tekken","glm4","gpt-4o"):
       raise ValueError(f"Invalid tokenizer preset '{preset}'")
     # https://github.com/openai/gpt-2/blob/9b63575ef42771a015060c964af2c3da4cf7c8ab/src/encoder.py#L9

@@ -658,6 +658,31 @@ class TransformerConfig:
   # (N shard Linears instead of one), unlike device_map's experts_dev (a pure post-construction placement
   # override that never needed to reach FFNBlock.__init__ at all).
   tp: tuple[tuple[str, float], ...] = ()
+  # Q4.1a qwen4exp: hyper-connection streams (0 = the plain residual) and their gate rank, the QSA indexer geometry (loaded,
+  # not used yet: attention is dense until Q4.1b), and the n-gram (PLE) embedding
+  hc: int = 0
+  hc_rank: int = 0
+  indexer_heads: int = 0
+  indexer_head_dim: int = 0
+  indexer_top_k: int = 0
+  compress_ratio: int = 0
+  ple: PLEConfig|None = None
+  gdn_sigmoid_gate: bool = False
+
+@dataclass(frozen=True)
+class PLEConfig:
+  """qwen4exp's n-gram embedding (llama.cpp src/models/qwen4exp.cpp:1283-1514, keys qwen4exp.ple.*)"""
+  layer: int             # 0-based block it is injected before (the block's attention mixer)
+  ngram: int             # n: hashes of 2..n tokens, also the conv dilation
+  heads_per_ngram: int
+  conv_kernel: int
+  head_dim: int          # row width of the table (embedding_length_per_layer_input)
+  eos_id: int            # resets the hash window
+  multipliers: tuple[int, ...]
+  offsets: tuple[int, ...]
+  vocab_sizes: tuple[int, ...]
+  @property
+  def n_heads(self) -> int: return (self.ngram - 1) * self.heads_per_ngram
 
 # T4.132: the NV decode fusions below (the fused norm/residual/activation kernels, one block per token) serve a concrete run of up to
 # this many tokens -- nv_q8_linear's dp4a gemv batch cap (kernels/nv_quant.py: tokens > 4 take the gemm/generic path), the same
@@ -1110,6 +1135,7 @@ class TransformerBlock(FFNBlock):
     # sliding-window layers also need a mask at T==1 (decode), to drop cache entries older than the window
     mask = causal_mask(self._positions(x), T, start_pos, x.dtype, self.config.sliding_window) \
       if resolve(T != 1) or self.config.sliding_window else None
+    mask = self._key_mask(x, start_pos, T, mask)
 
     if hasattr(self, "attn_sinks"):
       # attention sinks: a learned per-head logit that only contributes to the softmax denominator
@@ -1135,6 +1161,10 @@ class TransformerBlock(FFNBlock):
         and isinstance(T, int) and (merge := attn_merge_inputs(nv_fast)) is not None):
       register_fused_q8(gated, cast(int, B) * T, self.attn_output.in_features, *attn_finish(*merge, gate, T))
     return self.attn_output(gated)
+
+  def _key_mask(self, x:Tensor, start_pos:int|UOp, T:int|UOp, mask:Tensor|None) -> Tensor|None:
+    """Q4.1a: the additive key mask the generic attention uses (None = every cached key) -- HCTransformerBlock's QSA hook"""
+    return mask
 
   def _nv_attn_prep(self, q:Tensor, k:Tensor, v:Tensor, start_pos:int|UOp, rope:int|UOp|Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]|None:
     """T4.137: (q (B,H,T,Hd) fp32, gate (B,T,H*Hd), cache_kv, cache_kv_scale after this run's store) from the projections by kernels/
@@ -1484,7 +1514,7 @@ class GatedDeltaNetBlock(FFNBlock):
       core = Tensor(stacked.contiguous().uop.after(*stores))
 
     # output; undo the padding before the output projection
-    z = (self.ssm_norm(core) * (out_gate.sigmoid() if is_kda else out_gate.silu())).cast(x.dtype).contiguous()
+    z = (self.ssm_norm(core) * (out_gate.sigmoid() if is_kda or self.config.gdn_sigmoid_gate else out_gate.silu())).cast(x.dtype).contiguous()
     if symbolic: z = z[:, :T]
     return self.ssm_out(z.reshape(B, T, -1))
 
@@ -1554,6 +1584,172 @@ class GatedDeltaNetBlock(FFNBlock):
       # also O(1) in max_context (no memory win from halving it), so there's no upside to offset that risk.
       self.recurrent_state = Tensor.zeros(x.shape[0], self.num_v_heads, self.head_v_dim, self.head_k_dim,
                                           dtype=dtypes.default_float, device=x.device).clone()
+
+# --- Q4.1a: qwen4exp (Qwen4-35B-A3B) -- hyper-connections and the n-gram (PLE) embedding. Math: llama.cpp src/models/qwen4exp.cpp ---
+
+def hc_rms(x:Tensor, weight:Tensor, hc:int, eps:float) -> Tensor:
+  """per-stream RMSNorm of a (B,T,hc*E) stream-major tensor with a flat (hc*E,) gamma -> (B,T,hc,E) fp32 (the grouped norm of
+  build_hc_mix / build_ple: rms over one stream, each stream its own gamma)"""
+  B, T, C = x.shape
+  xs = x.reshape(B, T, hc, cast(int, C) // hc).float()
+  return xs * (xs.square().mean(-1, keepdim=True) + eps).rsqrt() * weight.reshape(hc, cast(int, C) // hc)
+
+def hc_combine(res:Tensor, y:Tensor, inject:Tensor) -> Tensor:
+  """build_hc_combine (qwen4exp.cpp:430-458): every stream adds the block output y (B,T,E) scaled by 2*sigmoid(its inject logit)"""
+  B, T, C = res.shape
+  hc = cast(int, inject.shape[-1])
+  return (res.reshape(B, T, hc, cast(int, C) // hc) + y.unsqueeze(2) * (2 * inject.sigmoid()).unsqueeze(-1)).reshape(B, T, C)
+
+class HCMixer:
+  """build_hc_mix (qwen4exp.cpp:359-428): the hyper-connection mixer that replaces a layer norm. (B,T,hc*E) residual -> the block
+  input (B,T,E) = the mean over streams of norm(res) * sigmoid(up(silu(down(norm(res)) / hc))), and the (B,T,hc) inject logits
+  (the GGUF's merged *_down_inject weight: rows [down rank | inject hc], both scaled by 1/hc). inject=False: the final mixer."""
+  def __init__(self, dim:int, hc:int, rank:int, eps:float, inject:bool):
+    self.hc, self.rank, self.eps = hc, rank, eps
+    self.norm = {"weight": Tensor.ones(hc * dim)}
+    self.down = Linear(hc * dim, rank + (hc if inject else 0), bias=False)
+    self.up = Linear(rank, hc * dim, bias=False)
+  def __call__(self, res:Tensor) -> tuple[Tensor, Tensor|None]:
+    B, T, C = res.shape
+    xn = hc_rms(res, self.norm["weight"], self.hc, self.eps).reshape(B, T, C)
+    lo = self.down(xn) / self.hc
+    gate = self.up(lo[..., :self.rank].silu())
+    mixed = (xn * gate.sigmoid()).reshape(B, T, self.hc, cast(int, C) // self.hc).mean(2)
+    return mixed, (lo[..., self.rank:] if lo.shape[-1] > self.rank else None)
+
+class HCBlockMixin(FFNBlock):
+  """Q4.1a: a block on the hc-stream residual (B,T,hc*E): hc_attn/hc_ffn mixers in place of attn_norm/ffn_norm (qwen4exp.cpp:532-563).
+  Every NV fused-norm path keys on attn_norm/ffn_norm and is off here (prepare_nv_norms does nothing)."""
+  def _hc_init(self, config:TransformerConfig) -> None:
+    del self.attn_norm, self.ffn_norm
+    self.hc_attn = HCMixer(config.dim, config.hc, config.hc_rank, config.norm_eps, inject=True)
+    self.hc_ffn = HCMixer(config.dim, config.hc, config.hc_rank, config.norm_eps, inject=True)
+  @property
+  def device(self) -> str|tuple[str, ...]|None: return self.hc_attn.norm["weight"].device
+  def prepare_nv_norms(self) -> None: pass
+  def _normed_for_attention(self, x:Tensor) -> Tensor: return self.hc_attn(x)[0]
+  def _ffn_output(self, x:Tensor, attn_out:Tensor) -> Tensor:
+    h = hc_combine(x, attn_out, cast(Tensor, self.hc_attn(x)[1]))  # the same mixer graph as _normed_for_attention's (dedup'd)
+    mixed, inject = self.hc_ffn(h)
+    return hc_combine(h, self._feed_forward(mixed), cast(Tensor, inject))
+
+class QSAIndexer:
+  """qwen4exp's per-attention-layer QSA indexer weights (blk.N.indexer.*). Loaded only: attention is dense causal until Q4.1b."""
+  def __init__(self, config:TransformerConfig):
+    self.q_proj = Linear(config.dim, config.indexer_heads * config.indexer_head_dim, bias=False)
+    self.k_proj = Linear(config.dim, config.indexer_head_dim, bias=False)
+    self.q_norm, self.k_norm = nn.RMSNorm(config.indexer_head_dim, config.norm_eps), nn.RMSNorm(config.indexer_head_dim, config.norm_eps)
+
+class HCTransformerBlock(HCBlockMixin, TransformerBlock):
+  """qwen4exp attention block: the qwen35 gated attention on the hc residual. Generic attention only (no NV_ATTN_* kernels: prepare_nv_norms
+  leaves attn_prep off, _nv_attn returns None)."""
+  def __init__(self, config:TransformerConfig):
+    TransformerBlock.__init__(self, config)
+    self._hc_init(config)
+    if config.indexer_heads: self.indexer = QSAIndexer(config)
+  def _nv_attn(self, q:Tensor, assigned_kv:Tensor, assigned_scale:Tensor|None, start_pos:int|UOp, T:int|UOp) -> Tensor|None: return None
+  def _key_mask(self, x:Tensor, start_pos:int|UOp, T:int|UOp, mask:Tensor|None) -> Tensor|None:
+    # ===== QSA HOOK (Q4.1b) =====: return the (1,1,T,start_pos+T) additive selection mask (0 = selected key, -inf = dropped) from
+    # self.indexer over x (this block's attention input), the pooled indexer cache and start_pos. Until then: dense causal attention,
+    # which equals QSA while every query sees <= indexer_top_k (2048) keys.
+    return mask
+
+class HCGatedDeltaNetBlock(HCBlockMixin, GatedDeltaNetBlock):
+  """qwen4exp GDN block: the qwen35 GDN (sigmoid output gate: config.gdn_sigmoid_gate) on the hc residual. Generic GDN glue only: the NV
+  decode/prefill glue kernels apply silu(z) (prepare_nv_decode does nothing); the fused NV scan itself is gate-free and stays."""
+  def __init__(self, config:TransformerConfig, ssm:SSMConfig):
+    GatedDeltaNetBlock.__init__(self, config, ssm)
+    self._hc_init(config)
+    # ponytail: from_gguf row-slices the merged attn_qkv_gate/ssm_beta_alpha dequant views, which set_quantized would misread as the whole
+    # packed tensor -- these four take the generic dequant + matmul. Slice the raw blocks instead when the card path (Q4.4) wants them.
+    for lin in (self.attn_qkv, self.attn_gate, self.ssm_beta, self.ssm_alpha): lin.use_custom_quant = False
+  def prepare_nv_decode(self) -> None: pass
+
+def ple_row_ids(cfg:PLEConfig, tokens:list[int], start:int, n:int) -> list[int]:
+  """The table rows of positions start..start+n-1 of `tokens`, cfg.n_heads per position (llama.cpp qwen4exp.cpp:1311-1382). ctx[0] is the
+  token, ctx[s] the token s back -- EOS from the first missing (before the sequence start) or EOS predecessor on (the token's own EOS
+  does not cut). mixed_n = XOR_j (ctx[j]*m[j] mod 2^64) over j < n, head h of n-gram n: mixed_n % vocab[h] + offset[h]."""
+  M = (1 << 64) - 1
+  out: list[int] = []
+  for p in range(start, start + n):
+    ctx, cut = [tokens[p]], False
+    for s in range(1, cfg.ngram):
+      t = tokens[p - s] if p - s >= 0 and not cut else -1
+      cut = cut or t < 0 or t == cfg.eos_id
+      ctx.append(cfg.eos_id if cut else t)
+    for ng in range(2, cfg.ngram + 1):
+      mixed = (ctx[0] * cfg.multipliers[0]) & M
+      for j in range(1, ng): mixed ^= (ctx[j] * cfg.multipliers[j]) & M
+      base = (ng - 2) * cfg.heads_per_ngram
+      out += [mixed % cfg.vocab_sizes[base + g] + cfg.offsets[base + g] for g in range(cfg.heads_per_ngram)]
+  return out
+
+class PLETable:
+  """qwen4exp's n-gram table (per_layer_token_embd, 160M x 128 IQ4_NL = 10.7 GiB): raw blocks on the host -- a numpy.memmap over the GGUF
+  shard (gguf.py HOST_TENSORS) or any uint8 array -- dequantised only for the rows a token needs, never a device tensor."""
+  def __init__(self, raw:np.ndarray, width:int):
+    assert width % 32 == 0, f"IQ4_NL rows are whole 32-value blocks, got width {width}"
+    self.raw, self.width = raw.reshape(-1, width // 32, 18), width
+  @staticmethod
+  def from_ref(ref:tuple[pathlib.Path, int, tuple[int, ...], int]) -> PLETable:
+    import numpy as np
+    path, offset, shape, ggml_type = ref
+    if ggml_type != 20: raise NotImplementedError(f"per_layer_token_embd: ggml type {ggml_type} is not supported (IQ4_NL = 20 only)")
+    rows, width = shape
+    return PLETable(np.memmap(path, dtype=np.uint8, mode="r", offset=offset, shape=(rows * (width // 32) * 18,)), width)
+  def rows(self, ids:list[int]) -> np.ndarray:
+    """(len(ids), width) float32: IQ4_NL block = fp16 d + 16 bytes, value j = d*kvalues[lo nibble j], value 16+j = d*kvalues[hi nibble j]"""
+    import numpy as np
+    from tinygrad.runtime.autogen import ggml_common
+    b = np.asarray(self.raw[np.asarray(ids, dtype=np.int64)])
+    d = b[..., :2].copy().view(np.float16).astype(np.float32)
+    q = np.concatenate([b[..., 2:] & 0xF, b[..., 2:] >> 4], axis=-1)
+    return (d * np.asarray(list(ggml_common.kvalues_iq4nl), dtype=np.float32)[q]).reshape(len(ids), self.width)
+
+class PLEModule:
+  """qwen4exp's n-gram injection before block cfg.layer's mixer (build_ple, qwen4exp.cpp:1442-1514): key/query per-stream scores, a signed
+  sqrt sigmoid gate on the value, and a depthwise causal conv (kernel K, dilation n) over the normed gated value whose last (K-1)*n rows
+  per sequence carry across chunks and decode steps in conv_state (reset at start_pos 0, like a GDN block's conv state).
+  The weights are blk.{layer}.ple_* (from_gguf renames them to ple.*); the table is attached by from_gguf."""
+  table: PLETable|None = None
+  def __init__(self, config:TransformerConfig, ple:PLEConfig):
+    self.cfg, self.dim, self.hc, self.eps, self.max_context = ple, config.dim, config.hc, config.norm_eps, config.max_context
+    C, din = config.hc * config.dim, ple.n_heads * ple.head_dim
+    self.key, self.value = Linear(din, C, bias=False), Linear(din, config.dim, bias=False)
+    self.norm_key, self.norm_query, self.norm_conv = {"weight": Tensor.ones(C)}, {"weight": Tensor.ones(C)}, {"weight": Tensor.ones(C)}
+    self.conv1d = {"weight": Tensor.zeros(C, ple.conv_kernel)}
+    self.hist = (ple.conv_kernel - 1) * ple.ngram
+
+  def embed(self, tokens:list[int], start:int, n:int, width:int, device:str|tuple[str, ...]|None) -> Tensor:
+    """(1, width, n_heads*head_dim) host lookup of positions start..start+n-1 (rows past n are zero), head-major per position"""
+    import numpy as np
+    assert self.table is not None, "PLEModule: no n-gram table attached"
+    e = np.zeros((1, width, self.cfg.n_heads * self.cfg.head_dim), dtype=np.float32)
+    e[0, :n] = self.table.rows(ple_row_ids(self.cfg, tokens, start, n)).reshape(n, -1)
+    return Tensor(e, device=device)
+
+  def __call__(self, res:Tensor, emb:Tensor, start_pos:int|UOp) -> Tensor:
+    B, T, C = res.shape
+    hc, E, K, dil, H = self.hc, self.dim, self.cfg.conv_kernel, self.cfg.ngram, self.hist
+    if not hasattr(self, "conv_state"): self.conv_state = Tensor.zeros(B, H, C, dtype=dtypes.float32, device=res.device).clone()
+    s = (hc_rms(self.key(emb), self.norm_key["weight"], hc, self.eps) * hc_rms(res, self.norm_query["weight"], hc, self.eps)).sum(-1) / math.sqrt(E)
+    gate = (s.sign() * s.abs().maximum(1e-6).sqrt()).sigmoid()                                   # (B,T,hc)
+    gated = (self.value(emb).unsqueeze(2) * gate.unsqueeze(-1)).reshape(B, T, C)
+    nconv = hc_rms(gated, self.norm_conv["weight"], hc, self.eps).reshape(B, T, C)
+    # the conv window [history (H rows) | this call's rows | zero pad] -- GatedDeltaNetBlock._attention's idiom; its last H rows are the next
+    # history. out[t] = sum_k w[:, k] * x[t - (K-1-k)*dil] = sum_k w[:, k] * window[t + k*dil]
+    start_pos = start_pos if isinstance(start_pos, UOp) else UOp.variable("start_pos", 0, self.max_context-1).bind(start_pos)
+    initial = Tensor(start_pos, device=res.device).eq(0)
+    T_pad, symbolic = res.max_shape[1], isinstance(T, UOp)
+    win = (Tensor.zeros if symbolic or T != T_pad else Tensor.empty)(B, H + T_pad, C, device=res.device).uop
+    win = win.after(win[:, :H].store(initial.where(0, self.conv_state).cast(win.dtype).uop))
+    win = win.after(win[:, H:H+T].store(nconv.cast(win.dtype).uop))
+    window = Tensor(win)
+    store = self.conv_state.uop.store(window[:, T:T+H].cast(self.conv_state.dtype).uop)
+    conv = functools.reduce(lambda a, b: a + b, (window[:, k*dil:k*dil+T_pad] * self.conv1d["weight"][:, k] for k in range(K)))
+    conv = Tensor(conv.contiguous().uop.after(store))
+    if symbolic: conv = conv[:, :T]
+    return res + gated + conv.silu()
 
 def parse_device_map(dm:str|dict[int|str,str], num_blocks:int) -> tuple[list[str], str|None]:
   """Per-block device: "0-15:CPU:0,16-31:CPU:1" (inclusive ranges), "CPU:0,CPU:1" (even split), or {block_idx: device}.
@@ -1975,6 +2171,41 @@ STATE_CACHE_DEVICE = getenv("STATE_CACHE_DEVICE", "")
 # avoiding ~64 ms of per-request eager scheduling between prefill and the first token; set 0 to fall back to eager clones.
 SNAPSHOT_GDN_JIT = ContextVar("SNAPSHOT_GDN_JIT", 1)
 
+def _qwen4_state_dict(sd:dict[str, Tensor], ssm:SSMConfig, ssm_layers:tuple[bool, ...], ple_layer:int|None) -> None:
+  """Q4.1a: qwen4exp GGUF names -> this model's attribute paths, in place: the merged GDN projections split into qwen35's four
+  (attn_qkv_gate rows = [q | k | v | z], ssm_beta_alpha rows = [beta | alpha]; qwen4exp.cpp:281-287, :1120-1135), the hc mixers
+  (hc_{attn,ffn}_{norm,down_inject,up} -> hc_{attn,ffn}.{norm,down,up}, output_hc_* -> output_norm.*) and blk.{ple_layer}.ple_* -> ple.*.
+  blk.{num_blocks}.* (the MTP block) stays unreferenced."""
+  conv_channels = ssm.inner_size + 2 * ssm.group_count * ssm.state_size
+  for i, is_ssm in enumerate(ssm_layers):
+    if is_ssm and (w := sd.pop(f"blk.{i}.attn_qkv_gate.weight", None)) is not None:
+      sd[f"blk.{i}.attn_qkv.weight"], sd[f"blk.{i}.attn_gate.weight"] = w[:conv_channels], w[conv_channels:]
+    if is_ssm and (w := sd.pop(f"blk.{i}.ssm_beta_alpha.weight", None)) is not None:
+      sd[f"blk.{i}.ssm_beta.weight"], sd[f"blk.{i}.ssm_alpha.weight"] = w[:ssm.time_step_rank], w[ssm.time_step_rank:]
+  ren = {f"hc_{s}_{a}.": f"hc_{s}.{b}." for s in ("attn", "ffn") for a, b in (("norm", "norm"), ("down_inject", "down"), ("up", "up"))}
+  ren |= {f"output_hc_{a}.": f"output_norm.{a}." for a in ("norm", "down", "up")}
+  if ple_layer is not None:
+    ren |= {f"blk.{ple_layer}.ple_{a}.": f"ple.{a}." for a in ("key", "value", "norm_key", "norm_query", "norm_conv", "conv1d")}
+  for k in list(sd):
+    if (old := next((o for o in ren if o in k), None)) is not None: sd[k.replace(old, ren[old])] = sd.pop(k)
+  if "ple.conv1d.weight" in sd: sd["ple.conv1d.weight"] = sd["ple.conv1d.weight"].reshape(sd["ple.key.weight"].shape[0], -1)  # (C, K)
+
+def _qwen4_config(config:TransformerConfig, kv:dict) -> TransformerConfig:
+  """Q4.1a: the qwen4exp-only fields (keys: logs/qwen4/REF_llamacpp.md section 1)"""
+  a = 'qwen4exp'
+  ratios = [r for r in kv.get(f'{a}.attention.compress_ratios', []) if r]
+  ple = None
+  if f'{a}.ple.layers' in kv:
+    assert len(kv[f'{a}.ple.layers']) == 1, "qwen4exp: only one PLE layer is supported (as in llama.cpp)"
+    ple = PLEConfig(layer=kv[f'{a}.ple.layers'][0], ngram=kv[f'{a}.ple.ngram_size'], heads_per_ngram=kv[f'{a}.ple.heads_per_ngram'],
+                    conv_kernel=kv[f'{a}.ple.conv_kernel'], head_dim=kv[f'{a}.embedding_length_per_layer_input'], eos_id=kv[f'{a}.ple.eos_token_id'],
+                    multipliers=tuple(kv[f'{a}.ple.layer_multipliers']), offsets=tuple(kv[f'{a}.ple.head_offsets']),
+                    vocab_sizes=tuple(kv[f'{a}.ple.head_vocab_sizes']))
+  return replace(config, hc=kv[f'{a}.hyper_connection.count'], hc_rank=kv[f'{a}.hyper_connection.low_rank'],
+                 indexer_heads=kv.get(f'{a}.attention.indexer.head_count', 0), indexer_head_dim=kv.get(f'{a}.attention.indexer.key_length', 0),
+                 indexer_top_k=kv.get(f'{a}.attention.indexer.top_k', 0), compress_ratio=ratios[0] if ratios else 0, ple=ple,
+                 gdn_sigmoid_gate=True)
+
 class Transformer:
   def __init__(self, config:TransformerConfig, device_map:str|dict[int|str,str]|None=None):
     # T4.70b: FFN tensor-parallel spec, parsed from device_map's optional "tp:" segment (see parse_tp_spec)
@@ -1998,10 +2229,16 @@ class Transformer:
       # sliding_layers marks which layers use the windowed attention span; others get the full-context mask
       if config.sliding_layers and not config.sliding_layers[i]: cfg = replace(cfg, sliding_window=0)
       return cfg
-    self.blk:list[FFNBlock] = [GatedDeltaNetBlock(_cfg(i), config.ssm) if config.ssm and config.ssm_layers[i] else block_cls(_cfg(i))
+    gdn_cls: type[GatedDeltaNetBlock] = HCGatedDeltaNetBlock if config.hc else GatedDeltaNetBlock
+    if config.hc: block_cls = HCTransformerBlock
+    self.blk:list[FFNBlock] = [gdn_cls(_cfg(i), config.ssm) if config.ssm and config.ssm_layers[i] else block_cls(_cfg(i))
                                for i in range(config.num_blocks)]
     self.token_embd  = nn.Embedding(config.vocab_size, config.dim)
-    self.output_norm = nn.RMSNorm(config.dim, config.norm_eps)
+    # Q4.1a: on an hc-stream model the final mixer is the output norm (qwen4exp.cpp:576-587)
+    self.output_norm: nn.RMSNorm|HCMixer = HCMixer(config.dim, config.hc, config.hc_rank, config.norm_eps, inject=False) if config.hc \
+      else nn.RMSNorm(config.dim, config.norm_eps)
+    self.hc = config.hc
+    self.ple: PLEModule|None = PLEModule(config, config.ple) if config.ple is not None else None
     self.output = Linear(config.dim, config.vocab_size, bias=False)
     self.mtp_head: MTPHead|None = None  # set by from_gguf when MTP=1 and the GGUF has a nextn block (T4.63)
     self.nv_output_norm_weight: Tensor|None = None  # T4.125b: output_norm's fp32 copy for nv_fused_norm, set by from_gguf
@@ -2015,6 +2252,8 @@ class Transformer:
       # token_embd feeds the first block; output_norm/output consume the last block's activations
       for p in nn.state.get_parameters(self.token_embd): p.to_(dmap[0])
       for p in nn.state.get_parameters([self.output_norm, self.output]): p.to_(dmap[-1])
+      if self.ple is not None:
+        for p in nn.state.get_parameters(self.ple): p.to_(dmap[self.ple.cfg.layer])
       # routed-expert weights (not the router, which stays with attention) move to a separate device on
       # top of the per-block placement above -- overrides ffn_{gate,up,down}_exps' dev for every MoE block
       if experts_dev is not None:
@@ -2049,7 +2288,7 @@ class Transformer:
 
   def forward(self, tokens:Tensor, start_pos:int|UOp, temperature:Tensor|None, spec:bool=False, rope_start:int|UOp|None=None,
               vis_e:Tensor|None=None, vis_m:Tensor|None=None, vis_pos:Tensor|None=None,
-              presence_penalty:Tensor|None=None) -> Tensor|tuple[Tensor, ...]:
+              presence_penalty:Tensor|None=None, ple_e:Tensor|None=None) -> Tensor|tuple[Tensor, ...]:
     # contract: temperature=None is the ONLY greedy trigger. it's a python-level check (not a value check) because it
     # picks which jit variant gets captured (with or without RNG kernels) -- a Tensor of value 0.0 still takes the
     # sampled path below. callers must normalize temp<=0 to None themselves (generate() already does this)
@@ -2070,8 +2309,13 @@ class Transformer:
     track = spec and isinstance(T_in := tokens.shape[1], int) and T_in > 1
     slots = self.spec_slots or GDN_DECODE_TOKENS - 1  # see _spec_track_slots
     # activations hop devices at block boundaries (.to is a no-op when the device matches)
-    for block in self.blk:
+    # Q4.1a: an hc-stream model's residual starts as hc copies of the embedding, stream-major (B, T, hc*D) (qwen4exp.cpp:500-503)
+    if self.hc: x = x.repeat(1, 1, self.hc)
+    for i, block in enumerate(self.blk):
       xin, r = x.to(block.device), rope.to(block.device) if isinstance(rope, Tensor) else rope
+      if self.ple is not None and i == self.ple.cfg.layer:  # Q4.1a: ple_e = generate()'s host lookup, (1, chunk max, n_heads*head_dim)
+        assert ple_e is not None, "a PLE model's forward needs ple_e (Transformer.generate makes it)"
+        xin = self.ple(xin, ple_e.to(block.device)[:, :tokens.shape[1]], start_pos)
       x = cast(Tensor, block(xin, start_pos, r, slots) if track and isinstance(block, GatedDeltaNetBlock) else block(xin, start_pos, r))
     if spec:
       # T4.64: speculative_generate's verify/prefill-tail path needs (a) the model's per-position output (to
@@ -2105,9 +2349,9 @@ class Transformer:
       # since-reverted partial-accept path -- see SPEC_NOTES.md/SPEC_FIXES_NOTES.md); T4.132's accept replay gathers
       # row m on device. Callers that only ever wanted the last position (the prefill tail) slice `[:, -1:]` themselves.
       # T4.132: the head's norm fused with its q8 quantize at a concrete small width (nv_fused_norm gates; symbolic T = plain norm)
-      return self.output(nv_fused_norm(self.output_norm, self.nv_output_norm_weight, x, self.output)), x.contiguous()  # (B,T,vocab), (B,T,D)
+      return self.output(self._head_norm(x)), x.contiguous()  # (B,T,vocab), (B,T,D)
     # only run the output projection on the last token
-    out = self.output(nv_fused_norm(self.output_norm, self.nv_output_norm_weight, x[:, -1:], self.output))  # T4.125b
+    out = self.output(self._head_norm(x[:, -1:]))  # T4.125b
     logits = out[:, -1, :]
     # T4.92: presence penalty -- self.penalty_mask is a (1,vocab) 0/1 buffer, reset in place at the start of generate() and
     # updated in its eager decode loop (never inside this jit'd graph -- see generate()'s own comment); a plain READ here is
@@ -2132,9 +2376,14 @@ class Transformer:
     # 128-token chunk at 27B geometry, 20 KB per decode step).
     return (tok, x.contiguous()) if self.mtp_head is not None else tok
 
+  def _head_norm(self, x:Tensor) -> Tensor:
+    # T4.125b: the head's norm fused with its q8 quantize where nv_fused_norm's gates hold; Q4.1a: an hc-stream model's final mixer
+    if isinstance(self.output_norm, HCMixer): return self.output_norm(x)[0]
+    return nv_fused_norm(self.output_norm, self.nv_output_norm_weight, x, self.output)
+
   def __call__(self, tokens:Tensor, start_pos:int|UOp, temperature:Tensor|None, spec:bool=False, rope_start:int|UOp|None=None,
                vis_e:Tensor|None=None, vis_m:Tensor|None=None, vis_pos:Tensor|None=None,
-               presence_penalty:Tensor|None=None) -> Tensor|tuple[Tensor, ...]:
+               presence_penalty:Tensor|None=None, ple_e:Tensor|None=None) -> Tensor|tuple[Tensor, ...]:
     is_prefill = bool(resolve(tokens.shape[1] != 1))
     # T4.12: a prefill/first-chunk call's `tokens` is a symbolic slice carrying the "toks" Variable, whose bound
     # range IS chunk_size -- captured into the jit graph. Keying only on (is_prefill, greedy) let a later
@@ -2175,7 +2424,7 @@ class Transformer:
       # first, and prune runs the zero-fill once.
       if (is_prefill and not spec) or verify: jit.cnt = 1
     return self.jit[key](
-      tokens.contiguous(), start_pos, temperature, spec, rope_start, vis_e, vis_m, vis_pos, presence_penalty)
+      tokens.contiguous(), start_pos, temperature, spec, rope_start, vis_e, vis_m, vis_pos, presence_penalty, ple_e)
 
   def _forward_step(self, *args) -> Tensor|tuple[Tensor, ...]:
     # T4.126: nv_quant.py's per-step sharing caches (q8 activations, fused q8, split-K partials) only serve calls inside ONE
@@ -2259,6 +2508,12 @@ class Transformer:
     if arch in ('qwen35', 'qwen35moe'):
       ssm = SSMConfig(**{k: kv[f'{arch}.ssm.{k}'] for k in ('conv_kernel','state_size','group_count','time_step_rank','inner_size')})
       ssm_layers = tuple((i+1) % kv[f'{arch}.full_attention_interval'] != 0 for i in range(kv[f'{arch}.block_count']))
+    elif arch == 'qwen4exp':
+      ssm = SSMConfig(**{k: kv[f'{arch}.ssm.{k}'] for k in ('conv_kernel','state_size','group_count','time_step_rank','inner_size')})
+      n_trunk = kv[f'{arch}.block_count'] - kv.get(f'{arch}.nextn_predict_layers', 0)
+      ssm_layers = tuple(kv[f'{arch}.attention.recurrent_layers'][:n_trunk]) if f'{arch}.attention.recurrent_layers' in kv else \
+        tuple((i+1) % kv[f'{arch}.full_attention_interval'] != 0 for i in range(n_trunk))
+      _qwen4_state_dict(state_dict, ssm, ssm_layers, kv[f'{arch}.ple.layers'][0] if f'{arch}.ple.layers' in kv else None)
     elif arch == 'kimi-linear':
       ssm_layers = tuple(x == 0 for x in n_kv_heads)
       n_kv_heads = max(n_kv_heads)
@@ -2309,7 +2564,7 @@ class Transformer:
       max_context=max_context,
       qk_norm=int(state_dict['blk.0.attn_q_norm.weight'].shape[0]) if 'blk.0.attn_q_norm.weight' in state_dict else 0,
       num_experts=kv.get(f'{arch}.expert_count', 0), num_experts_per_tok=kv.get(f'{arch}.expert_used_count', 0),
-      norm_topk_prob=kv.get(f'{arch}.expert_weights_norm', arch in ('qwen3moe', 'qwen35moe', 'kimi-linear')),
+      norm_topk_prob=kv.get(f'{arch}.expert_weights_norm', arch in ('qwen3moe', 'qwen35moe', 'kimi-linear', 'qwen4exp')),
       # gpt-oss routes with softmax computed only over the selected top-k logits (no GGUF key for this; the HF
       # model has no configurable score_function, it's baked into the arch, same as examples/mlperf/models/gpt_oss.py)
       expert_gating_func=ExpertGating(
@@ -2321,7 +2576,7 @@ class Transformer:
         kv.get(f'{arch}.expert_shared_count', 0) * kv.get(f'{arch}.expert_feed_forward_length', 0)),
       shared_expert_gate=f"blk.{ld}.ffn_gate_inp_shexp.weight" in state_dict,
       dense_hidden_dim=kv.get(f'{arch}.feed_forward_length', 0) if ld else 0,
-      routed_scaling_factor=kv.get(f'{arch}.expert_weights_scale', 1.0), attn_output_gate=arch in ('qwen35', 'qwen35moe'), ssm=ssm,
+      routed_scaling_factor=kv.get(f'{arch}.expert_weights_scale', 1.0), attn_output_gate=arch in ('qwen35', 'qwen35moe', 'qwen4exp'), ssm=ssm,
       ssm_layers=ssm_layers,
       qkv_bias='blk.0.attn_q.bias' in state_dict,
       expert_bias=f"blk.{ld}.exp_probs_b.bias" in state_dict,
@@ -2337,6 +2592,7 @@ class Transformer:
       yarn_factor=yarn_factor, yarn_orig_ctx=kv.get(f'{arch}.rope.scaling.original_context_length', 0),
       yarn_beta_fast=kv.get(f'{arch}.rope.scaling.yarn_beta_fast', 32.0), yarn_beta_slow=kv.get(f'{arch}.rope.scaling.yarn_beta_slow', 1.0),
       yarn_attn_factor=kv.get(f'{arch}.rope.scaling.yarn_attn_factor'))
+    if arch == 'qwen4exp': config = _qwen4_config(config, kv)
     model = Transformer(config, device_map)  # pre-placed params make load_state_dict load each weight to its mapped device
     # T4.70b: split each dense block's ffn_{gate,up,down}.weight into the per-device shards `model` itself
     # already built (Transformer.__init__, from the same device_map) -- mirrors _rename_mtp_keys below:
@@ -2344,7 +2600,8 @@ class Transformer:
     # (parse_tp_spec is cheap/pure) rather than threading Transformer's own already-parsed tp back out --
     # `model` doesn't otherwise expose it, and adding a getter just for this one internal call isn't worth it.
     if device_map is not None and (tp := parse_tp_spec(device_map)) is not None: _split_tp_keys(state_dict, tp, config.num_blocks)
-    if MTP.value and kv.get(f'{arch}.nextn_predict_layers', 0) > 0:
+    if MTP.value and arch == 'qwen4exp': print("warning: MTP is not implemented for qwen4exp yet (Q4.2), loading without the draft head")
+    if MTP.value and kv.get(f'{arch}.nextn_predict_layers', 0) > 0 and arch != 'qwen4exp':
       # mirror Transformer.__init__'s own full-attention block config (MTP/nextn is architecturally always a
       # plain attention block -- DeepSeek-MTP semantics -- positioned after every real block: never one of
       # leading_dense_blocks, never sliding (gpt-oss, the only sliding_layers arch, has no MTP block)
@@ -2355,6 +2612,9 @@ class Transformer:
       for p in nn.state.get_parameters(model.mtp_head): p.to_(last_dev)
       _rename_mtp_keys(state_dict, config.num_blocks)
     nn.state.load_state_dict(model, state_dict, verbose=False, consume=True, realize=False)  # NOTE: rope_freqs.weight (32,) is unused
+    if model.ple is not None:  # Q4.1a: the n-gram table stays on disk (gguf.py HOST_TENSORS), read row by row through a host mmap
+      if (ref := kv.get('host_tensors', {}).get('per_layer_token_embd.weight')) is None: raise ValueError("qwen4exp: per_layer_token_embd missing")
+      model.ple.table = PLETable.from_ref(ref)
     # NOTE: without this contiguous, it unpacks the weights from the model every time. we shouldn't need this, but for now it's faster
     if realize:
       for s in (params:=nn.state.get_parameters(model)): s.replace(s.contiguous())
@@ -2373,7 +2633,7 @@ class Transformer:
       blk.prepare_nv_norms()  # T4.125b: same reason
       if isinstance(blk, GatedDeltaNetBlock): blk.prepare_nv_decode()  # T4.123f+g: same reason
     if model.mtp_head is not None: model.mtp_head.block.prepare_nv_norms()
-    if model.output_norm.weight is not None and nv_quant_supported(model.output_norm.weight.device):
+    if isinstance(model.output_norm, nn.RMSNorm) and model.output_norm.weight is not None and nv_quant_supported(model.output_norm.weight.device):
       model.nv_output_norm_weight = model.output_norm.weight.float().contiguous().realize()  # T4.125b: as prepare_nv_norms
     return model, kv
 
@@ -2381,7 +2641,7 @@ class Transformer:
     """AG.15a: secondary short-chunk prefill width (0 = disabled). Requires 2 <= sc < chunk_size, text-only, no penalty,
     and 16-alignment on NV so IMMA/WMMA always cover it without falling back to generic matmul."""
     sc = PREFILL_SHORT_CHUNK.value
-    if sc < 2 or sc >= chunk_size or vision is not None or presence_penalty > 0: return 0
+    if sc < 2 or sc >= chunk_size or vision is not None or presence_penalty > 0 or self.hc: return 0  # Q4.1a: one prefill family on hc models
     if nv_custom_kernels_supported(self.blk[0].device) and sc % 16 != 0: return 0
     return sc
 
@@ -2532,6 +2792,7 @@ class Transformer:
         blocks.append(bs)
       else: raise TypeError(f"snapshot_state: unhandled block type {type(b).__name__}")
     snap: dict = {"tokens": list(self._cached_tokens), "pos": pos, "blocks": blocks, "rope_delta": self._rope_delta}
+    if self.ple is not None: snap["ple_conv"] = self.ple.conv_state.clone(dev).realize()  # Q4.1a: the n-gram conv history (recurrent, like GDN)
     # ponytail: TransformerBlock-shaped MTP block only (every nextn head this fork loads); an MLA-shaped one would need its cache_k here.
     if self.mtp_head is not None and isinstance(self.mtp_head.block, TransformerBlock) and hasattr(self.mtp_head.block, "cache_kv"):
       snap["mtp_cache_kv"] = self.mtp_head.block.cache_kv[:, :, :, :pos, :].clone(dev)
@@ -2546,12 +2807,15 @@ class Transformer:
     return snap
 
   def _snapshot_gdn_step(self) -> tuple[Tensor, ...]:
-    """AG.12: copy every GDN block's conv/recurrent state into the captured ("snapshot_gdn",) reusable output pool."""
-    return tuple(x for b in self.blk if isinstance(b, GatedDeltaNetBlock) for x in (b.conv_state.clone(), b.recurrent_state.clone()))
+    """AG.12: copy every GDN block's conv/recurrent state into the captured ("snapshot_gdn",) reusable output pool. Q4.1a: then the PLE
+    conv history, last."""
+    return tuple(x for b in self.blk if isinstance(b, GatedDeltaNetBlock) for x in (b.conv_state.clone(), b.recurrent_state.clone())) + \
+      ((self.ple.conv_state.clone(),) if self.ple is not None else ())
 
   def release_staged_snapshot(self, staged:dict) -> None:
     """AG.12: drop staged GDN dict references and mark the reusable ("snapshot_gdn",) pool free (idempotent)."""
     if isinstance(gdn := staged.get("gdn"), dict): gdn.clear()
+    staged.pop("ple_conv", None)
     if staged.pop("_pooled", False): self._gdn_stage_busy = False
 
   def snapshot_gdn(self) -> dict:
@@ -2571,13 +2835,15 @@ class Transformer:
       gdn_idxs = [i for i, b in enumerate(self.blk) if isinstance(b, GatedDeltaNetBlock)]
       gdn = {i: {"conv_state": vals[2*k], "recurrent_state": vals[2*k+1]} for k, i in enumerate(gdn_idxs)}
       self._gdn_stage_busy = True
-      return {"tokens": list(self._cached_tokens), "pos": pos, "rope_delta": self._rope_delta, "gdn": gdn, "_pooled": True}
+      return {"tokens": list(self._cached_tokens), "pos": pos, "rope_delta": self._rope_delta, "gdn": gdn, "_pooled": True} | \
+        ({"ple_conv": vals[-1]} if self.ple is not None else {})
     gdn = {}
     for i, b in enumerate(self.blk):
       if isinstance(b, GatedDeltaNetBlock):
         gdn[i] = {"conv_state": b.conv_state.clone(), "recurrent_state": b.recurrent_state.clone()}
     if gdn: Tensor.realize(*(t for d in gdn.values() for t in d.values()))
-    return {"tokens": list(self._cached_tokens), "pos": pos, "rope_delta": self._rope_delta, "gdn": gdn}
+    return {"tokens": list(self._cached_tokens), "pos": pos, "rope_delta": self._rope_delta, "gdn": gdn} | \
+      ({"ple_conv": self.ple.conv_state.clone().realize()} if self.ple is not None else {})
 
   def finish_snapshot(self, staged:dict) -> dict:
     """AG.7/AG.12: complete a staged snapshot_gdn() after generation finishes -- move staged GDN states to STATE_CACHE_DEVICE
@@ -2602,6 +2868,7 @@ class Transformer:
         Tensor.realize(*bs.values())
         blocks.append(bs)
       snap: dict = {"tokens": staged["tokens"], "pos": pos, "blocks": blocks, "rope_delta": staged["rope_delta"]}
+      if (pc := staged.get("ple_conv")) is not None: snap["ple_conv"] = pc.clone(dev).realize() if (dev or pooled) else pc  # Q4.1a
       if self.mtp_head is not None and isinstance(self.mtp_head.block, TransformerBlock) and hasattr(self.mtp_head.block, "cache_kv"):
         snap["mtp_cache_kv"] = self.mtp_head.block.cache_kv[:, :, :, :pos, :].clone(dev)
         if hasattr(self.mtp_head.block, "cache_kv_scale"):
@@ -2643,6 +2910,7 @@ class Transformer:
       assigns.append(mtp_block.cache_kv[:, :, :, :mk.shape[3], :].assign(mk.to(mtp_block.cache_kv.device)))
       if (mks := snap.get("mtp_cache_kv_scale")) is not None:  # T6.1 KV_INT8 / T4.100 KV_INT4
         assigns.append(mtp_block.cache_kv_scale[:, :, :, :mks.shape[3], :].assign(mks.to(mtp_block.cache_kv_scale.device)))
+    if self.ple is not None: assigns.append(self.ple.conv_state.assign(snap["ple_conv"].to(self.ple.conv_state.device)))  # Q4.1a
     if assigns: Tensor.realize(*assigns)
     self._cached_tokens = list(snap["tokens"])
     self._rope_delta = snap.get("rope_delta", 0)  # T5.3 (pre-T5.3 snapshots: text only, 0)
@@ -2707,7 +2975,8 @@ class Transformer:
     if self.has_recurrent_block and not amd_custom_kernels_supported(self.token_embd.weight.device):
       chunk_size = min(chunk_size, gdn_chunk_for(self.token_embd.weight.device))
     if vision is not None: chunk_size = min(chunk_size, VISION_CHUNK.value)  # T5.5: see VISION_CHUNK
-    drain_every = max(1, drain_every)
+    # Q4.1a: a PLE model hashes each position's token and its two predecessors on the host, so every sampled token is read back first
+    drain_every = 1 if self.ple is not None else max(1, drain_every)
     v_start_pos = UOp.variable("start_pos", 0, self.max_context-1)
     v_toks = UOp.variable("toks", 1, chunk_size)
     # TODO: use UOp.variable for temperature once float variables are supported
@@ -2760,11 +3029,14 @@ class Transformer:
       vt = v_toks_s if (v_toks_s is not None and 2 <= n_toks <= short_chunk) else v_toks
       sp, nt = v_start_pos.bind(start_pos), vt.bind(n_toks)
       inp = t[:, sp:sp+nt] if start_pos < prompt_len or out is None else out
-      if plan is None: res = self(inp, sp, temp, presence_penalty=penalty)
+      # Q4.1a: the chunk's n-gram rows, chunk-max wide like the token slice's buffer (1 on a decode step)
+      ple_e = None if self.ple is None else \
+        self.ple.embed(tokens, start_pos, n_toks, cast(int, vt.vmax) if start_pos < prompt_len else 1, self.blk[self.ple.cfg.layer].device)
+      if plan is None: res = self(inp, sp, temp, presence_penalty=penalty, ple_e=ple_e)
       elif start_pos < prompt_len:
         e, m, p3 = plan.chunk(start_pos, n_toks)
-        res = self(inp, sp, temp, vis_e=e, vis_m=m, vis_pos=p3, presence_penalty=penalty)
-      else: res = self(inp, sp, temp, rope_start=v_rope_start.bind(start_pos - plan.delta), presence_penalty=penalty)
+        res = self(inp, sp, temp, vis_e=e, vis_m=m, vis_pos=p3, presence_penalty=penalty, ple_e=ple_e)
+      else: res = self(inp, sp, temp, rope_start=v_rope_start.bind(start_pos - plan.delta), presence_penalty=penalty, ple_e=ple_e)
       out = (res[0] if isinstance(res, tuple) else res).realize()  # T4.132: an MTP model's prefill chunk also returns its hidden
       start_pos += n_toks
       # chunked prefill: keep processing until all prompt tokens are consumed
