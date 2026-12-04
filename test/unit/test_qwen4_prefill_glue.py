@@ -1,6 +1,8 @@
-"""Q4.5b: the non-expert part of a qwen4exp PREFILL chunk on the NV paths -- (1) the HC mixer's down projection as two row slices of the
-merged weight on the WMMA gemm. CPU / NULL / PYTHON emulator only: the NV gates are mocked open, nothing touches a device. Each lever is
-checked against its switch-off graph."""
+"""Q4.5b: the non-expert part of a qwen4exp PREFILL chunk on the NV paths --
+(1) the HC mixer's down projection as two row slices of the merged weight on the WMMA gemm,
+(2) HCGatedDeltaNetBlock's prefill chunk on nv_gdn_prep's kernels (gdn_post's sigmoid gate).
+CPU / NULL / PYTHON emulator only: the NV gates are mocked open, nothing touches a device. Each lever is checked against its switch-off
+graph."""
 import contextlib, unittest
 from unittest import mock
 import numpy as np
@@ -118,6 +120,68 @@ class TestHCMixerPrefill(unittest.TestCase):
         self.assertIn("int lidx1 = threadIdx.y; /* 8 */", src)
         self.assertEqual(sum(1 for u in sink.toposort() if u.op.name == "WMMA"), 2 * tiles)  # 2 K halves x n-tiles x 1 m-tile
         self.assertEqual(_globals(sink), (0, 1, 2))
+
+class TestHCGDNPrefill(unittest.TestCase):
+  """HCGatedDeltaNetBlock._attention on symbolic chunks through _nv_prefill (gdn_prep + fused scan + gdn_post with the sigmoid gate) against
+  HC_GDN_PREP=0 (the generic glue around the same scan): output and both states after every call -- full chunks, a remainder, a restart"""
+  def _run(self, device:str, emulate:bool, calls, width:int):
+    from test.unit.test_qwen4_decode_glue import _gdn_block
+    from test.unit.test_llm_nv_gdn_prep import prefill_gate, emulated_lanes
+    from tinygrad import nn
+    fused, generic = _gdn_block(0), _gdn_block(0)
+    for b in (fused, generic): b.ssm_a.replace(-b.ssm_a.abs()).realize()  # A < 0 as trained: a bounded state
+    if device != "CPU":
+      for p in nn.state.get_parameters(fused): p.replace(p.to(device)).realize()
+    lanes = emulated_lanes if emulate else contextlib.nullcontext
+    with prefill_gate(), lanes(): fused.prepare_nv_decode()
+    self.assertIsNotNone(fused.nv_decode_weights)
+    xs = (Tensor.randn(1, 64 + width, 64) * 0.25).realize()  # mixer-output scale: raw randn rounds qkv's fp16 rows coarsely in both graphs
+    v_toks, v_sp = UOp.variable("toks", 1, width), UOp.variable("start_pos", 0, 63)
+    for i, (pos, n) in enumerate(calls):
+      with self.subTest(call=i, start_pos=pos, toks=n):
+        outs = []
+        # the reference: HC_GDN_PREP=0 with the gate closed (generic glue + WY scan: the 32-lane fused scan does not run on CPU)
+        for block, ctx, dev in ((generic, Context(HC_GDN_PREP=0), "CPU"), (fused, contextlib.ExitStack(), device)):
+          x = xs[:, pos:pos+width].to(dev)[:, :v_toks.bind(n)]
+          block._init_state(x)
+          if block is fused: (ctx.enter_context(prefill_gate()), ctx.enter_context(lanes()))
+          with ctx: outs.append(block._attention(x, v_sp.bind(pos)).pad_to((1, width, 64)).numpy()[:, :n])
+        np.testing.assert_allclose(outs[1], outs[0], rtol=2e-3, atol=1e-3 * np.abs(outs[0]).max())
+        np.testing.assert_allclose(fused.conv_state.numpy(), generic.conv_state.numpy(), rtol=2e-3, atol=5e-4)  # fp16 qkv rows, a few ulps
+        # the same ~1e-3 relative gap as the dense GatedDeltaNetBlock's fused vs generic prefill on inputs like these (fp16 qkv rows)
+        np.testing.assert_allclose(fused.recurrent_state.numpy(), generic.recurrent_state.numpy(), rtol=2e-3, atol=5e-4)
+
+  def test_matches_generic_cpu(self): self._run("CPU", False, ((0, 8), (8, 8), (16, 3), (0, 5), (5, 8)), 8)
+  def test_matches_generic_emulator(self): self._run("PYTHON", True, ((5, 32), (37, 11)), 32)
+
+  def test_routing(self):
+    from test.unit.test_qwen4_decode_glue import _gdn_block
+    from test.unit.test_llm_nv_gdn_prep import prefill_gate
+    from tinygrad.uop.ops import KernelInfo
+    block = _gdn_block(0)
+    with prefill_gate(): block.prepare_nv_decode()
+    def names(**ctx) -> list[str]:
+      x = Tensor.randn(1, 8, 64).realize()[:, :UOp.variable("toks", 1, 8).bind(5)]
+      block._init_state(x)
+      with prefill_gate(), Context(**ctx):
+        return [u.src[0].arg.name for u in block._attention(x, 3).linear_with_vars()[0].src if isinstance(u.src[0].arg, KernelInfo)]
+    on, off = names(), names(HC_GDN_PREP=0)
+    for k in ("gdn_prep_nv", "gdn_conv_state_nv", "gdn_post_nv"): self.assertIn(k, on)
+    self.assertNotIn("gdn_prep_nv", off)
+
+  def test_post_sigmoid_renders_and_binds_every_parameter(self):
+    from test.unit.test_llm_nv_scan import _render_cuda
+    from tinygrad.llm.kernels.nv_gdn_prep import _gdn_post_kernel
+    from tinygrad.llm.kernels.amd import kernel_var
+    T, H, V = 128, 32, 128
+    tk, F = kernel_var(UOp.variable("toks", 1, T)), H*V
+    def ph(shape, dt, slot): return UOp.placeholder(shape, dt, slot=slot)
+    srcs = (ph((1, T, F), dtypes.float16, 0), ph((T, F // 32, 8), dtypes.uint32, 1), ph((T, F // 32), dtypes.float32, 2),
+            ph((T, F // 32), dtypes.float32, 3), ph((1, H, T, V), dtypes.float32, 4), ph((1, T, F), dtypes.float32, 5),
+            ph((V,), dtypes.float32, 6), tk)
+    sig, silu = (_gdn_post_kernel(*srcs, toks=tk, norm_eps=1e-6, sigmoid_gate=g) for g in (True, False))
+    self.assertEqual(_globals(sig), tuple(range(7)))
+    self.assertNotEqual(_render_cuda(sig), _render_cuda(silu))
 
 if __name__ == "__main__":
   unittest.main()

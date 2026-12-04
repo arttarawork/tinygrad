@@ -1589,7 +1589,7 @@ class GatedDeltaNetBlock(FFNBlock):
     conv_w, norm_w, dt_bias, ssm_a = cast(tuple[Tensor, Tensor, Tensor, Tensor], self.nv_decode_weights)
     core = nv_gdn_prefill(self.attn_qkv(x_pad), beta_alpha, self.conv_state, self.recurrent_state, conv_w, dt_bias, ssm_a, start_pos, T,
                           k_heads=self.num_k_heads, qk_eps=1e-6)
-    z, q, scale, sums = nv_gdn_post(core, self.attn_gate(x_pad), norm_w, T, self.ssm_norm.eps)
+    z, q, scale, sums = nv_gdn_post(core, self.attn_gate(x_pad), norm_w, T, self.ssm_norm.eps, sigmoid_gate=self.config.gdn_sigmoid_gate)
     register_fused_q8(z, B*T_pad, self.num_v_heads*self.head_v_dim, q, scale, sums)
     if isinstance(T, UOp): register_padded_toks(z, T)
     out = self.ssm_out(z)
@@ -1658,6 +1658,8 @@ def hc_combine(res:Tensor, y:Tensor, inject:Tensor) -> Tensor:
 # Linear fell to the generic matmul (r_toks_260_16_16_32, 2.25 ms per call on the card). 0 = the generic matmul
 NV_HC_PREFILL = ContextVar("NV_HC_PREFILL", 1)
 NV_HC_PREFILL_TILE = ContextVar("NV_HC_PREFILL_TILE", 16)  # tokens per warp of the down gemm (16/32/64; card knob, 2 n-tiles per warp)
+
+HC_GDN_PREP = ContextVar("HC_GDN_PREP", 1)  # Q4.5b: HCGatedDeltaNetBlock's prefill chunk on nv_gdn_prep's kernels; 0 = the generic glue
 
 class HCMixer:
   """build_hc_mix (qwen4exp.cpp:359-428): the hyper-connection mixer that replaces a layer norm. (B,T,hc*E) residual -> the block
@@ -1790,7 +1792,7 @@ class HCTransformerBlock(HCBlockMixin, TransformerBlock):
 
 class HCGatedDeltaNetBlock(HCBlockMixin, GatedDeltaNetBlock):
   """qwen4exp GDN block: the qwen35 GDN (sigmoid output gate: config.gdn_sigmoid_gate) on the hc residual. Q4.4c: the NV decode glue
-  (nv.py's gdn_decode, sigmoid gate) serves its decode steps; prefill keeps the generic glue (nv_gdn_prep's kernels apply silu(z))."""
+  (nv.py's gdn_decode, sigmoid gate) serves its decode steps; Q4.5b: nv_gdn_prep's kernels (gdn_post's sigmoid gate) its prefill chunks."""
   def __init__(self, config:TransformerConfig, ssm:SSMConfig):
     GatedDeltaNetBlock.__init__(self, config, ssm)
     self._hc_init(config)
@@ -1805,7 +1807,9 @@ class HCGatedDeltaNetBlock(HCBlockMixin, GatedDeltaNetBlock):
         lin.set_quantized(Tensor(u.src[0]), rows=(u.marg[0][0], u.marg[0][0] + u.marg[0][1]))
         lin.use_custom_quant = lin.ggml_type is not None
     GatedDeltaNetBlock.prepare_nv_decode(self)
-  def _nv_prefill_ok(self, device:str|tuple[str, ...]|None) -> bool: return False
+  def _nv_prefill_ok(self, device:str|tuple[str, ...]|None) -> bool:
+    # Q4.5b: nv_gdn_prep's prefill kernels (gdn_post with the sigmoid gate) when HC_GDN_PREP; 0 = the generic glue around the fused scan
+    return bool(HC_GDN_PREP.value) and GatedDeltaNetBlock._nv_prefill_ok(self, device)
 
 def ple_row_ids(cfg:PLEConfig, tokens:list[int], start:int, n:int, images:list[tuple[int, int]]|None=None) -> list[int]:
   """The table rows of positions start..start+n-1 of `tokens`, cfg.n_heads per position (llama.cpp qwen4exp.cpp:1311-1382). ctx[0] is the
