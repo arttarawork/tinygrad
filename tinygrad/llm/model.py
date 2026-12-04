@@ -1727,10 +1727,15 @@ class PLEModule:
     e[0, :n] = self.table.rows(ple_row_ids(self.cfg, tokens, start, n)).reshape(n, -1)
     return Tensor(e, device=device)
 
-  def __call__(self, res:Tensor, emb:Tensor, start_pos:int|UOp) -> Tensor:
+  spec_track: Tensor|None = None  # Q4.2: (S,B,H,C) -- a VERIFY run's conv history after each of its first T-1 tokens (GDN's spec_track)
+  def __call__(self, res:Tensor, emb:Tensor, start_pos:int|UOp, track:int=0) -> Tensor:
+    """track (Q4.2): speculative_generate's VERIFY (a concrete run of T > 1 tokens) also stores the history after each of its first T-1
+    tokens into spec_track[0..T-2] (track = the slot count), which a partial accept adopts (Transformer._adopt_step)."""
     B, T, C = res.shape
     hc, E, K, dil, H = self.hc, self.dim, self.cfg.conv_kernel, self.cfg.ngram, self.hist
     if not hasattr(self, "conv_state"): self.conv_state = Tensor.zeros(B, H, C, dtype=dtypes.float32, device=res.device).clone()
+    track = track if isinstance(T, int) and T > 1 else 0
+    if track and self.spec_track is None: self.spec_track = Tensor.empty(track, B, H, C, dtype=dtypes.float32, device=res.device)
     s = (hc_rms(self.key(emb), self.norm_key["weight"], hc, self.eps) * hc_rms(res, self.norm_query["weight"], hc, self.eps)).sum(-1) / math.sqrt(E)
     gate = (s.sign() * s.abs().maximum(1e-6).sqrt()).sigmoid()                                   # (B,T,hc)
     gated = (self.value(emb).unsqueeze(2) * gate.unsqueeze(-1)).reshape(B, T, C)
@@ -1744,9 +1749,11 @@ class PLEModule:
     win = win.after(win[:, :H].store(initial.where(0, self.conv_state).cast(win.dtype).uop))
     win = win.after(win[:, H:H+T].store(nconv.cast(win.dtype).uop))
     window = Tensor(win)
-    store = self.conv_state.uop.store(window[:, T:T+H].cast(self.conv_state.dtype).uop)
+    stores = [self.conv_state.uop.store(window[:, T:T+H].cast(self.conv_state.dtype).uop)]
+    # the history after token j is window[j+1:j+1+H] (one store per slot, as GatedDeltaNetBlock's)
+    if track: stores += [cast(Tensor, self.spec_track)[j].uop.store(window[:, j+1:j+1+H].cast(dtypes.float32).uop) for j in range(cast(int, T) - 1)]
     conv = functools.reduce(lambda a, b: a + b, (window[:, k*dil:k*dil+T_pad] * self.conv1d["weight"][:, k] for k in range(K)))
-    conv = Tensor(conv.contiguous().uop.after(store))
+    conv = Tensor(conv.contiguous().uop.after(*stores))
     if symbolic: conv = conv[:, :T]
     return res + gated + conv.silu()
 
@@ -2067,6 +2074,31 @@ class MTPHead:
     # on the card ~57k nodes per plain decode step after warmup(spec_k=3) (27.0 -> 34.6 ms/token)
     cast(Tensor, self.block(self._block_in(owner, hs, ts), pos)).realize()
 
+class Qwen4MTPHead(MTPHead):
+  """Q4.2: qwen4exp's MTP block (graph_mtp, llama.cpp src/models/qwen4exp.cpp:590-679). h is the trunk's hc-stream residual (B,T,hc*E)
+  BEFORE the final mixer; per stream r_s = eh_proj([enorm(embed(tok)) | hnorm_s(h_s)]) (hnorm: one gamma per stream) is the block's
+  residual; the block is an HCTransformerBlock (QSA + MoE, own mixers, own KV + indexer cache); logits = output(hc_head(block out)).
+  draft_step's x is the block's output residual (B,T,hc*E) -- the next draft step's h (t_h_nextn, :662-666; SPEC_CHAIN_H)."""
+  def __init__(self, config:TransformerConfig):
+    self.hc, self.eps = config.hc, config.norm_eps
+    self.enorm = nn.RMSNorm(config.dim, config.norm_eps)
+    self.hnorm = nn.RMSNorm(config.hc * config.dim, config.norm_eps)  # only its (hc*E,) gamma is used, per stream (hc_rms)
+    self.eh_proj = Linear(2 * config.dim, config.dim, bias=False)
+    self.block = HCTransformerBlock(config)
+    self.hc_head = HCMixer(config.dim, config.hc, config.hc_rank, config.norm_eps, inject=False)
+
+  def draft_step(self, owner:Transformer, h:Tensor, tok_ids:Tensor, start_pos:int|UOp) -> tuple[Tensor, Tensor]:
+    x = self.block(self._block_in(owner, h, tok_ids), start_pos)
+    head = owner.output if self.draft_output is None else self.draft_output
+    return head(self.hc_head(x)[0].to(owner.output.weight.device)), x
+
+  def _block_in(self, owner:Transformer, h:Tensor, tok_ids:Tensor) -> Tensor:
+    dev = self.block.device
+    e = self.enorm(self.local_embedding(owner)(tok_ids.to(dev)).float())                    # (B,T,E)
+    hn = hc_rms(h.to(dev).float(), cast(Tensor, self.hnorm.weight), self.hc, self.eps)      # (B,T,hc,E)
+    B, T, hc, E = hn.shape
+    return self.eh_proj(e.unsqueeze(2).expand(B, T, hc, E).cat(hn, dim=-1)).reshape(B, T, cast(int, hc) * cast(int, E))
+
 def spec_accept_tensor(draft_ids:Tensor, q_logits:Tensor, p_logits:Tensor, temperature:float|Tensor, u_accept:Tensor, u_sample:Tensor,
                        min_p:float=0.0) -> tuple[Tensor, Tensor]:
   """Leviathan et al. ("Fast Inference from Transformers via Speculative Decoding", 2023) speculative-sampling accept/resample
@@ -2174,7 +2206,7 @@ def _qwen4_state_dict(sd:dict[str, Tensor], ssm:SSMConfig, ssm_layers:tuple[bool
   """Q4.1a: qwen4exp GGUF names -> this model's attribute paths, in place: the merged GDN projections split into qwen35's four
   (attn_qkv_gate rows = [q | k | v | z], ssm_beta_alpha rows = [beta | alpha]; qwen4exp.cpp:281-287, :1120-1135), the hc mixers
   (hc_{attn,ffn}_{norm,down_inject,up} -> hc_{attn,ffn}.{norm,down,up}, output_hc_* -> output_norm.*) and blk.{ple_layer}.ple_* -> ple.*.
-  blk.{num_blocks}.* (the MTP block) stays unreferenced."""
+  blk.{num_blocks}.* (the MTP block) gets the same renames; _rename_mtp_keys moves it onto Qwen4MTPHead under MTP=1."""
   conv_channels = ssm.inner_size + 2 * ssm.group_count * ssm.state_size
   for i, is_ssm in enumerate(ssm_layers):
     if is_ssm and (w := sd.pop(f"blk.{i}.attn_qkv_gate.weight", None)) is not None:
@@ -2183,6 +2215,7 @@ def _qwen4_state_dict(sd:dict[str, Tensor], ssm:SSMConfig, ssm_layers:tuple[bool
       sd[f"blk.{i}.ssm_beta.weight"], sd[f"blk.{i}.ssm_alpha.weight"] = w[:ssm.time_step_rank], w[ssm.time_step_rank:]
   ren = {f"hc_{s}_{a}.": f"hc_{s}.{b}." for s in ("attn", "ffn") for a, b in (("norm", "norm"), ("down_inject", "down"), ("up", "up"))}
   ren |= {f"output_hc_{a}.": f"output_norm.{a}." for a in ("norm", "down", "up")}
+  ren |= {f"nextn.hc_head_{a}.": f"nextn.hc_head.{a}." for a in ("norm", "down", "up")}  # Q4.2: the MTP head's own final mixer
   if ple_layer is not None:
     ren |= {f"blk.{ple_layer}.ple_{a}.": f"ple.{a}." for a in ("key", "value", "norm_key", "norm_query", "norm_conv", "conv1d")}
   for k in list(sd):
@@ -2314,7 +2347,7 @@ class Transformer:
       xin, r = x.to(block.device), rope.to(block.device) if isinstance(rope, Tensor) else rope
       if self.ple is not None and i == self.ple.cfg.layer:  # Q4.1a: ple_e = generate()'s host lookup, (1, chunk max, n_heads*head_dim)
         assert ple_e is not None, "a PLE model's forward needs ple_e (Transformer.generate makes it)"
-        xin = self.ple(xin, ple_e.to(block.device)[:, :tokens.shape[1]], start_pos)
+        xin = self.ple(xin, ple_e.to(block.device)[:, :tokens.shape[1]], start_pos, slots if track else 0)
       x = cast(Tensor, block(xin, start_pos, r, slots) if track and isinstance(block, GatedDeltaNetBlock) else block(xin, start_pos, r))
     if spec:
       # T4.64: speculative_generate's verify/prefill-tail path needs (a) the model's per-position output (to
@@ -2599,14 +2632,13 @@ class Transformer:
     # (parse_tp_spec is cheap/pure) rather than threading Transformer's own already-parsed tp back out --
     # `model` doesn't otherwise expose it, and adding a getter just for this one internal call isn't worth it.
     if device_map is not None and (tp := parse_tp_spec(device_map)) is not None: _split_tp_keys(state_dict, tp, config.num_blocks)
-    if MTP.value and arch == 'qwen4exp': print("warning: MTP is not implemented for qwen4exp yet (Q4.2), loading without the draft head")
-    if MTP.value and kv.get(f'{arch}.nextn_predict_layers', 0) > 0 and arch != 'qwen4exp':
+    if MTP.value and kv.get(f'{arch}.nextn_predict_layers', 0) > 0:
       # mirror Transformer.__init__'s own full-attention block config (MTP/nextn is architecturally always a
       # plain attention block -- DeepSeek-MTP semantics -- positioned after every real block: never one of
       # leading_dense_blocks, never sliding (gpt-oss, the only sliding_layers arch, has no MTP block)
       mtp_cfg = replace(config, qk_norm=config.head_dim) if config.ssm else config
       block_cls = MLATransformerBlock if config.kv_lora_rank > 0 else TransformerBlock
-      model.mtp_head = MTPHead(mtp_cfg, block_cls)
+      model.mtp_head = Qwen4MTPHead(mtp_cfg) if config.hc else MTPHead(mtp_cfg, block_cls)  # Q4.2: qwen4exp's hc-stream head
       last_dev = model.blk[-1].device  # gguf.py's device-map clamp already stages blk.{num_blocks}.* here too
       for p in nn.state.get_parameters(model.mtp_head): p.to_(last_dev)
       _rename_mtp_keys(state_dict, config.num_blocks)
@@ -2683,12 +2715,13 @@ class Transformer:
       # isn't reached by the runs above -- drive every width directly, twice. spec_k is the server's SPEC_TOKENS (cli.py), clamped.
       v_sp = UOp.variable("start_pos", 0, self.max_context - 1)
       for w in range(1, spec_k + 2):
-        for _ in range(2): self(Tensor([[0] * w], dtype="int32", device=self.blk[0].device), v_sp.bind(1), None, spec=True)
+        ple_e = None if self.ple is None else self.ple.embed([0] * (w + 1), 1, w, w, self.blk[self.ple.cfg.layer].device)  # Q4.2
+        for _ in range(2): self(Tensor([[0] * w], dtype="int32", device=self.blk[0].device), v_sp.bind(1), None, spec=True, ple_e=ple_e)
       # T4.132: the partial-accept adopt family (spec_track slot -> live GDN state; the VERIFY drives above made spec_track)
       if self.has_recurrent_block:
         for _ in range(2): self._spec_replay(("adopt",), self._adopt_step, UOp.variable("spec_m", 0, GDN_DECODE_TOKENS - 2).bind(0))
       # T4.152 / AG.11a: warm tier-1 lookup iterations for every width 1..spec_k and both temperatures, capturing ("accept_lookup", kk+1)
-      if SPEC_LOOKUP.value:
+      if SPEC_LOOKUP.value and not self.hc:  # Q4.2: speculative_generate never takes the lookup paths on hc-stream models
         with Context(SPEC_LOOKUP_W=1, SPEC_LOOKUP_WMAX=0):
           for temperature in (0.0, 1.0):
             for kk in range(1, spec_k + 1):
@@ -2699,7 +2732,7 @@ class Transformer:
       # (and Wmax when SPEC_LOOKUP_WMAX > W), under SPEC_LOOKUP_CONFIRM=0: a full accept, a partial one redone through VERIFY and one
       # redone through the prefill family, per temperature, each run twice, then an MTP iteration. The drafts are the model's own
       # greedy continuation (a patched _lookup_source), so the greedy runs really accept ww-1 / 1 / spec_k+1 drafts.
-      if SPEC_LOOKUP.value and (W := min(SPEC_LOOKUP_W.value or self._spec_chunk(None), self._spec_chunk(None))) >= 2:
+      if SPEC_LOOKUP.value and not self.hc and (W := min(SPEC_LOOKUP_W.value or self._spec_chunk(None), self._spec_chunk(None))) >= 2:
         chunk_w = self._spec_chunk(None)
         Wmax = min(SPEC_LOOKUP_WMAX.value, chunk_w) if SPEC_LOOKUP_WMAX.value > W else W
         widths = [W] if Wmax == W else [W, Wmax]
@@ -3193,6 +3226,7 @@ class Transformer:
     if self.spec_slots:
       for b in self.blk:
         if isinstance(b, GatedDeltaNetBlock): b.spec_track = None
+      if self.ple is not None: self.ple.spec_track = None
       for key in [key for key in self.jit if key[3] and isinstance(key[2], int) and key[2] < 0]: del self.jit[key]
       self.spec_jit.pop(("adopt",), None)
       self.spec_jit.pop(("lookup_ckpt",), None)  # T4.152: its slot 0 too
@@ -3200,9 +3234,10 @@ class Transformer:
 
   def _adopt_step(self, m:UOp) -> None:
     """T4.132: a partial accept's GDN state -- every GDN block's live conv/recurrent state <- slot m of its spec_track (the state VERIFY
-    left after token m). One graph for every m (a bound Variable)."""
+    left after token m). One graph for every m (a bound Variable). Q4.2: and the PLE conv history <- slot m of its spec_track."""
+    ple = [self.ple.conv_state.assign(self.ple.spec_track[m])] if self.ple is not None and self.ple.spec_track is not None else []
     Tensor.realize(*(x for b in self.blk if isinstance(b, GatedDeltaNetBlock) and b.spec_track is not None
-                     for x in (b.conv_state.assign(b.spec_track[0][m]), b.recurrent_state.assign(b.spec_track[1][m]))))
+                     for x in (b.conv_state.assign(b.spec_track[0][m]), b.recurrent_state.assign(b.spec_track[1][m]))), *ple)
 
   def _lookup_ckpt_step(self) -> None:
     """T4.152: a wide iteration's GDN CHECKPOINT (T4.66d's) into spec_track slot 0 -- free between iterations (VERIFY writes the slots
@@ -3382,12 +3417,20 @@ class Transformer:
     if start_pos == 0: self._rope_delta = 0
     tok_last: Tensor|None = None
     h_last: Tensor|None = None
+    # Q4.2: qwen4exp's n-gram rows are a host lookup of each position's token and its two predecessors (generate()'s ple_e)
+    ple_dev = None if self.ple is None else self.blk[self.ple.cfg.layer].device
+    def ple_rows(seq:list[int], sp:int, n:int, width:int) -> Tensor|None:
+      return None if self.ple is None else self.ple.embed(seq, sp, n, width, ple_dev)
+    if self.hc and start_pos == 0:
+      # Q4.2: llama.cpp's MTP context also holds cell 0 = (token 0, h = 0: pending_h starts zeroed, common/speculative.cpp ~2036/2160),
+      # and QSA pools count it (rank 0); the qwen35 path leaves slot 0 unwritten
+      self.mtp_head.prefill(self, Tensor.zeros(1, 1, self.hc * self.token_embd.weight.shape[1]), tokens[:1], 0, v_mtp_toks, v_mtp_pos)
     while start_pos < prompt_len:
       n_toks = min(chunk_size, prompt_len - start_pos)
       use_short = v_toks_s is not None and 2 <= n_toks <= short_chunk
       c_use, vt = (short_chunk, cast(UOp, v_toks_s)) if use_short else (chunk_size, v_toks)
       sp, nt = v_start_pos.bind(start_pos), vt.bind(n_toks)
-      tok_pf, hidden = cast(tuple[Tensor, Tensor], self(t[:, sp:sp + nt], sp, temp_pf))
+      tok_pf, hidden = cast(tuple[Tensor, Tensor], self(t[:, sp:sp + nt], sp, temp_pf, ple_e=ple_rows(tokens, start_pos, n_toks, c_use)))
       if start_pos + n_toks >= prompt_len:
         # T4.66h: index the last REAL position with the host-known `n_toks` (positive slice), never `-1:` -- a replayed family's
         # frozen output reports its capture call's width (TestWarmupAnchorShift). fresh_copy: a jit input of its own.
@@ -3433,7 +3476,9 @@ class Transformer:
     fviews: Sequence[LookupView] = ()
     if SPEC_LOOKUP.value and SPEC_LOOKUP_SHADOW.value and lookup_views is not None:
       pviews, fviews = lookup_views() if callable(lookup_views) else lookup_views
-    lk = LookupIndex(SPEC_LOOKUP_NGRAM.value, prompt_len=prompt_len, priority_views=pviews, fallback_views=fviews) if SPEC_LOOKUP.value else None
+    # Q4.2: off on hc-stream (qwen4exp) models -- the wide tier's head and REDO, and the PLE rows of its VERIFY/prefill calls, are not wired
+    lk = LookupIndex(SPEC_LOOKUP_NGRAM.value, prompt_len=prompt_len, priority_views=pviews, fallback_views=fviews) \
+      if SPEC_LOOKUP.value and not self.hc else None
     lk_backoff_until, lk_last_zero = 0, -1
     lk_banned: dict[int, int] = {}
     lk_bufs: dict[tuple[int, str], Tensor] = {}
@@ -3548,8 +3593,10 @@ class Transformer:
         # GDN blocks also store their state after each token (spec_track; on the card from inside the gdn_decode
         # kernels) and a partial accept adopts the right one below. VERIFY is the width-n family (concrete, its own jit
         # key -- see Transformer.__call__).
+        # Q4.2: a PLE model's VERIFY needs the n-gram rows of the drafted ids -- the host reads them first (a second sync per iteration)
+        ple_e = None if self.ple is None else ple_rows(tokens + cast(list[list[int]], chunk.tolist())[0][1:], start_pos, n, n)
         if trace_on: verify_t0 = time.perf_counter()
-        verify_logits, verify_h = cast(tuple[Tensor, Tensor], self(buf, v_start_pos.bind(start_pos), None, spec=True))  # (1,n,vocab), (1,n,D)
+        verify_logits, verify_h = cast(tuple[Tensor, Tensor], self(buf, v_start_pos.bind(start_pos), None, spec=True, ple_e=ple_e))  # (1,n,V) (1,n,D)
         if trace_on: verify_dispatch_ms = (time.perf_counter() - verify_t0) * 1000
 
         # (c) ACCEPT, on device (T4.132): how many of the k_eff drafts hold up (m, 0..k_eff) and the one extra token

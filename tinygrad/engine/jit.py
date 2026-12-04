@@ -39,14 +39,18 @@ def prune_linear(linear:UOp, needed:set[UOp]) -> tuple[UOp, UOp]:
   # counter, the draw reads the counter and the seed): upstream pruned both and every replay reused the capture's random numbers -- the
   # LLM prefill family's sampled first token. They count as changing from the start, so the advance, the draw and everything reading it
   # replay; the counter's first-use init (a copy that only writes it) stays one-time.
+  # Q4.2: a kernel that reads a bound Variable (an ALU PARAM: start_pos, a symbolic chunk width) changes per call too, although it may
+  # touch no input: qwen4exp's QSA selection builds (T, 1) search bounds and visibility rows from start_pos/toks and the constant position
+  # buffer alone -- run once at a 3-token capture, every later 4-token chunk read a stale 4th row (wrong pools in the sparse regime).
   rng = {b for t in Tensor._device_rng_counters.values() for b in _collect_bufs(t.uop.base)}
   rw = [_kernel_rw(si) for si in linear.src]
   touches = [{b for src in si.src[1:] for b in _collect_bufs(src)} for si in linear.src]
   keep, changing = [False] * len(linear.src), set(needed) | rng
+  varying = [any(u.op is Ops.PARAM and u.arg.addrspace is AddrSpace.ALU for u in si.src[0].toposort()) for si in linear.src]
   while True:
     grew = False
     for i, ((reads, writes), bufs) in enumerate(zip(rw, touches)):
-      if keep[i] or (bufs.isdisjoint(needed) and reads.isdisjoint(changing)): continue
+      if keep[i] or (bufs.isdisjoint(needed) and reads.isdisjoint(changing) and not varying[i]): continue
       keep[i], grew = True, True
       changing |= writes
     if not grew: break

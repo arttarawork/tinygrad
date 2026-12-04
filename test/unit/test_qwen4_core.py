@@ -8,7 +8,7 @@ os.environ["KV_F32"] = "1"
 import numpy as np
 import gguf
 from tinygrad import Tensor, UOp, Context, dtypes
-from tinygrad.llm.model import Transformer, HCGatedDeltaNetBlock, HCTransformerBlock, PLETable, ple_row_ids, hc_combine
+from tinygrad.llm.model import Transformer, Qwen4MTPHead, HCGatedDeltaNetBlock, HCTransformerBlock, PLETable, ple_row_ids, hc_combine
 from tinygrad.llm.gguf import ggml_data_to_tensor
 from tinygrad.llm.cli import SimpleTokenizer
 
@@ -201,8 +201,9 @@ class TestQwen4Core(unittest.TestCase):
   def load(self) -> Transformer: return Transformer.from_gguf(self.path, MAX_CTX)[0]
 
   def test_load(self):
-    with Context(MTP=1): model = self.load()  # the MTP block's tensors are left unused, no crash
-    self.assertIsNone(model.mtp_head)
+    with Context(MTP=1): model = self.load()  # Q4.2: the MTP block loads (test_qwen4_mtp.py)
+    self.assertIsInstance(model.mtp_head, Qwen4MTPHead)
+    self.assertIsNone(self.load().mtp_head)
     self.assertEqual(len(model.blk), TRUNK)
     self.assertEqual([type(b) for b in model.blk[:4]], [HCGatedDeltaNetBlock] * 3 + [HCTransformerBlock])
     self.assertTrue(model.blk[0].config.gdn_sigmoid_gate and model.blk[0].config.hc == HC)
