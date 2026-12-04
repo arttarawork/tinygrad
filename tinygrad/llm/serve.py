@@ -145,9 +145,10 @@ def _make_lookup_views(messages:list[dict]|None, tok:SimpleTokenizer, cache:_Sha
 
 def spec_k_for(server, prompt_len:int) -> int: return SPEC_TOKENS_SHORT if SPEC_TOKENS_SHORT and prompt_len < SPEC_SHORT_CONTEXT else server.spec_k
 def _spec_gen(model:Transformer, server:LLMServer, ids:list[int], temperature:float,
-              lookup_views:typing.Callable[[], tuple[list[IndexedView], list[IndexedView]]]|None=None):
+              lookup_views:typing.Callable[[], tuple[list[IndexedView], list[IndexedView]]]|None=None, top_k:int=0, top_p:float=1.0):
   k_init = spec_k_for(server, len(ids))
   kw: dict[str, typing.Any] = {"lookup_views": lookup_views} if lookup_views is not None else {}
+  if top_k > 0 or top_p < 1: kw.update(top_k=top_k, top_p=top_p)  # Q4.3b
   if SPEC_ADAPTIVE_K.value:
     return model.speculative_generate(ids, k=max(server.spec_k, SPEC_TOKENS_SHORT), temperature=temperature, k_init=k_init, **kw)
   return model.speculative_generate(ids, k=k_init, temperature=temperature, **kw)
@@ -395,11 +396,20 @@ DEFAULT_TEMPERATURE = getenv("DEFAULT_TEMPERATURE", 0.0)
 # meaning DEFAULT_TEMPERATURE, same as before T4.92. An explicit request temperature always wins, in either mode.
 DEFAULT_TEMPERATURE_THINK = getenv("DEFAULT_TEMPERATURE_THINK", DEFAULT_TEMPERATURE)
 # Q4.3a: Qwen4's generation_config / model card: thinking 1.0 (top_p 0.95), off 0.7 (top_p 0.8), top_k 20 in both -- for that arch these
-# replace the env defaults above. ponytail: top_p/top_k are not implemented by generate() (temperature + MIN_P only).
+# replace the env defaults above.
 QWEN4_TEMPERATURE = {True: 1.0, False: 0.7}
 def request_temperature(body:dict, thinking:bool, qwen4:bool=False) -> float:
   default = QWEN4_TEMPERATURE[thinking] if qwen4 else DEFAULT_TEMPERATURE_THINK if thinking else DEFAULT_TEMPERATURE
   return float(body.get("temperature", default))
+
+# Q4.3b: top_k / top_p (OpenAI / llama.cpp request names; llama.cpp's semantics, model.sample_filter_mask). DEFAULT_TOP_K / DEFAULT_TOP_P
+# (env; unset = 0 / 1.0 = off, today's sampler) are what an omitted field means; on qwen4exp the model card's values replace them. They
+# need model.sample_filter (on for qwen4exp, SAMPLE_FILTER=1 or either env default set elsewhere); without it run_model drops them.
+DEFAULT_TOP_K, DEFAULT_TOP_P = getenv("DEFAULT_TOP_K", 0), getenv("DEFAULT_TOP_P", 1.0)
+QWEN4_TOP = {True: (20, 0.95), False: (20, 0.8)}
+def request_top(body:dict, thinking:bool, qwen4:bool=False) -> tuple[int, float]:
+  dk, dp = QWEN4_TOP[thinking] if qwen4 else (DEFAULT_TOP_K, DEFAULT_TOP_P)
+  return int(body["top_k"] if body.get("top_k") is not None else dk), float(body["top_p"] if body.get("top_p") is not None else dp)
 
 # T4.92: Qwen's model card also recommends presence_penalty=1.5 in non-thinking mode ("to reduce endless repetitions"; thinking
 # mode wants 0 -- penalizing reused reasoning vocabulary mid-thought would fight the model's own working-through-it style).
@@ -634,7 +644,7 @@ class Handler(HTTPRequestHandler):
   def run_model(self, ids:list[int], model_name:str, include_usage=False, max_tokens:int|None=None, temperature:float=0.0,
                 reasoning:bool=False, record:tuple[str, list[int], int]|None=None, vision:VisionInput|None=None, think_budget:int=0,
                 presence_penalty:float=0.0, messages:list[dict]|None=None,
-                render:typing.Callable[[list[dict], bool], str]|None=None, tools:list[dict]|None=None):
+                render:typing.Callable[[list[dict], bool], str]|None=None, tools:list[dict]|None=None, top_k:int=0, top_p:float=1.0):
     # AG.7: never read/restore live caches while a prior turn's deferred KV[0:pos] copy is still pending
     if getattr(self.server, "_pending_snapshot", None) is not None: self.server.commit_pending_snapshot()
     model, tok = self.server.model, self.server.tok
@@ -679,7 +689,10 @@ class Handler(HTTPRequestHandler):
     # T5.4: " img:{images}/{visual tokens}" after the in: field, only when this request actually carries images.
     img_field = f" img:{len(vision.spans)}/{sum(n for _, n, _ in vision.spans)}" if vision is not None and vision.spans else ""
     prefix_field = f" prefix:{prefix_len}" if prefix_len else ""
-    stderr_log(f"in:{colored(f'{cache_start_pos:5d}', 'green')} +{len(ids)-cache_start_pos:5d}{img_field}{prefix_field}  "
+    # Q4.3b: greedy and image requests ignore the filter; a process without model.sample_filter cannot apply it
+    if temperature <= 0 or vision is not None or not getattr(model, "sample_filter", False): top_k, top_p = 0, 1.0
+    top_field = f" top:{top_k}/{top_p:g}" if top_k > 0 or top_p < 1 else ""
+    stderr_log(f"in:{colored(f'{cache_start_pos:5d}', 'green')} +{len(ids)-cache_start_pos:5d}{img_field}{prefix_field}{top_field}  "
                f"{colored('--', 'BLACK')}  ")
     tmpl = {"id":f"chatcmpl-{uuid.uuid4().hex[:24]}", "object":"chat.completion.chunk", "created":int(time.time()), "model":model_name}
     def chunk(d:dict): return {"choices": [{"index":0, "delta":d, "finish_reason":None}], **tmpl}
@@ -715,8 +728,10 @@ class Handler(HTTPRequestHandler):
     # prompt for the rest of this function; cli.py's generate() callers still rely on the mutation and are untouched.
     shadow_cache = sc if isinstance(sc := getattr(self.server, "_shadow_cache", None), _ShadowViewCache) else None
     lookup_views = _make_lookup_views(messages, tok, shadow_cache) if use_spec else None
-    gen = _spec_gen(model, self.server, list(ids), temperature, lookup_views=lookup_views) if use_spec \
-      else model.generate(list(ids), temperature=0.0 if vision is not None else temperature, vision=vision, presence_penalty=presence_penalty)
+    top = {"top_k": top_k, "top_p": top_p} if top_k > 0 or top_p < 1 else {}
+    gen = _spec_gen(model, self.server, list(ids), temperature, lookup_views=lookup_views, **top) if use_spec \
+      else model.generate(list(ids), temperature=0.0 if vision is not None else temperature, vision=vision, presence_penalty=presence_penalty,
+                          **top)
       # T5.5: image requests are greedy -- only the greedy vision jit family is warmed (each extra prefill family costs
       # ~0.78 GB on the 3090, see model.VISION_CHUNK)
     try:
@@ -735,8 +750,9 @@ class Handler(HTTPRequestHandler):
             yield chunk({field:delta})
         # T4.92: presence_penalty carries over -- generate() resets its own mask per call, so without this an active
         # penalty would silently vanish for the rest of the response after a loop-breaker/think-budget injection.
-        gen = _spec_gen(model, self.server, ids + out, temperature, lookup_views=lookup_views) if use_spec else \
-          model.generate(ids + out, temperature=0.0 if vision is not None else temperature, vision=vision, presence_penalty=presence_penalty)
+        gen = _spec_gen(model, self.server, ids + out, temperature, lookup_views=lookup_views, **top) if use_spec else \
+          model.generate(ids + out, temperature=0.0 if vision is not None else temperature, vision=vision, presence_penalty=presence_penalty,
+                         **top)
         it = iter(gen)
       loops, nudges = (LoopDetector(LOOP_REPEATS) if LOOP_REPEATS else None), 0
       pending: str|None = None  # T4.132: a triggered injection (loop nudge / think close) waiting for a consistent state
@@ -873,12 +889,13 @@ class Handler(HTTPRequestHandler):
     max_tokens = body.get("max_completion_tokens") or body.get("max_tokens")
     thinking = rendered.rstrip().endswith("<think>")
     qwen4 = getattr(self.server, "qwen4", False)
+    top_k, top_p = request_top(body, thinking, qwen4)
     return self.run_model(ids, body["model"], not body.get("stream") or body.get("stream_options",{}).get("include_usage", False),
                           max_tokens=max_tokens, temperature=request_temperature(body, thinking, qwen4),
                           reasoning=thinking, record=record, vision=vision_input,
                           think_budget=thinking_budget(body, QWEN4_EFFORT_LEVELS if qwen4 else EFFORT_LEVELS),
                           presence_penalty=request_presence_penalty(body, thinking), messages=body["messages"], render=render,
-                          tools=body.get("tools"))
+                          tools=body.get("tools"), top_k=top_k, top_p=top_p)
 
   def do_POST(self):
     request_st = time.perf_counter()

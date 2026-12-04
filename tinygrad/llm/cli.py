@@ -149,7 +149,7 @@ class FallbackTemplate:
       out += self.end_turn()
     return out + self.role("assistant") if add_generation_prompt else out
 
-from tinygrad.llm.serve import LLMServer, STATE_CACHE_MB, SPEC_TOKENS, SPEC_TOKENS_SHORT
+from tinygrad.llm.serve import LLMServer, STATE_CACHE_MB, SPEC_TOKENS, SPEC_TOKENS_SHORT, DEFAULT_TOP_K, DEFAULT_TOP_P
 
 def chat_template(ct:str, tok:SimpleTokenizer) -> jinja2.Template:
   import jinja2
@@ -206,6 +206,8 @@ def main():
     try: template = chat_template(ct, tok)
     except ImportError: print("warning: jinja2 is not installed, the model's chat template is disabled")
 
+  # Q4.3b: env top_k / top_p defaults need the packed temperature input in every family, before warmup captures them
+  if DEFAULT_TOP_K > 0 or DEFAULT_TOP_P < 1: model.sample_filter = True
   # warmup the JIT
   if args.warmup or args.serve:
     with Context(DEBUG=max(DEBUG.value, 1)):  # T4.132/T4.143: capture every k's VERIFY widths
