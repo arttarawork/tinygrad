@@ -337,6 +337,36 @@ class TestQwen4Core(unittest.TestCase):
         warm = [x for _, x in zip(range(4), model.generate(p + q))]
         self.assertEqual(warm, cold)
 
+  def test_snapshot_restores_qsa_indexer(self):
+    """Q4.3a: the indexer rows ride in the snapshot. Sparse regime (top_k 16: > 19 cells drop pools) -- there the selection reads them;
+    a clobbered, unrestored indexer changes the tokens. Both snapshot paths, and the size estimate counts them per token."""
+    from tinygrad.llm.model import snapshot_nbytes, snapshot_nbytes_for
+    model = self.load()
+    rng = np.random.default_rng(8)
+    p, q, other = rng.integers(0, VOCAB, 26).tolist(), rng.integers(0, VOCAB, 6).tolist(), rng.integers(0, VOCAB, 40).tolist()
+    with Context(GDN_CHUNK=4):
+      cold = [x for _, x in zip(range(6), self.load().generate(p + q))]
+      for deferred in (False, True):
+        model.prefill_only(p)
+        snap = model.finish_snapshot(model.snapshot_gdn()) if deferred else model.snapshot_state()
+        self.assertEqual(snap["blocks"][3]["idx_k_raw"].shape[0], len(p) + 3)
+        self.assertEqual(snap["blocks"][3]["idx_k_pool"].shape[0], len(p))
+        self.assertAlmostEqual(snapshot_nbytes_for(snap, len(p)) / snapshot_nbytes(snap), 1.0, delta=0.01)
+        list(zip(range(3), model.generate(other)))  # clobber every state, the indexer rows included
+        model.restore_state(snap)
+        self.assertEqual([x for _, x in zip(range(6), model.generate(p + q))], cold)
+
+  def test_ple_image_positions(self):
+    """Q4.3a: image positions hash as image_token_id, as the token and as a predecessor"""
+    model = self.load()
+    assert model.ple is not None
+    cfg = model.ple.cfg
+    self.assertEqual(cfg.image_token_id, IMG)
+    toks = [3, 9, 40, 41, 42, 12, 13]
+    sub = [3, 9, IMG, IMG, IMG, 12, 13]
+    self.assertEqual(ple_row_ids(cfg, toks, 0, 7, [(2, 3)]), ple_row_ids(cfg, sub, 0, 7))
+    self.assertNotEqual(ple_row_ids(cfg, toks, 5, 2, [(2, 3)]), ple_row_ids(cfg, toks, 5, 2))
+
 class TestQwen4Tokenizer(unittest.TestCase):
   def test_ignore_merges(self):
     # "abc" is a vocab entry with no merge path to it (no "ab"/"bc"): ignore_merges emits it whole; "ab" is not an entry -> bytes
