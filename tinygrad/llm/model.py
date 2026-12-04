@@ -21,7 +21,7 @@ from tinygrad.llm.kernels.nv_gdn_prep import gdn_prefill as nv_gdn_prefill, gdn_
 from tinygrad.llm.kernels.nv_attn_prep import NV_ATTN_PREP, attn_prep, attn_prep_geometry_ok
 from tinygrad.llm.kernels.nv_hc import NV_HC_MIX, hc_mix_geometry_ok, hc_norm_q8, hc_lo_q8, hc_mix_q8
 from tinygrad.llm.kernels.nv_sample import nv_sample, nv_sample_ok
-from tinygrad.llm.kernels.nv_gemm import nv_wmma_linear
+from tinygrad.llm.kernels.nv_gemm import nv_wmma_linear, nv_wmma_f16, f16_weight
 from tinygrad.llm.gguf import gguf_load, ggml_data_to_tensor
 from tinygrad.llm.qsa import QSAIndexer
 from tinygrad.uop.ops import resolve, Ops
@@ -1877,6 +1877,9 @@ class PLEModule:
     e[0, :n] = self.table.rows(ple_row_ids(self.cfg, tokens, start, n, images)).reshape(n, -1)
     return Tensor(e, device=device)
 
+  nv_key_w: Tensor|None = None  # Q4.5b: key's fp16 copy for the prefill WMMA gemm (prepare_nv; 2048 -> 8192 is past the f16 gemv's 2048 rows)
+  def prepare_nv(self) -> None: self.nv_key_w = f16_weight(self.key.weight)
+
   spec_track: Tensor|None = None  # Q4.2: (S,B,H,C) -- a VERIFY run's conv history after each of its first T-1 tokens (GDN's spec_track)
   def __call__(self, res:Tensor, emb:Tensor, start_pos:int|UOp, track:int=0) -> Tensor:
     """track (Q4.2): speculative_generate's VERIFY (a concrete run of T > 1 tokens) also stores the history after each of its first T-1
@@ -1886,7 +1889,8 @@ class PLEModule:
     if not hasattr(self, "conv_state"): self.conv_state = Tensor.zeros(B, H, C, dtype=dtypes.float32, device=res.device).clone()
     track = track if isinstance(T, int) and T > 1 else 0
     if track and self.spec_track is None: self.spec_track = Tensor.empty(track, B, H, C, dtype=dtypes.float32, device=res.device)
-    s = (hc_rms(self.key(emb), self.norm_key["weight"], hc, self.eps) * hc_rms(res, self.norm_query["weight"], hc, self.eps)).sum(-1) / math.sqrt(E)
+    key = k if (k := nv_wmma_f16(self.nv_key_w, emb)) is not None else self.key(emb)
+    s = (hc_rms(key, self.norm_key["weight"], hc, self.eps) * hc_rms(res, self.norm_query["weight"], hc, self.eps)).sum(-1) / math.sqrt(E)
     gate = (s.sign() * s.abs().maximum(1e-6).sqrt()).sigmoid()                                   # (B,T,hc)
     gated = (self.value(emb).unsqueeze(2) * gate.unsqueeze(-1)).reshape(B, T, C)
     nconv = hc_rms(gated, self.norm_conv["weight"], hc, self.eps).reshape(B, T, C)
@@ -2889,6 +2893,10 @@ class Transformer:
       if config.hc and hasattr(blk, "ffn_gate_exps"):  # Q4.4c: qwen4exp's routed experts on the NV gemv (FFNBlock._nv_experts)
         for ew in (blk.ffn_gate_exps, blk.ffn_up_exps, blk.ffn_down_exps): ew.prepare_nv()
     if model.mtp_head is not None: model.mtp_head.block.prepare_nv_norms()
+    # Q4.5b: fp16 copies of qwen4exp's BF16 prefill projections (PLE key, the QSA indexers' q/k) for the WMMA gemm, on the card only
+    if model.ple is not None and nv_quant_supported(model.ple.key.weight.device): model.ple.prepare_nv()
+    for blk in (*model.blk, *([model.mtp_head.block] if model.mtp_head is not None else [])):
+      if hasattr(blk, "indexer") and nv_quant_supported(blk.indexer.q_proj.weight.device): blk.indexer.prepare_nv()
     for m in (model.output_norm, getattr(model.mtp_head, "hc_head", None)):  # Q4.4c: the final mixers (HCMixer.prepare_nv)
       if isinstance(m, HCMixer): m.prepare_nv()
     if isinstance(model.output_norm, nn.RMSNorm) and model.output_norm.weight is not None and nv_quant_supported(model.output_norm.weight.device):

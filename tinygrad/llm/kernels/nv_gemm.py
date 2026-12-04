@@ -391,6 +391,14 @@ WMMA_FORMATS: dict[int, tuple[Callable, int, str]] = {
   Q3_K: (_q3_k_dequant4, 256, "linear_q3_k_wmma_nv"), IQ3_XXS: (_iq3_xxs_dequant4, 256, "linear_iq3_xxs_wmma_nv"),
   IQ3_S: (_iq3_s_dequant4, 256, "linear_iq3_s_wmma_nv")}
 
+# Q4.5b: a dense fp16 weight (out, in) row-major, prepared once at load (nv_wmma_f16): no decode, the 4 halves the fragment wants
+F16_DENSE = -1  # not a ggml type: _wmma_kernel's key for this "format"
+NV_DENSE_PREFILL = ContextVar("NV_DENSE_PREFILL", 1)  # 0 = those projections' generic BF16 matmul at prefill (read in nv_wmma_f16)
+def f16_weight(w:Tensor) -> Tensor: return w.cast(dtypes.float16).contiguous().realize()  # nv_wmma_f16's prepared weight
+def _f16_dense4(raw:UOp, output_row:UOp, group_count:int, group:UOp, kk:UOp):
+  base = (output_row * group_count + group) * Q8_GROUP_SIZE + kk
+  return tuple(raw[base + o] for o in (0, 1, 8, 9))
+
 def _token_tile_for(tokens:int, knob:int=64) -> int:
   # T4.124c: the largest of {knob, 32, 16} that is <= knob and divides tokens; knob=64 (NV_WMMA_TOKEN_TILE's default)
   # reproduces the original fixed rule (64 if tokens%64==0 else 32 if tokens%32==0 else WMMA_M) exactly.
@@ -672,7 +680,7 @@ def _wmma_kernel(out:UOp, raw:UOp, x:UOp, grid:UOp|None=None, *, out_features:in
   # token_tile is a required plain-int keyword (the caller computes it from NV_WMMA_TOKEN_TILE via _token_tile_for) so it joins
   # this functools.cache key -- never read the ContextVar in here, a cache hit would then serve a stale tile for a later call
   # with a different knob value, and no local default here means a caller can never silently mis-tile a different `tokens`.
-  dequant4, _, name = WMMA_FORMATS[ggml_type]
+  dequant4, _, name = WMMA_FORMATS[ggml_type] if ggml_type != F16_DENSE else (_f16_dense4, Q8_GROUP_SIZE, "linear_f16_wmma_nv")
   if ggml_type in IQ_GRID_SIZES: dequant4 = functools.partial(dequant4, grid=grid)
   # output_tiles (Q4.5b): 8-output n-tiles per warp, 0 = _output_tiles_for's rule (every pre-Q4.5b caller)
   layout = _wmma_layout_nv(out, out_features, token_tile, output_tiles or _output_tiles_for(out_features))
@@ -757,17 +765,34 @@ def nv_wmma_linear(layer:Linear, x:Tensor, token_tile:int=0, output_tiles:int=0)
     # split-K partials themselves -- the reduce above is then never scheduled (nv_q8_linear's T4.125b trick)
     if layer.bias is None: _register_split_k(result, partials)
     return result if layer.bias is None else result + layer.bias
-  xh = x_pad.cast(dtypes.float16).contiguous().reshape(tokens, in_features)
   raw = (layer.packed_bytes if layer.packed_bytes is not None else layer.weight).uop.buf_uop  # always the byte view, see _byte
-  out = Tensor.empty(tokens, out_features, dtype=dtypes.float32, device=x.device).uop
   grids = (iq_grid(layer.ggml_type, cast(str, x.device)).uop,) if layer.ggml_type in IQ_GRID_SIZES else ()  # T4.98k: IQ3 codebook input
+  result = _wmma_call(raw, x, cast(int, tokens), out_features, in_features, layer.ggml_type, grids, token_tile, output_tiles)
+  return result if layer.bias is None else result + layer.bias
+
+def _wmma_call(raw:UOp, x:Tensor, tokens:int, out_features:int, in_features:int, ggml_type:int, grids:tuple[UOp, ...], token_tile:int,
+               output_tiles:int) -> Tensor:
+  symbolic = not isinstance(x.numel(), int)
+  x_pad = x.pad_to(x.max_shape) if symbolic else x
+  xh = x_pad.cast(dtypes.float16).contiguous().reshape(tokens, in_features)
+  out = Tensor.empty(tokens, out_features, dtype=dtypes.float32, device=x.device).uop
   all_srcs = (out, raw, xh.uop, *grids)
   params = tuple(UOp.placeholder_like(src, slot=i) for i, src in enumerate(all_srcs))
-  token_tile = token_tile if token_tile in (16, 32, 64) and cast(int, tokens) % token_tile == 0 else \
-    _token_tile_for(cast(int, tokens), NV_WMMA_TOKEN_TILE.value)  # read the knob here, never inside the cached builder
+  token_tile = token_tile if token_tile in (16, 32, 64) and tokens % token_tile == 0 else \
+    _token_tile_for(tokens, NV_WMMA_TOKEN_TILE.value)  # read the knob here, never inside the cached builder
   if output_tiles < 1 or out_features % (WMMA_N * output_tiles): output_tiles = 0
-  kernel = _wmma_kernel(*params, out_features=out_features, in_features=in_features, ggml_type=layer.ggml_type,
+  kernel = _wmma_kernel(*params, out_features=out_features, in_features=in_features, ggml_type=ggml_type,
                          token_tile=token_tile, output_tiles=output_tiles).call(*all_srcs)
   result = Tensor(out.after(kernel)).reshape(*x_pad.shape[:-1], out_features)
-  if symbolic: result = result.shrink(tuple((0, s) for s in (*x.shape[:-1], out_features)))
-  return result if layer.bias is None else result + layer.bias
+  return result.shrink(tuple((0, s) for s in (*x.shape[:-1], out_features))) if symbolic else result
+
+def nv_wmma_f16(weight:Tensor|None, x:Tensor) -> Tensor|None:
+  """Q4.5b: x @ weight.T (fp32 out) at prefill on the fp16 WMMA kernel for a dense weight prepared as a realized (out, in) fp16 buffer
+  (qwen4exp's BF16 projections: PLE key, the QSA indexer's q/k). None (-> the caller's generic matmul) when weight is None, the gate is
+  closed, the call is decode-sized, or the shape isn't tile-aligned -- nv_wmma_linear's rules."""
+  if weight is None or not NV_WMMA.value or not NV_DENSE_PREFILL.value or not _nv_wmma_ok(x.device): return None
+  out_features, in_features = cast(tuple[int, int], weight.shape)
+  numel = x.numel()
+  tokens = x.max_shape[-2] if not isinstance(numel, int) else numel // in_features
+  if out_features % WMMA_N or in_features % Q8_GROUP_SIZE or tokens <= 4 or tokens % WMMA_M: return None
+  return _wmma_call(weight.uop.buf_uop, x, cast(int, tokens), out_features, in_features, F16_DENSE, (), 0, 0)

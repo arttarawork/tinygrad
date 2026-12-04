@@ -1,6 +1,7 @@
 """Q4.5b: the non-expert part of a qwen4exp PREFILL chunk on the NV paths --
 (1) the HC mixer's down projection as two row slices of the merged weight on the WMMA gemm,
-(2) HCGatedDeltaNetBlock's prefill chunk on nv_gdn_prep's kernels (gdn_post's sigmoid gate).
+(2) HCGatedDeltaNetBlock's prefill chunk on nv_gdn_prep's kernels (gdn_post's sigmoid gate),
+(3) the BF16 projections (PLE key, the QSA indexer's q/k) on the fp16 WMMA gemm from prepared fp16 copies.
 CPU / NULL / PYTHON emulator only: the NV gates are mocked open, nothing touches a device. Each lever is checked against its switch-off
 graph."""
 import contextlib, unittest
@@ -182,6 +183,78 @@ class TestHCGDNPrefill(unittest.TestCase):
     sig, silu = (_gdn_post_kernel(*srcs, toks=tk, norm_eps=1e-6, sigmoid_gate=g) for g in (True, False))
     self.assertEqual(_globals(sig), tuple(range(7)))
     self.assertNotEqual(_render_cuda(sig), _render_cuda(silu))
+
+class TestDenseWMMA(unittest.TestCase):
+  """nv_wmma_f16: a prepared fp16 (out, in) weight through the fp16 WMMA kernel (the F16_DENSE fragment loader)"""
+  def test_emulator_matches_fp16_matmul(self):
+    for tokens, out_f, in_f, sym in ((32, 16, 64, 0), (16, 8, 96, 0), (32, 24, 64, 20)):
+      rng = np.random.default_rng(out_f)
+      with self.subTest(tokens=tokens, out=out_f, sym=sym), Context(DEV="PYTHON"):
+        w = rng.standard_normal((out_f, in_f)).astype(np.float16)
+        x_np = rng.standard_normal((1, tokens, in_f)).astype(np.float32)
+        x = Tensor(x_np)
+        if sym: x = x[:, :UOp.variable("toks", 1, tokens).bind(sym)]
+        with mock.patch.object(nv_gemm, "_nv_wmma_ok", lambda d: True), mock.patch.object(nv_gemm, "WMMA_ARG", ((8, 16, 16), 'CUDA', 32)), \
+             mock.patch.object(nv_gemm, "_wmma_kernel", nv_gemm._wmma_kernel.__wrapped__):
+          out = nv_gemm.nv_wmma_f16(nv_gemm.f16_weight(Tensor(w)), x)
+          assert out is not None
+          got = out.pad_to(out.max_shape).numpy()[0] if sym else out.numpy()[0]
+        want = x_np[0].astype(np.float16).astype(np.float32) @ w.astype(np.float32).T
+        n = sym or tokens
+        np.testing.assert_allclose(got[:n], want[:n], rtol=1e-5, atol=1e-4)
+
+  def test_declines(self):
+    w = nv_gemm.f16_weight(Tensor.randn(16, 64))
+    with mock.patch.object(nv_gemm, "_nv_wmma_ok", lambda d: True):
+      self.assertIsNone(nv_gemm.nv_wmma_f16(None, Tensor.empty(1, 32, 64)))
+      self.assertIsNone(nv_gemm.nv_wmma_f16(w, Tensor.empty(1, 4, 64)))  # decode-sized
+      self.assertIsNone(nv_gemm.nv_wmma_f16(w, Tensor.empty(1, 24, 64)))  # not a whole 16-token tile
+      with Context(NV_DENSE_PREFILL=0): self.assertIsNone(nv_gemm.nv_wmma_f16(w, Tensor.empty(1, 32, 64)))
+      self.assertIsNotNone(nv_gemm.nv_wmma_f16(w, Tensor.empty(1, 32, 64)))
+    self.assertIsNone(nv_gemm.nv_wmma_f16(w, Tensor.empty(1, 32, 64)))  # the gate closed (CPU)
+
+  def test_renders_and_binds_every_parameter(self):
+    """the card's three shapes: PLE key 2048 -> 8192, indexer q 2048 -> 512, k 2048 -> 128, 128 tokens"""
+    from test.unit.test_llm_nv_scan import _render_cuda
+    for out in (8192, 512, 128):
+      srcs = [Tensor.empty(128, out, dtype=dtypes.float32).uop, Tensor.empty(out, 2048, dtype=dtypes.float16).uop,
+              Tensor.empty(128, 2048, dtype=dtypes.float16).uop]
+      params = tuple(UOp.placeholder_like(s, slot=i) for i, s in enumerate(srcs))
+      sink = nv_gemm._wmma_kernel(*params, out_features=out, in_features=2048, ggml_type=nv_gemm.F16_DENSE, token_tile=64, output_tiles=0)
+      with self.subTest(out=out):
+        src = _render_cuda(sink)
+        self.assertIn("int lidx0 = threadIdx.x; /* 4 */", src)
+        self.assertIn("linear_f16_wmma_nv", src)
+        self.assertEqual(_globals(sink), (0, 1, 2))
+
+  def test_routing(self):
+    """the indexer's q/k and the PLE key take the gemm at a prefill chunk once prepared; NV_DENSE_PREFILL=0 / decode = the generic matmul"""
+    from tinygrad.llm.qsa import QSAIndexer
+    idx = QSAIndexer(64, n_heads=2, head_dim=32, rope_dim=16, pool=4, top_k=16)
+    idx.init_state(64, max_chunk=32)
+    idx.prepare_nv()
+    pos = Tensor.arange(256, dtype=dtypes.int32).realize()
+    def names(T:int, **ctx) -> list[str]:
+      with _prefill_gates_open(), Context(**ctx):
+        k_pool, q, _ = idx._write_and_query(Tensor.empty(1, T, 64), 0, pos, 0)
+        return _census(k_pool.sum() + q.sum())
+    self.assertEqual(names(32).count("linear_f16_wmma_nv"), 2)
+    self.assertNotIn("linear_f16_wmma_nv", names(32, NV_DENSE_PREFILL=0))
+    self.assertNotIn("linear_f16_wmma_nv", names(4))
+
+  def test_indexer_matches_generic(self):
+    """off the card nv_wmma_f16 declines: the prepared indexer selects exactly what the unprepared one does"""
+    from tinygrad.llm.qsa import QSAIndexer
+    rng = np.random.default_rng(5)
+    a, b = (QSAIndexer(64, n_heads=2, head_dim=32, rope_dim=16, pool=4, top_k=16) for _ in range(2))
+    w_q, w_k = rng.standard_normal((64, 64)).astype(np.float32), rng.standard_normal((32, 64)).astype(np.float32)
+    for m in (a, b):
+      m.q_proj.weight, m.k_proj.weight = Tensor(w_q), Tensor(w_k)
+      m.init_state(64, max_chunk=32)
+    a.prepare_nv()
+    pos = Tensor.arange(256, dtype=dtypes.int32).realize()
+    x = Tensor(rng.standard_normal((1, 32, 64)).astype(np.float32)).realize()
+    np.testing.assert_array_equal(a.update_and_mask(x, 0, pos).numpy(), b.update_and_mask(x, 0, pos).numpy())
 
 if __name__ == "__main__":
   unittest.main()
