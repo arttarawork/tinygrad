@@ -19,6 +19,7 @@ from tinygrad.llm.kernels.nv_attn import MAX_PREFILL_ROWS, nv_decode_attention, 
   NV_ATTN_FINISH, attn_finish
 from tinygrad.llm.kernels.nv_gdn_prep import gdn_prefill as nv_gdn_prefill, gdn_post as nv_gdn_post, GDN_NV_PREP
 from tinygrad.llm.kernels.nv_attn_prep import NV_ATTN_PREP, attn_prep, attn_prep_geometry_ok
+from tinygrad.llm.kernels.nv_hc import NV_HC_MIX, hc_mix_geometry_ok, hc_norm_q8, hc_lo_q8, hc_mix_q8
 from tinygrad.llm.kernels.nv_sample import nv_sample, nv_sample_ok
 from tinygrad.llm.gguf import gguf_load, ggml_data_to_tensor
 from tinygrad.llm.qsa import QSAIndexer
@@ -1650,13 +1651,38 @@ class HCMixer:
     self.norm = {"weight": Tensor.ones(hc * dim)}
     self.down = Linear(hc * dim, rank + (hc if inject else 0), bias=False)
     self.up = Linear(rank, hc * dim, bias=False)
-  def __call__(self, res:Tensor) -> tuple[Tensor, Tensor|None]:
+  nv_weight: Tensor|None = None  # Q4.4c: the norm weight's fp32 copy for the NV mixer kernels, set by prepare_nv
+  def prepare_nv(self) -> None:
+    w = self.norm["weight"]
+    if nv_quant_supported(w.device) and hc_mix_geometry_ok(w.shape[0] // self.hc, self.hc, self.rank):
+      self.nv_weight = w.float().contiguous().realize()
+  def __call__(self, res:Tensor, want_fp16:bool=False) -> tuple[Tensor, Tensor|None]:
     B, T, C = res.shape
     xn = hc_rms(res, self.norm["weight"], self.hc, self.eps).reshape(B, T, C)
-    lo = self.down(xn) / self.hc
-    gate = self.up(lo[..., :self.rank].silu())
+    # Q4.4c: at a decode/VERIFY step on NV (NV_HC_MIX) three kernels replace the glue around the two q8 gemvs; each graph below they stand
+    # in for is then never read (register_fused_q8 / split_k_partials, as at the dense blocks' norm sites)
+    nv = self.nv_weight is not None and NV_HC_MIX.value and isinstance(T, int) and B * T <= NV_SMALL_T and nv_quant_supported(res.device)
+    if nv:
+      tokens = cast(int, B * T)
+      flat = res.reshape(tokens, C).float()
+      q, scale, inv = hc_norm_q8(flat, cast(Tensor, self.nv_weight), self.hc, self.eps)
+      register_fused_q8(xn, tokens, cast(int, C), q, scale)
+    lo_raw = self.down(xn)
+    lo = lo_raw / self.hc
+    act, inject = lo[..., :self.rank].silu(), (lo[..., self.rank:] if lo.shape[-1] > self.rank else None)
+    if nv and (pd := split_k_partials(lo_raw)) is not None:
+      q, scale, inj = hc_lo_q8(pd, self.rank, self.hc)
+      register_fused_q8(act, tokens, self.rank, q, scale)
+      if inj is not None: inject = inj.reshape(B, T, -1)
+    gate = self.up(act)
+    if nv and (pg := split_k_partials(gate)) is not None:
+      # want_fp16: the fp16 copy the GDN block's x.half() reads, its q8 quantized from the fp32 values (the dense GDN norm site's choice)
+      mixed, q, scale = hc_mix_q8(flat, inv, cast(Tensor, self.nv_weight), pg, self.hc, want_fp16)
+      mixed = mixed.reshape(B, T, -1)
+      register_fused_q8(mixed, tokens, cast(int, C) // self.hc, q, scale)
+      return mixed, inject
     mixed = (xn * gate.sigmoid()).reshape(B, T, self.hc, cast(int, C) // self.hc).mean(2)
-    return mixed, (lo[..., self.rank:] if lo.shape[-1] > self.rank else None)
+    return mixed, inject
 
 class HCBlockMixin(FFNBlock):
   """Q4.1a: a block on the hc-stream residual (B,T,hc*E): hc_attn/hc_ffn mixers in place of attn_norm/ffn_norm (qwen4exp.cpp:532-563).
@@ -1667,12 +1693,14 @@ class HCBlockMixin(FFNBlock):
     self.hc_ffn = HCMixer(config.dim, config.hc, config.hc_rank, config.norm_eps, inject=True)
   @property
   def device(self) -> str|tuple[str, ...]|None: return self.hc_attn.norm["weight"].device
-  def prepare_nv_norms(self) -> None: pass
+  def prepare_nv_norms(self) -> None:
+    for m in (self.hc_attn, self.hc_ffn): m.prepare_nv()  # Q4.4c
   _hc_attn_last: tuple[Tensor, Tensor|None]|None = None
+  _attn_fp16 = False  # Q4.4c: HCGatedDeltaNetBlock reads x.half(): the NV mixer hands it its fp16 copy
   def _normed_for_attention(self, x:Tensor) -> Tensor:
     # Q4.4c: keep this call's inject logits for _ffn_output -- calling hc_attn(x) twice dedups the generic graph but not the NV gemv
     # (its Tensor.empty output is a new buffer per call): one extra down gemv + its sums per block per step on the card
-    mixed, inject = self.hc_attn(x)
+    mixed, inject = self.hc_attn(x, self._attn_fp16)
     self._hc_attn_last = (x, inject)
     return mixed
   def _ffn_output(self, x:Tensor, attn_out:Tensor) -> Tensor:
@@ -1694,6 +1722,7 @@ class HCTransformerBlock(HCBlockMixin, TransformerBlock):
       self.indexer = QSAIndexer(config.dim, config.indexer_heads, config.indexer_head_dim, config.rope_dim, config.rope_theta,
                                 pool=config.compress_ratio, top_k=config.indexer_top_k, eps=config.norm_eps)
   def prepare_nv_norms(self) -> None:
+    HCBlockMixin.prepare_nv_norms(self)
     # Q4.4c: attn_prep (q/k norms, rope, gate split and the KV_INT4 store in one kernel) at decode/VERIFY steps: its q and stored cache are
     # what _sparse_attention gathers from, the selection (qsa.py) reads only x. NV_ATTN_PREP=0 = the generic glue
     qn, kn = self.attn_q_norm.weight, self.attn_k_norm.weight
@@ -1738,6 +1767,7 @@ class HCGatedDeltaNetBlock(HCBlockMixin, GatedDeltaNetBlock):
     # from_gguf row-slices the merged attn_qkv_gate/ssm_beta_alpha dequant views, which Linear's lazy set_quantized probe would misread as
     # the whole packed tensor -- generic dequant + matmul unless prepare_nv_decode quantizes them as row ranges of the raw blocks
     for lin in (self.attn_qkv, self.attn_gate, self.ssm_beta, self.ssm_alpha): lin.use_custom_quant = False
+  _attn_fp16 = True
   def prepare_nv_decode(self) -> None:
     # Q4.4c: each row slice of a merged ggml tensor gets packed views of its own rows (set_quantized's rows), so the NV decode gemv runs it
     for lin in (self.attn_qkv, self.attn_gate):
@@ -2825,6 +2855,8 @@ class Transformer:
       if config.hc and hasattr(blk, "ffn_gate_exps"):  # Q4.4c: qwen4exp's routed experts on the NV gemv (FFNBlock._nv_experts)
         for w in (blk.ffn_gate_exps, blk.ffn_up_exps, blk.ffn_down_exps): w.prepare_nv()
     if model.mtp_head is not None: model.mtp_head.block.prepare_nv_norms()
+    for m in (model.output_norm, getattr(model.mtp_head, "hc_head", None)):  # Q4.4c: the final mixers (HCMixer.prepare_nv)
+      if isinstance(m, HCMixer): m.prepare_nv()
     if isinstance(model.output_norm, nn.RMSNorm) and model.output_norm.weight is not None and nv_quant_supported(model.output_norm.weight.device):
       model.nv_output_norm_weight = model.output_norm.weight.float().contiguous().realize()  # T4.125b: as prepare_nv_norms
     return model, kv

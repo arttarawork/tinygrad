@@ -1,7 +1,8 @@
 """Q4.4c: the qwen4exp decode-step glue on the NV paths -- (1) Linear.set_quantized's row ranges (the merged attn_qkv_gate split into
 attn_qkv/attn_gate keeps packed views of its own rows), (2) HCGatedDeltaNetBlock's decode step through nv.gdn_decode (sigmoid output gate,
-CPU form) against the generic graph. CPU only: the NV gates are mocked open, nothing touches a device."""
-import unittest
+CPU form) against the generic graph, (3) the routed experts' sel-indexed gemvs, (4) attn_prep_nv feeding the QSA gather-form attention,
+(5) the HC mixer kernels (kernels/nv_hc.py). CPU / PYTHON emulator only: the NV gates are mocked open, nothing touches a device."""
+import hashlib, unittest
 from unittest import mock
 import numpy as np
 from tinygrad import Tensor, nn, dtypes
@@ -247,6 +248,121 @@ class TestHCAttnPrep(unittest.TestCase):
         (out_a, kv_a), (out_b, kv_b) = self._run(T, start, True), self._run(T, start, False)
         np.testing.assert_allclose(out_a, out_b, rtol=1e-4, atol=1e-4)
         self.assertLessEqual(int((kv_a != kv_b).sum()), 2, "only exact-tie rounding flips in the stored rows")
+
+@unittest.skipIf(__import__("sys").version_info < (3, 12), "the PYTHON emulator has no float16 before 3.12")
+class TestHCMixer(unittest.TestCase):
+  """HCMixer at a decode/VERIFY step: hc_norm_q8 -> down q8 gemv -> hc_lo_q8 -> up q8 gemv -> hc_mix_q8 (kernels/nv_hc.py), executed on the
+  PYTHON emulator (shuffles as shared exchanges, dp4a emulated) against NV_HC_MIX=0 (the generic mixer, same q8 gemvs): ~1 % (q8
+  activations); the kernels against numpy; the sm_86 render; the routing"""
+  DIM, HC, RANK = 128, 4, 32
+  def _mixer(self, inject:bool=True):
+    from tinygrad.llm.model import HCMixer
+    m = HCMixer(self.DIM, self.HC, self.RANK, 1e-6, inject=inject)
+    rng = np.random.default_rng(0)
+    for lin, rows, cols in ((m.down, self.RANK + (self.HC if inject else 0), self.HC * self.DIM), (m.up, self.HC * self.DIM, self.RANK)):
+      lin.set_quantized(ggml_data_to_tensor(_raw(rng, rows, cols, Q8_0), rows * cols, Q8_0).reshape(rows, cols))
+    m.norm["weight"] = Tensor(rng.uniform(0.5, 1.5, self.HC * self.DIM).astype(np.float32)).realize()
+    with mock.patch("tinygrad.llm.model.nv_quant_supported", return_value=True): m.prepare_nv()
+    return m
+
+  def _emulated(self):
+    import contextlib
+    from tinygrad import Context
+    from tinygrad.uop.ops import UOp
+    from tinygrad.llm.kernels import nv_quant, nv_hc
+    from test.unit.test_llm_nv_quant import _emulated_warp_reduce_one_warp, _nv_gates_open
+    from test.unit.test_llm_nv_norm import _emulated_warp_reduce
+    def emu_dp4a(a:UOp, b:UOp, c:UOp) -> UOp:
+      def sbytes(x:UOp) -> list[UOp]: return [(((x.cast(dtypes.uint32) >> (8*i)) & 0xff).cast(dtypes.int32) ^ 0x80) - 0x80 for i in range(4)]
+      return c + sum((p*q for p, q in zip(sbytes(a), sbytes(b))), UOp.const(0, dtypes.int32))
+    st = contextlib.ExitStack()
+    st.enter_context(_nv_gates_open())
+    st.enter_context(mock.patch.object(nv_quant, "warp_reduce", _emulated_warp_reduce_one_warp))
+    st.enter_context(mock.patch.object(nv_quant, "_nv_dp4a", emu_dp4a))
+    st.enter_context(mock.patch.object(nv_hc, "warp_reduce", _emulated_warp_reduce))
+    for k in ("_hc_norm_q8_kernel", "_hc_lo_q8_kernel", "_hc_mix_q8_kernel"):  # bypass the caches: the patched shuffle is read at build
+      st.enter_context(mock.patch.object(nv_hc, k, getattr(nv_hc, k).__wrapped__))
+    st.enter_context(Context(NV_GEMV_ROWS=1))
+    return st
+
+  def test_matches_generic_on_emulator(self):
+    from tinygrad import Context
+    for T, inject, fp16 in ((1, True, False), (2, True, True), (1, False, False)):
+      with self.subTest(T=T, inject=inject, fp16=fp16), Context(DEV="PYTHON"):
+        m = self._mixer(inject)
+        res = Tensor(np.random.default_rng(T).standard_normal((1, T, self.HC * self.DIM)).astype(np.float32)).realize()
+        with self._emulated():
+          with Context(NV_HC_MIX=0): want, want_inj = m(res, fp16)
+          want, want_inj = want.numpy(), None if want_inj is None else want_inj.numpy()
+          got, got_inj = m(res, fp16)
+          self.assertEqual(got.dtype, dtypes.float16 if fp16 else dtypes.float32)
+          got, got_inj = got.numpy(), None if got_inj is None else got_inj.numpy()
+        self.assertFalse(np.array_equal(got, want), "the NV mixer did not run")
+        np.testing.assert_allclose(got, want, rtol=0.05, atol=0.03 * np.abs(want).max())
+        if inject: np.testing.assert_allclose(got_inj, want_inj, rtol=1e-5, atol=1e-6)
+        else: self.assertIsNone(got_inj)
+
+  def test_kernels_match_numpy(self):
+    """the three kernels alone on the emulator, at the real geometry (dim 2048: 32 warps x 2 virtual warps) and the test one"""
+    from tinygrad import Context
+    from tinygrad.llm.kernels import nv_hc
+    def deq(q, s): return (q.view(np.int8).reshape(*s.shape, 32) * s[..., None]).reshape(s.shape[0], -1)
+    for T, dim, rank, C in ((1, 2048, 256, 8), (3, 128, 32, 2)):
+      with self.subTest(dim=dim, T=T), Context(DEV="PYTHON"), self._emulated():
+        rng, hc = np.random.default_rng(dim), self.HC
+        res, w = rng.standard_normal((T, hc*dim)).astype(np.float32), rng.uniform(.5, 1.5, hc*dim).astype(np.float32)
+        xs = res.reshape(T, hc, dim)
+        inv = 1 / np.sqrt((xs*xs).mean(-1) + 1e-6)
+        xn = (xs*inv[..., None]).reshape(T, -1) * w
+        q, s, iv = (t.numpy() for t in nv_hc.hc_norm_q8(Tensor(res), Tensor(w), hc, 1e-6))
+        np.testing.assert_allclose(iv, inv, rtol=1e-6)
+        np.testing.assert_array_less(np.abs(deq(q, s) - xn), s.repeat(32, -1) * 0.5001)
+        pd = rng.standard_normal((T, rank + hc, C)).astype(np.float32)
+        lo = pd.sum(-1) / hc
+        q, s, inj = (t.numpy() for t in nv_hc.hc_lo_q8(Tensor(pd), rank, hc))
+        np.testing.assert_allclose(inj, lo[:, rank:], rtol=1e-5, atol=1e-6)
+        np.testing.assert_array_less(np.abs(deq(q, s) - lo[:, :rank] / (1 + np.exp(-lo[:, :rank]))), s.repeat(32, -1) * 0.5001)
+        pg = rng.standard_normal((T, hc*dim, 1)).astype(np.float32)
+        mixed = (xn / (1 + np.exp(-pg[..., 0]))).reshape(T, hc, dim).mean(1)
+        m, q, s = (t.numpy() for t in nv_hc.hc_mix_q8(Tensor(res), Tensor(inv.astype(np.float32)), Tensor(w), Tensor(pg), hc))
+        np.testing.assert_allclose(m, mixed, rtol=1e-5, atol=1e-6)
+        np.testing.assert_array_less(np.abs(deq(q, s) - mixed), s.repeat(32, -1) * 0.5001)
+
+  def test_renders_for_sm86(self):
+    from test.unit.test_llm_nv_scan import _render_cuda
+    from tinygrad.uop.ops import UOp
+    from tinygrad.llm.kernels import nv_hc
+    def ph(shape, dt, slot): return UOp.placeholder(shape, dt, slot=slot)
+    f32, u32, f16 = dtypes.float32, dtypes.uint32, dtypes.float16
+    T, hc, dim, rank = 1, 4, 2048, 256
+    sinks = [nv_hc._hc_norm_q8_kernel(ph((T, hc*dim//32, 8), u32, 0), ph((T, hc*dim//32), f32, 1), ph((T, hc), f32, 2), ph((T, hc*dim), f32, 3),
+                                      ph((hc*dim,), f32, 4), tokens=T, hc=hc, dim=dim, eps=1e-6),
+             nv_hc._hc_lo_q8_kernel(ph((T, rank//32, 8), u32, 0), ph((T, rank//32), f32, 1), ph((T, hc), f32, 2), ph((T, rank+hc, 8), f32, 3),
+                                    tokens=T, rank=rank, n_inject=hc, hc=hc, C=8),
+             nv_hc._hc_mix_q8_kernel(ph((T, dim), f32, 0), ph((T, dim//32, 8), u32, 1), ph((T, dim//32), f32, 2), ph((T, hc*dim), f32, 3),
+                                     ph((T, hc), f32, 4), ph((hc*dim,), f32, 5), ph((T, hc*dim, 1), f32, 6), ph((T, dim), f16, 7), tokens=T, hc=hc,
+                                     dim=dim, C=1)]
+    # pinned: the lane (the AxisType.WARP range) is threadIdx.x, and the gated stores (wsum, inv, inject) keep their `if`
+    pins = {"hc_norm_q8_nv": "3fa6a95fffef102556a38efbc0857cf5", "hc_lo_q8_nv": "e6b4d5fdf6ca480de1aba800a87f7082",
+            "hc_mix_q8_nv": "29a8d706a1bb01d91905e9aac0f65a9a"}
+    for sink in sinks:
+      src = _render_cuda(sink)
+      with self.subTest(kernel=sink.arg.name):
+        self.assertIn("int lidx0 = threadIdx.x; /* 32 */", src)
+        self.assertIn("__shfl_xor_sync", src)
+        if sink.arg.name != "hc_mix_q8_nv": self.assertIn("if (", src)
+        self.assertEqual(hashlib.md5(src.encode()).hexdigest(), pins[sink.arg.name])
+
+  def test_routing(self):
+    from test.unit.test_llm_nv_quant import _decode_census, _nv_gates_open
+    from tinygrad import Context
+    m = self._mixer()
+    def names(T:int, **ctx) -> list[str]:
+      with _nv_gates_open(), Context(**ctx): return _decode_census(m(Tensor.empty(1, T, self.HC * self.DIM))[0].contiguous())
+    on = names(1)
+    for k in ("hc_norm_q8_nv", "hc_lo_q8_nv", "hc_mix_q8_nv"): self.assertEqual(on.count(k), 1, on)
+    for T, ctx in ((1, {"NV_HC_MIX": 0}), (8, {})):
+      with self.subTest(T=T, ctx=ctx): self.assertFalse([k for k in names(T, **ctx) if k.startswith("hc_")])
 
 if __name__ == "__main__":
   unittest.main()
