@@ -201,5 +201,52 @@ class TestExpertRouting(unittest.TestCase):
       with self.subTest(T=T, ctx=ctx):
         self.assertNotIn("linear_q4_k_nv_exp", self._names(b, T, **ctx))
 
+@unittest.skipIf(__import__("sys").version_info < (3, 12), "the PYTHON emulator has no float16 before 3.12")
+class TestHCAttnPrep(unittest.TestCase):
+  """HCTransformerBlock: attn_prep_nv (one kernel: q/k norms, rope, gate split, KV_INT4 store) feeds the QSA gather-form attention
+  (_sparse_attention) at decode/VERIFY steps -- on the PYTHON emulator against NV_ATTN_PREP=0, plain projections, sparse regime"""
+  def _run(self, T:int, start:int, prep:bool):
+    from unittest.mock import patch
+    from tinygrad import Context
+    from tinygrad.uop.ops import Ops, KernelInfo
+    from tinygrad.llm import model
+    from tinygrad.llm.model import HCTransformerBlock, precompute_freqs_cis
+    from tinygrad.llm.kernels import nv_attn_prep
+    from test.unit.test_llm_nv_attn import _emulated_shfl
+    dev, rng = "PYTHON", np.random.default_rng(7)
+    def f32(*shape, lo=None, hi=None, s=0.2):
+      a = rng.uniform(lo, hi, shape) if lo is not None else rng.standard_normal(shape) * s
+      return Tensor(a.astype(np.float32), device=dev).contiguous().realize()
+    cfg = TransformerConfig(num_blocks=1, dim=64, hidden_dim=128, n_heads=4, n_kv_heads=2, norm_eps=1e-6, vocab_size=8, head_dim=64,
+                            rope_theta=10000.0, rope_dim=32, v_head_dim=64, max_context=128, qk_norm=64, attn_output_gate=True, hc=4, hc_rank=8,
+                            indexer_heads=2, indexer_head_dim=32, indexer_top_k=8, compress_ratio=4)
+    b = HCTransformerBlock(cfg)
+    for lin, out_f, in_f in ((b.attn_q, 512, 64), (b.attn_k, 128, 64), (b.attn_v, 128, 64), (b.attn_output, 64, 256),
+                             (b.indexer.q_proj, 64, 64), (b.indexer.k_proj, 32, 64)):
+      lin.weight = f32(out_f, in_f)
+    b.attn_q_norm.weight, b.attn_k_norm.weight = f32(64, lo=0.5, hi=1.5), f32(64, lo=0.5, hi=1.5)
+    b.indexer.q_norm.weight, b.indexer.k_norm.weight = f32(32, lo=0.5, hi=1.5), f32(32, lo=0.5, hi=1.5)
+    with patch.object(model, "nv_quant_supported", lambda d: True): b.prepare_nv_norms()
+    self.assertIsNotNone(b.nv_qk_norm_weights)
+    b.freqs_cis = precompute_freqs_cis(32, 128, 10000.0, device=dev).realize()
+    b.cache_kv = Tensor(rng.integers(0, 256, (2, 1, 2, 128, 32), dtype=np.uint8), device=dev).contiguous().realize()
+    b.cache_kv_scale = Tensor(rng.uniform(0.01, 0.2, (2, 1, 2, 128, 2)).astype(np.float16), device=dev).contiguous().realize()
+    b.indexer.init_state(128, dev)
+    b.indexer.k_raw, b.indexer.k_pool = f32(*b.indexer.k_raw.shape, s=1.0), f32(*b.indexer.k_pool.shape, s=1.0)
+    x = f32(1, T, 64, s=1.0)
+    with patch.object(model, "nv_decode_attention_ok", lambda *a: True), patch.object(nv_attn_prep, "_shfl", _emulated_shfl(2)), \
+         patch.object(nv_attn_prep, "_attn_prep_kernel", nv_attn_prep._attn_prep_kernel.__wrapped__), Context(NV_ATTN_PREP=int(prep)):
+      out = b._attention(x, start)
+      self.assertEqual(prep, any(u.op is Ops.SINK and isinstance(u.arg, KernelInfo) and u.arg.name == "attn_prep_nv" for u in out.uop.toposort()))
+      out = out.numpy()
+    return out, b.cache_kv.numpy()
+
+  def test_matches_generic_sparse_attention(self):
+    for T, start in ((1, 61), (3, 90)):
+      with self.subTest(T=T, start=start):
+        (out_a, kv_a), (out_b, kv_b) = self._run(T, start, True), self._run(T, start, False)
+        np.testing.assert_allclose(out_a, out_b, rtol=1e-4, atol=1e-4)
+        self.assertLessEqual(int((kv_a != kv_b).sum()), 2, "only exact-tie rounding flips in the stored rows")
+
 if __name__ == "__main__":
   unittest.main()

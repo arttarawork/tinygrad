@@ -1693,6 +1693,13 @@ class HCTransformerBlock(HCBlockMixin, TransformerBlock):
     if config.indexer_heads:
       self.indexer = QSAIndexer(config.dim, config.indexer_heads, config.indexer_head_dim, config.rope_dim, config.rope_theta,
                                 pool=config.compress_ratio, top_k=config.indexer_top_k, eps=config.norm_eps)
+  def prepare_nv_norms(self) -> None:
+    # Q4.4c: attn_prep (q/k norms, rope, gate split and the KV_INT4 store in one kernel) at decode/VERIFY steps: its q and stored cache are
+    # what _sparse_attention gathers from, the selection (qsa.py) reads only x. NV_ATTN_PREP=0 = the generic glue
+    qn, kn = self.attn_q_norm.weight, self.attn_k_norm.weight
+    if self.config.qk_norm == self.config.head_dim and self.config.attn_output_gate and qn is not None and kn is not None \
+       and nv_quant_supported(qn.device):
+      self.nv_qk_norm_weights = (qn.float().contiguous().realize(), kn.float().contiguous().realize())
   def _nv_attn(self, q:Tensor, assigned_kv:Tensor, assigned_scale:Tensor|None, start_pos:int|UOp, T:int|UOp) -> Tensor|None: return None
   def _key_mask(self, x:Tensor, start_pos:int|UOp, T:int|UOp, mask:Tensor|None, rope:int|UOp|Tensor|None=None) -> Tensor|None:
     # QSA (tinygrad/llm/qsa.py): the additive selection mask replaces the causal mask, also at T == 1. Equal to dense causal attention
