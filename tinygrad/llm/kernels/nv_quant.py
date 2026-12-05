@@ -845,7 +845,9 @@ def nv_expert_linear(probe:Linear, experts:int, sel:Tensor, xq:Tensor, xd:Tensor
   weight = cast(Tensor, probe.packed_u16) if probe.ggml_type in (Q4_0, IQ4_NL, Q6_K) else probe.weight
   S, O, I = cast(int, sel.shape[0]), probe.out_features, probe.in_features
   out = Tensor.empty(S, O, (I+1023)//1024, dtype=dtypes.float32, device=xq.device).uop
-  srcs = (out, weight.uop.buf_uop, xq.uop, xd.uop, sel.cast(dtypes.int32).contiguous().uop)
+  # Q4.6a: an int32 kernel output (moe_route_nv's sel) is read as it is -- .contiguous() copies a reshaped AFTER (one E_2_4 per block)
+  sel = sel if sel.dtype == dtypes.int32 and sel.uop.has_buffer_identity(after_ok=True) else sel.cast(dtypes.int32).contiguous()
+  srcs = (out, weight.uop.buf_uop, xq.uop, xd.uop, sel.uop)
   params = tuple(UOp.placeholder_like(src, slot=i) for i, src in enumerate(srcs))
   kernel = _expert_decode_kernel(*params, out_features=O, in_features=I, ggml_type=probe.ggml_type, rows_per_warp=NV_GEMV_ROWS.value,
                                  act_div=act_div, experts=experts).call(*srcs)

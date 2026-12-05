@@ -112,6 +112,7 @@ def nv_gates_open():
   from tinygrad import Context
   with Context(NV_CUSTOM_QUANT=1), mock.patch("tinygrad.llm.model.nv_quant_supported", return_value=True), \
        mock.patch("tinygrad.llm.kernels.nv_quant.nv_quant_supported", return_value=True), \
+       mock.patch("tinygrad.llm.kernels.nv_qsa.nv_quant_supported", return_value=True), \
        mock.patch("tinygrad.llm.model.nv_decode_kernel_supported", return_value=True), \
        mock.patch("tinygrad.llm.model.nv_decode_attention_ok", return_value=True), \
        mock.patch("tinygrad.llm.model.nv_custom_kernels_supported", return_value=True), \

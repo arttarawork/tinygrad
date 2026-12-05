@@ -6,7 +6,7 @@ if TYPE_CHECKING: import numpy as np  # T4.65 CI fix: tinygrad's core stays nump
 # CI lanes (Test LLM, SPEC=2) have no numpy installed. The sampled speculative path imports it lazily inside the
 # functions that actually need it; annotations are lazy via `from __future__ import annotations`.
 from tinygrad import Tensor, nn, UOp, TinyJit, getenv, function, dtypes, Device
-from tinygrad.dtype import DType
+from tinygrad.dtype import DType, least_upper_dtype
 from tinygrad.device import Buffer
 from tinygrad.llm.kernels.amd import Linear, gated_delta_prefill, flash_attention, amd_custom_kernels_supported, Q4_0
 from tinygrad.llm.kernels.nv import gated_delta_prefill as nv_gated_delta_prefill, nv_custom_kernels_supported, nv_decode_kernel_supported, \
@@ -19,7 +19,8 @@ from tinygrad.llm.kernels.nv_attn import MAX_PREFILL_ROWS, nv_decode_attention, 
   NV_ATTN_FINISH, attn_finish
 from tinygrad.llm.kernels.nv_gdn_prep import gdn_prefill as nv_gdn_prefill, gdn_post as nv_gdn_post, GDN_NV_PREP
 from tinygrad.llm.kernels.nv_attn_prep import NV_ATTN_PREP, attn_prep, attn_prep_geometry_ok
-from tinygrad.llm.kernels.nv_hc import NV_HC_MIX, hc_mix_geometry_ok, hc_norm_q8, hc_lo_q8, hc_mix_q8
+from tinygrad.llm.kernels.nv_hc import NV_HC_MIX, NV_HC_COMBINE, NV_HC_FP16, NV_MOE_ROUTE, hc_mix_geometry_ok, hc_norm_q8, hc_lo_q8, hc_mix_q8, \
+  hc_combine_norm_q8, register_fp16_copy, fp16_copy, moe_route, moe_route_ok
 from tinygrad.llm.kernels.nv_sample import nv_sample, nv_sample_ok
 from tinygrad.llm.kernels.nv_gemm import nv_wmma_linear, nv_wmma_f16, f16_weight
 from tinygrad.llm.gguf import gguf_load, ggml_data_to_tensor
@@ -797,25 +798,31 @@ class FFNBlock:
       self.ffn_up      = Linear(config.dim, config.hidden_dim, bias=False)
       self.ffn_down    = Linear(config.hidden_dim, config.dim, bias=False)
 
-  def _feed_forward(self, x:Tensor) -> Tensor:
+  def _feed_forward(self, x:Tensor, streams:int=0) -> Tensor:
+    """streams (Q4.6a, MoE only): return (B,T,streams,D), the output repeated per hyper-connection stream with the expert sum taken over
+    the expanded tensor, so hc_combine's add lands in the same kernel as that reduce (each stream the same values in the same order)"""
     if hasattr(self, 'ffn_gate_exps'):
       h = x.unsqueeze(2)  # (B, T, 1, D) - add expert dim for broadcasting
-      logits = self.ffn_gate_inp(x)
+      logits = self._router_logits(x)
       bias = self.exp_probs_b["bias"] if hasattr(self, 'exp_probs_b') else None
       gating, normalize_topk = self.config.expert_gating_func, self.config.norm_topk_prob
       # fast path: without selection bias, normalized SOFTMAX is equivalent to SOFTMAX_WEIGHT
       if gating == ExpertGating.SOFTMAX and bias is None and normalize_topk:
         gating, normalize_topk = ExpertGating.SOFTMAX_WEIGHT, False
-      if   gating == ExpertGating.SOFTMAX_WEIGHT: scores = logits
-      elif gating == ExpertGating.SOFTMAX:        scores = logits.softmax(-1)
-      elif gating == ExpertGating.SIGMOID:        scores = logits.sigmoid()
-      elif gating == ExpertGating.SQRT_SOFTPLUS:  scores = logits.softplus().sqrt()
+      shexp_gate: Tensor|None = None
+      if gating == ExpertGating.SOFTMAX_WEIGHT and not normalize_topk and bias is None and (route := self._nv_route(x, logits)) is not None:
+        sel, probs, shexp_gate = route
+      else:
+        if   gating == ExpertGating.SOFTMAX_WEIGHT: scores = logits
+        elif gating == ExpertGating.SOFTMAX:        scores = logits.softmax(-1)
+        elif gating == ExpertGating.SIGMOID:        scores = logits.sigmoid()
+        elif gating == ExpertGating.SQRT_SOFTPLUS:  scores = logits.softplus().sqrt()
 
-      _, sel = pairwise_topk(scores if bias is None else scores + bias, self.config.num_experts_per_tok)
-      probs = scores.gather(-1, sel)
-      # SOFTMAX_WEIGHT applies softmax after top-k selection
-      if gating == ExpertGating.SOFTMAX_WEIGHT: probs = probs.softmax(-1)
-      if normalize_topk: probs = probs / probs.sum(axis=-1, keepdim=True)
+        _, sel = pairwise_topk(scores if bias is None else scores + bias, self.config.num_experts_per_tok)
+        probs = scores.gather(-1, sel)
+        # SOFTMAX_WEIGHT applies softmax after top-k selection
+        if gating == ExpertGating.SOFTMAX_WEIGHT: probs = probs.softmax(-1)
+        if normalize_topk: probs = probs / probs.sum(axis=-1, keepdim=True)
       probs = probs * self.config.routed_scaling_factor
       # routed experts may live on a different device than attention/router (device_map "experts:<dev>"); the
       # weights never move (placed once at load), only these activations hop, around the three ExpertWeights
@@ -832,7 +839,10 @@ class FFNBlock:
         else:
           act = gate.silu() * up
         x_down = self.ffn_down_exps(sel, act.contiguous()).to(x.device)  # (B, T, k, D), hop back to the block device
-      out = (x_down * probs.unsqueeze(-1)).sum(axis=2)  # (B, T, D)
+      if streams:  # both factors expanded before the multiply: an expanded computed value is realized on its own (one more kernel)
+        B_, T_, k_, D_ = x_down.shape
+        out = (x_down.unsqueeze(2).expand(B_, T_, streams, k_, D_) * probs.reshape(B_, T_, 1, k_, 1)).sum(axis=3)  # (B, T, streams, D)
+      else: out = (x_down * probs.unsqueeze(-1)).sum(axis=2)  # (B, T, D)
       if hasattr(self, 'ffn_gate_shexp'):
         sg, su = self.ffn_gate_shexp(x), self.ffn_up_shexp(x)
         act = sg.silu().contiguous() * su
@@ -844,8 +854,9 @@ class FFNBlock:
           q, scale = ffn_act_q8(sgp, sup, tokens, hidden)
           register_fused_q8(act, tokens, hidden, q, scale)
         shexp = self.ffn_down_shexp(act)
-        if hasattr(self, 'ffn_gate_inp_shexp'): shexp = shexp * (x * self.ffn_gate_inp_shexp["weight"]).sum(axis=-1, keepdim=True).sigmoid()
-        out = out + shexp
+        if hasattr(self, 'ffn_gate_inp_shexp'):
+          shexp = shexp * (shexp_gate if shexp_gate is not None else (x * self.ffn_gate_inp_shexp["weight"]).sum(axis=-1, keepdim=True).sigmoid())
+        out = out + (shexp.unsqueeze(2) if streams else shexp)
       return out
     if hasattr(self, 'ffn_gate_tp'):
       # T4.70b Megatron FFN-TP forward: one broadcast of x per shard device (column-parallel gate/up
@@ -897,6 +908,29 @@ class FFNBlock:
         return self.ffn_down(act)
     # TODO: remove the need for this contiguous
     return self.ffn_down(self.ffn_gate(x).silu().contiguous() * self.ffn_up(x))
+
+  nv_shexp_gate_w: Tensor|None = None  # Q4.6a: the shared-expert gate weight's fp32 copy for moe_route_nv (HCBlockMixin.prepare_nv_norms)
+  def _router_logits(self, x:Tensor) -> Tensor:
+    """the router (ffn_gate_inp) logits; Q4.6a: from the fp16 copy the NV mixer kernel already wrote (fp16_copy), into nv_dense's f16 gemv
+    kernel exactly as nv_f16_gemv runs it (x cast to fp16, fp32 out) -- without the cast kernel"""
+    lin, T = self.ffn_gate_inp, x.shape[1]
+    if (x16 := fp16_copy(x)) is None or lin.dense_weight is None or lin.bias is not None or not isinstance(T, int): return lin(x)
+    from tinygrad.llm.kernels.nv_dense import _nv_f16_gemv_kernel
+    B, tokens = cast(int, x.shape[0]), cast(int, x.shape[0]) * T
+    out = Tensor.empty(tokens, lin.out_features, dtype=least_upper_dtype(x.dtype, lin.weight.dtype), device=x.device)
+    fxn = functools.partial(_nv_f16_gemv_kernel, in_features=lin.in_features, out_features=lin.out_features, tokens=tokens)
+    return Tensor.custom_kernel(out, lin.dense_weight.reshape(-1), x16.reshape(tokens, lin.in_features), fxn=fxn)[0].reshape(B, T, -1)
+
+  def _nv_route(self, x:Tensor, logits:Tensor) -> tuple[Tensor, Tensor, Tensor]|None:
+    """Q4.6a: (sel, probs, shared-expert gate) of a decode/VERIFY step from moe_route_nv -- one kernel for pairwise_topk, the gather, the
+    softmax over the k and sigmoid(x . ffn_gate_inp_shexp). None = the generic graph (NV_MOE_ROUTE=0, not prepared, prefill, geometry)"""
+    B, T, D = x.shape
+    E, k = self.config.num_experts, self.config.num_experts_per_tok
+    if not (NV_MOE_ROUTE.value and self.nv_shexp_gate_w is not None and isinstance(T, int) and isinstance(D, int) and B * T <= NV_SMALL_T
+            and logits.dtype == dtypes.float32 and moe_route_ok(E, k, D) and nv_quant_supported(x.device)): return None
+    tokens = cast(int, B * T)
+    sel, probs, sg = moe_route(logits.reshape(tokens, E), x.reshape(tokens, D).float(), self.nv_shexp_gate_w, k)
+    return sel.reshape(B, T, k), probs.reshape(B, T, k), sg.reshape(B, T, 1)
 
   def _nv_experts(self, x:Tensor, sel:Tensor) -> Tensor|None:
     """Q4.4c: the routed experts of a decode step (concrete T <= NV_SMALL_T) on the card as three sel-indexed q8 gemvs (nv_quant's
@@ -1667,10 +1701,12 @@ def hc_rms(x:Tensor, weight:Tensor, hc:int, eps:float) -> Tensor:
   return xs * (xs.square().mean(-1, keepdim=True) + eps).rsqrt() * weight.reshape(hc, cast(int, C) // hc)
 
 def hc_combine(res:Tensor, y:Tensor, inject:Tensor) -> Tensor:
-  """build_hc_combine (qwen4exp.cpp:430-458): every stream adds the block output y (B,T,E) scaled by 2*sigmoid(its inject logit)"""
+  """build_hc_combine (qwen4exp.cpp:430-458): every stream adds the block output y (B,T,E) scaled by 2*sigmoid(its inject logit).
+  y may already carry the stream axis (B,T,hc,E) (Q4.6a: FFNBlock._feed_forward's streams, the same values per stream)."""
   B, T, C = res.shape
   hc = cast(int, inject.shape[-1])
-  return (res.reshape(B, T, hc, cast(int, C) // hc) + y.unsqueeze(2) * (2 * inject.sigmoid()).unsqueeze(-1)).reshape(B, T, C)
+  y4 = y if y.ndim == 4 else y.unsqueeze(2)
+  return (res.reshape(B, T, hc, cast(int, C) // hc) + y4 * (2 * inject.sigmoid()).unsqueeze(-1)).reshape(B, T, C)
 
 # Q4.5b: a prefill chunk's mixer down projection (hc*dim -> rank + hc, Q8_0) on the WMMA gemm as two row slices of the merged weight --
 # rows [0, rank) and the last 8 rows (whose last hc are the inject logits): 260 outputs is not a whole 8-output n-tile, so the merged
@@ -1678,6 +1714,7 @@ def hc_combine(res:Tensor, y:Tensor, inject:Tensor) -> Tensor:
 NV_HC_PREFILL = ContextVar("NV_HC_PREFILL", 1)
 NV_HC_PREFILL_TILE = ContextVar("NV_HC_PREFILL_TILE", 16)  # tokens per warp of the down gemm (16/32/64; card knob, 2 n-tiles per warp)
 
+NV_HC_FFN_FOLD = ContextVar("NV_HC_FFN_FOLD", 1)  # Q4.6a: decode/VERIFY expert sum + shared expert + hc combine in one reduce; 0 = two kernels
 HC_GDN_PREP = ContextVar("HC_GDN_PREP", 1)  # Q4.5b: HCGatedDeltaNetBlock's prefill chunk on nv_gdn_prep's kernels; 0 = the generic glue
 
 class HCMixer:
@@ -1701,16 +1738,23 @@ class HCMixer:
     lo.set_quantized(dec, rows=(0, self.rank))
     if inj is not None: inj.set_quantized(dec, rows=(n - 8, n))
     if lo.ggml_type is not None and (inj is None or inj.ggml_type is not None): self.nv_down_rows = (lo, inj)
-  def __call__(self, res:Tensor, want_fp16:bool=False) -> tuple[Tensor, Tensor|None]:
+  def nv_ok(self, res:Tensor) -> bool:
+    """Q4.4c: a decode/VERIFY step on NV (NV_HC_MIX): the mixer kernels below run"""
+    B, T, _ = res.shape
+    return self.nv_weight is not None and bool(NV_HC_MIX.value) and isinstance(T, int) and B * T <= NV_SMALL_T and nv_quant_supported(res.device)
+  def __call__(self, res:Tensor, want_fp16:bool=False, pre:tuple[Tensor, Tensor, Tensor]|None=None,
+               keep_fp16:bool=False) -> tuple[Tensor, Tensor|None]:
+    """pre (Q4.6a): hc_norm_q8's (q, scale, inv) of res, already computed (hc_combine_norm_q8); keep_fp16 (Q4.6a): register the kernel's
+    fp16 copy of the fp32 output (fp16_copy). Both only on the nv_ok path"""
     B, T, C = res.shape
     xn = hc_rms(res, self.norm["weight"], self.hc, self.eps).reshape(B, T, C)
     # Q4.4c: at a decode/VERIFY step on NV (NV_HC_MIX) three kernels replace the glue around the two q8 gemvs; each graph below they stand
     # in for is then never read (register_fused_q8 / split_k_partials, as at the dense blocks' norm sites)
-    nv = self.nv_weight is not None and NV_HC_MIX.value and isinstance(T, int) and B * T <= NV_SMALL_T and nv_quant_supported(res.device)
+    nv = self.nv_ok(res)
     if nv:
       tokens = cast(int, B * T)
       flat = res.reshape(tokens, C).float()
-      q, scale, inv = hc_norm_q8(flat, cast(Tensor, self.nv_weight), self.hc, self.eps)
+      q, scale, inv = hc_norm_q8(flat, cast(Tensor, self.nv_weight), self.hc, self.eps) if pre is None else pre
       register_fused_q8(xn, tokens, cast(int, C), q, scale)
     if (rows := self.nv_down_rows) is not None and NV_HC_PREFILL.value and not nv and B == 1 and (isinstance(T, UOp) or T > NV_SMALL_T):
       def down(lin:Linear, tiles:int) -> Tensor:
@@ -1728,9 +1772,11 @@ class HCMixer:
     gate = self.up(act)
     if nv and (pg := split_k_partials(gate)) is not None:
       # want_fp16: the fp16 copy the GDN block's x.half() reads, its q8 quantized from the fp32 values (the dense GDN norm site's choice)
-      mixed, q, scale = hc_mix_q8(flat, inv, cast(Tensor, self.nv_weight), pg, self.hc, want_fp16)
+      # keep_fp16 (Q4.6a, NV_HC_FP16): also the fp16 copy, registered for the MoE router's f16 gemv (one cast kernel less)
+      mixed, q, scale, m16 = hc_mix_q8(flat, inv, cast(Tensor, self.nv_weight), pg, self.hc, want_fp16, keep_fp16 and bool(NV_HC_FP16.value))
       mixed = mixed.reshape(B, T, -1)
       register_fused_q8(mixed, tokens, cast(int, C) // self.hc, q, scale)
+      if m16 is not None: register_fp16_copy(mixed, m16.reshape(B, T, -1))
       return mixed, inject
     mixed = (xn * gate.sigmoid()).reshape(B, T, self.hc, cast(int, C) // self.hc).mean(2)
     return mixed, inject
@@ -1746,6 +1792,9 @@ class HCBlockMixin(FFNBlock):
   def device(self) -> str|tuple[str, ...]|None: return self.hc_attn.norm["weight"].device
   def prepare_nv_norms(self) -> None:
     for m in (self.hc_attn, self.hc_ffn): m.prepare_nv()  # Q4.4c
+    # Q4.6a: the shared-expert gate weight as fp32 for moe_route_nv (made at load, like the norm weights)
+    if hasattr(self, 'ffn_gate_inp_shexp') and nv_quant_supported((w := self.ffn_gate_inp_shexp["weight"]).device):
+      self.nv_shexp_gate_w = w.float().contiguous().realize()
   _hc_attn_last: tuple[Tensor, Tensor|None]|None = None
   _attn_fp16 = False  # Q4.4c: HCGatedDeltaNetBlock reads x.half(): the NV mixer hands it its fp16 copy
   def _normed_for_attention(self, x:Tensor) -> Tensor:
@@ -1757,9 +1806,21 @@ class HCBlockMixin(FFNBlock):
   def _ffn_output(self, x:Tensor, attn_out:Tensor) -> Tensor:
     last, self._hc_attn_last = self._hc_attn_last, None
     inject = last[1] if last is not None and last[0] is x else self.hc_attn(x)[1]
-    h = hc_combine(x, attn_out, cast(Tensor, inject))
-    mixed, inject = self.hc_ffn(h)
-    return hc_combine(h, self._feed_forward(mixed), cast(Tensor, inject))
+    # Q4.6a: at an NV decode/VERIFY step the combine (attn_out's split-K partials summed in-kernel) and hc_ffn's norm + q8 are one kernel;
+    # the generic combine graph is then never read. NV_HC_COMBINE=0 = the generic combine in front of hc_norm_q8
+    B, T, C = x.shape
+    if NV_HC_COMBINE.value and self.hc_ffn.nv_ok(x) and (pd := split_k_partials(attn_out)) is not None and x.dtype == dtypes.float32:
+      tokens = cast(int, B * T)
+      h, *pre = hc_combine_norm_q8(x.reshape(tokens, C), pd, cast(Tensor, inject).reshape(tokens, -1), cast(Tensor, self.hc_ffn.nv_weight),
+                                   self.config.hc, self.config.norm_eps)
+      h = h.reshape(B, T, C)
+      mixed, inject = self.hc_ffn(h, pre=(pre[0], pre[1], pre[2]), keep_fp16=True)
+    else:
+      h = hc_combine(x, attn_out, cast(Tensor, inject))
+      mixed, inject = self.hc_ffn(h, keep_fp16=True)
+    # Q4.6a: at a decode/VERIFY step the expert sum, the shared expert's add and this combine are one kernel (NV_HC_FFN_FOLD=0: two)
+    fold = self.config.hc if NV_HC_FFN_FOLD.value and hasattr(self, 'ffn_gate_exps') and isinstance(T, int) and B * T <= NV_SMALL_T else 0
+    return hc_combine(h, self._feed_forward(mixed, fold), cast(Tensor, inject))
 
 NV_QSA_PREFILL = ContextVar("NV_QSA_PREFILL", 1)  # Q4.5b: HCTransformerBlock's prefill chunk: QSA bitmap + NV prefill attention; 0 = mask form
 QSA_GATHER_T = 8  # Q4.4a: the largest concrete chunk HCTransformerBlock attends through gathered rows (decode 1, VERIFY k+1, spec redos)

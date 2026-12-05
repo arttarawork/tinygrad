@@ -352,7 +352,7 @@ class TestHCMixer(unittest.TestCase):
         np.testing.assert_array_less(np.abs(deq(q, s) - lo[:, :rank] / (1 + np.exp(-lo[:, :rank]))), s.repeat(32, -1) * 0.5001)
         pg = rng.standard_normal((T, hc*dim, 1)).astype(np.float32)
         mixed = (xn / (1 + np.exp(-pg[..., 0]))).reshape(T, hc, dim).mean(1)
-        m, q, s = (t.numpy() for t in nv_hc.hc_mix_q8(Tensor(res), Tensor(inv.astype(np.float32)), Tensor(w), Tensor(pg), hc))
+        m, q, s = (t.numpy() for t in nv_hc.hc_mix_q8(Tensor(res), Tensor(inv.astype(np.float32)), Tensor(w), Tensor(pg), hc)[:3])
         np.testing.assert_allclose(m, mixed, rtol=1e-5, atol=1e-6)
         np.testing.assert_array_less(np.abs(deq(q, s) - mixed), s.repeat(32, -1) * 0.5001)
 
@@ -417,6 +417,86 @@ class TestHCMixer(unittest.TestCase):
     for k in ("hc_norm_q8_nv", "hc_lo_q8_nv", "hc_mix_q8_nv"): self.assertEqual(on.count(k), 1, on)
     for T, ctx in ((1, {"NV_HC_MIX": 0}), (8, {})):
       with self.subTest(T=T, ctx=ctx): self.assertFalse([k for k in names(T, **ctx) if k.startswith("hc_")])
+
+def _bound_globals(sink) -> tuple[int, ...]:
+  from tinygrad.codegen import full_rewrite_to_sink, ProgramInfo
+  from tinygrad.renderer.cstyle import CUDARenderer
+  from tinygrad.helpers import DEV
+  with mock.patch("tinygrad.runtime.support.compiler_cuda._get_server", return_value=None): r = CUDARenderer(DEV.target("NV", arch="sm_86"))
+  return ProgramInfo.from_sink(full_rewrite_to_sink(sink, r), r.target).globals
+
+def _ph(shape, dt, slot):
+  from tinygrad.uop.ops import UOp
+  return UOp.placeholder(shape, dt, slot=slot)
+
+@unittest.skipIf(__import__("sys").version_info < (3, 12), "the PYTHON emulator has no float16 before 3.12")
+class TestQ46aKernels(unittest.TestCase):
+  """Q4.6a: moe_route_nv (pairwise_topk + softmax over the k + the shared-expert gate) and hc_norm_q8's combine variant, on the PYTHON
+  emulator against numpy; every parameter bound (the jit binds by position); the sm_86 render"""
+  def _emulated(self):
+    import contextlib
+    from tinygrad.llm.kernels import nv_hc
+    from test.unit.test_llm_nv_norm import _emulated_warp_reduce
+    st = contextlib.ExitStack()
+    st.enter_context(mock.patch.object(nv_hc, "warp_reduce", _emulated_warp_reduce))
+    for k in ("_hc_norm_q8_kernel", "_moe_route_kernel"): st.enter_context(mock.patch.object(nv_hc, k, getattr(nv_hc, k).__wrapped__))
+    return st
+
+  def test_route_matches_numpy(self):
+    from tinygrad import Context
+    from tinygrad.llm.kernels import nv_hc
+    for tokens, E, k, D in ((1, 64, 8, 128), (3, 32, 4, 64)):
+      with self.subTest(tokens=tokens, E=E), Context(DEV="PYTHON"), self._emulated():
+        rng = np.random.default_rng(E)
+        logits = np.round(rng.standard_normal((tokens, E)), 1).astype(np.float32)  # rounded: ties at the k-th place happen
+        x, w = rng.standard_normal((tokens, D)).astype(np.float32), rng.standard_normal(D).astype(np.float32)
+        sel, probs, sg = (t.numpy() for t in nv_hc.moe_route(Tensor(logits), Tensor(x), Tensor(w), k))
+        for t in range(tokens):
+          lt = logits[t]
+          i = np.arange(E)
+          rank = ((lt[:, None] > lt[None, :]) | ((lt[:, None] == lt[None, :]) & (i[:, None] < i[None, :]))).sum(1)
+          want = np.argsort(rank)[E - k:]  # pairwise_topk: ascending rank, the top k last
+          np.testing.assert_array_equal(sel[t], want)
+          g = lt[want]
+          e = np.exp(g - g.max())
+          np.testing.assert_allclose(probs[t], e / e.sum(), rtol=1e-6, atol=1e-7)
+          np.testing.assert_allclose(sg[t, 0], 1 / (1 + np.exp(-(x[t] @ w))), rtol=1e-5)
+
+  def test_combine_norm_matches_numpy(self):
+    from tinygrad import Context
+    from tinygrad.llm.kernels import nv_hc
+    def deq(q, s): return (q.view(np.int8).reshape(*s.shape, 32) * s[..., None]).reshape(s.shape[0], -1)
+    for T, dim, C in ((1, 2048, 2), (3, 128, 4)):
+      with self.subTest(T=T, dim=dim), Context(DEV="PYTHON"), self._emulated():
+        rng, hc = np.random.default_rng(dim), 4
+        res, w = rng.standard_normal((T, hc*dim)).astype(np.float32), rng.uniform(.5, 1.5, hc*dim).astype(np.float32)
+        y, inj = rng.standard_normal((T, dim, C)).astype(np.float32), rng.standard_normal((T, hc)).astype(np.float32)
+        new = (res.reshape(T, hc, dim) + y.sum(-1)[:, None, :] * (2 / (1 + np.exp(-inj)))[..., None]).reshape(T, -1)
+        h, q, s, iv = (t.numpy() for t in nv_hc.hc_combine_norm_q8(Tensor(res), Tensor(y), Tensor(inj), Tensor(w), hc, 1e-6))
+        np.testing.assert_allclose(h, new, rtol=1e-6, atol=1e-6)
+        xs = new.reshape(T, hc, dim)
+        inv = 1 / np.sqrt((xs*xs).mean(-1) + 1e-6)
+        np.testing.assert_allclose(iv, inv, rtol=1e-5)
+        np.testing.assert_array_less(np.abs(deq(q, s) - (xs*inv[..., None]).reshape(T, -1) * w), s.repeat(32, -1) * 0.5001)
+
+  def test_every_parameter_bound_and_renders(self):
+    from test.unit.test_llm_nv_scan import _render_cuda
+    from tinygrad.llm.kernels import nv_hc
+    f32, u32, i32 = dtypes.float32, dtypes.uint32, dtypes.int32
+    hc, dim = 4, 2048
+    for T in (1, 3):
+      norm = nv_hc._hc_norm_q8_kernel(_ph((T, hc*dim//32, 8), u32, 0), _ph((T, hc*dim//32), f32, 1), _ph((T, hc), f32, 2),
+                                      _ph((T, hc*dim), f32, 3), _ph((hc*dim,), f32, 4), _ph((T, hc*dim), f32, 5), _ph((T, dim, 4), f32, 6),
+                                      _ph((T, hc), f32, 7), tokens=T, hc=hc, dim=dim, eps=1e-6)
+      route = nv_hc._moe_route_kernel(_ph((T, 8), i32, 0), _ph((T, 8), f32, 1), _ph((T, 1), f32, 2), _ph((T, 256), f32, 3),
+                                      _ph((T, dim), f32, 4), _ph((dim,), f32, 5), tokens=T, experts=256, k=8, dim=dim)
+      for sink, n in ((norm, 8), (route, 6)):
+        with self.subTest(T=T, kernel=sink.arg.name):
+          self.assertEqual(_bound_globals(sink), tuple(range(n)))
+          src = _render_cuda(sink)
+          self.assertIn("int lidx0 = threadIdx.x; /* 32 */", src)
+          self.assertIn("__shfl_xor_sync", src)
+          if sink is route: self.assertIn("__syncthreads", src)
 
 if __name__ == "__main__":
   unittest.main()

@@ -12,9 +12,11 @@ from tinygrad.helpers import ContextVar
 from tinygrad.uop.ops import AxisType, KernelInfo
 from tinygrad.llm.kernels.amd import Q8_GROUP_SIZE
 from tinygrad.llm.kernels.nv import warp_reduce
-from tinygrad.llm.kernels.nv_quant import Q8_WORD_LANES, _q8_pack
+from tinygrad.llm.kernels.nv_quant import Q8_WORD_LANES, _q8_pack, _fifo_put
 
 NV_HC_MIX = ContextVar("NV_HC_MIX", 1)  # 0 = the generic HCMixer graph
+NV_HC_FP16 = ContextVar("NV_HC_FP16", 1)  # Q4.6a: hc_ffn's kernel also writes the router's fp16 input; 0 = a generic cast kernel
+NV_HC_COMBINE = ContextVar("NV_HC_COMBINE", 1)  # Q4.6a: the attention-side combine folded into hc_ffn's norm kernel; 0 = two generic kernels
 
 def hc_mix_geometry_ok(dim:int, hc:int, rank:int) -> bool:
   """whole warps per stream (128 | dim), whole q8 groups in the rank (32 | rank), the inject logits inside one group's 8 lanes"""
@@ -33,25 +35,36 @@ def _q8_stores(q:UOp, scale:UOp, tok:UOp, grp:UOp, wl:UOp, vals:tuple[UOp, ...])
   return [q[tok, grp, wl].store(_q8_pack(vals, gscale)), scale[tok, grp].store(gscale)]  # scale: the same bits in the group's 8 lanes
 
 @functools.cache
-def _hc_norm_q8_kernel(q:UOp, scale:UOp, inv:UOp, res:UOp, weight:UOp, *, tokens:int, hc:int, dim:int, eps:float) -> UOp:
+def _hc_norm_q8_kernel(q:UOp, scale:UOp, inv:UOp, res:UOp, weight:UOp, new_res:UOp|None=None, y:UOp|None=None, inject:UOp|None=None, *,
+                       tokens:int, hc:int, dim:int, eps:float) -> UOp:
   """one block per token; virtual warp v (of hc*dim/128) owns words v*32 .. v*32+31, i.e. stream v // (dim/128). Phase 1: each lane's 4
   squares -> its virtual warp's butterfly sum in shared memory. Phase 2 (after the barrier the LOCAL store implies): a stream's sum of
   sums -> 1/sqrt(mean + eps) (hc_rms's rsqrt as sqrt then reciprocal) -> xn = res * inv * w quantized in place; inv per stream out for
-  hc_mix_q8, which recomputes xn rather than reading an fp32 copy of it."""
+  hc_mix_q8, which recomputes xn rather than reading an fp32 copy of it.
+  Q4.6a (new_res, y, inject all given): the hyper-connection combine in front, in model.py hc_combine's order: the residual is
+  res + (sum_c y[e, c]) * (2 * sigmoid(inject_s)) with y the producing gemv's split-K partials (tokens, dim, C); it is stored to new_res
+  and normed. The partial sum and the combine were two generic kernels in front of this one."""
   wps = dim // 128
   V = hc * wps
   warps = next(w for w in range(min(32, V), 0, -1) if V % w == 0)
   tok, warp, lane = UOp.range(tokens, 0, AxisType.GLOBAL), UOp.range(warps, 1, AxisType.LOCAL), UOp.range(32, -1, AxisType.WARP)
   wsum_buf = UOp.placeholder((V,), dtypes.float32, slot=50, addrspace=AddrSpace.LOCAL)
   vws = [j * warps + warp for j in range(V // warps)]
-  vals = [tuple(res[tok, (vw*32 + lane)*4 + i].load().float() for i in range(4)) for vw in vws]
+  def load(vw:UOp, i:int) -> UOp:
+    idx = (vw*32 + lane)*4 + i
+    x = res[tok, idx].load().float()
+    if y is None or inject is None: return x
+    ysum = sum((y[tok, idx - (vw // wps) * dim, c].load() for c in range(cast(int, y.shape[-1]))), UOp.const(0, dtypes.float32))
+    return x + ysum * (inject[tok, vw // wps].load().sigmoid() * 2)
+  vals = [tuple(load(vw, i) for i in range(4)) for vw in vws]
+  res_stores = [] if new_res is None else [new_res[tok, (vw*32 + lane)*4 + i].store(x) for vw, v in zip(vws, vals) for i, x in enumerate(v)]
   phase1 = UOp.group(*(wsum_buf[vw.valid(lane.eq(0))].store(warp_reduce(sum((x*x for x in v), UOp.const(0, dtypes.float32)), full_wave=True))
                        for vw, v in zip(vws, vals)))
   wsum = wsum_buf.after(phase1)
   def inv_of(s:UOp) -> UOp:
     total = sum((wsum[s*wps + j].load() for j in range(wps)), UOp.const(0, dtypes.float32))
     return ((total * (1.0 / dim)) + eps).sqrt().reciprocal()
-  stores = [inv[tok, lane.valid(warp.eq(0) & (lane < hc))].store(inv_of(lane.minimum(hc - 1)))]
+  stores = [inv[tok, lane.valid(warp.eq(0) & (lane < hc))].store(inv_of(lane.minimum(hc - 1))), *res_stores]
   for vw, v in zip(vws, vals):
     word = vw*32 + lane
     r = inv_of(vw // wps)
@@ -105,6 +118,17 @@ def hc_norm_q8(res:Tensor, weight:Tensor, hc:int, eps:float) -> tuple[Tensor, Te
   q, scale, inv = _run(functools.partial(_hc_norm_q8_kernel, tokens=tokens, hc=hc, dim=C // hc, eps=eps), outs, res, weight)
   return q, scale, inv
 
+def hc_combine_norm_q8(res:Tensor, y_partials:Tensor, inject:Tensor, weight:Tensor, hc:int, eps:float) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+  """Q4.6a: hc_combine(res, sum_c y_partials, inject) then hc_norm_q8 of it, one kernel. res (tokens, hc*dim) fp32, y_partials
+  (tokens, dim, C), inject (tokens, hc) -> (new residual (tokens, hc*dim) fp32, q, scale, inv)"""
+  tokens, C = cast(tuple[int, int], res.shape)
+  d = res.device
+  outs = [Tensor.empty(tokens, C // 32, 8, dtype=dtypes.uint32, device=d), Tensor.empty(tokens, C // 32, dtype=dtypes.float32, device=d),
+          Tensor.empty(tokens, hc, dtype=dtypes.float32, device=d)]
+  got = Tensor.custom_kernel(*outs, res, weight, Tensor.empty(tokens, C, dtype=dtypes.float32, device=d), y_partials, inject,
+                             fxn=functools.partial(_hc_norm_q8_kernel, tokens=tokens, hc=hc, dim=C // hc, eps=eps))
+  return got[5], got[0], got[1], got[2]
+
 def hc_lo_q8(partials:Tensor, rank:int, hc:int) -> tuple[Tensor, Tensor, Tensor|None]:
   """the down gemv's partials (tokens, rank + n_inject, C) -> (q, scale) of silu(lo[:rank]), inject (tokens, n_inject) or None"""
   tokens, rows, C = cast(tuple[int, int, int], partials.shape)
@@ -115,13 +139,73 @@ def hc_lo_q8(partials:Tensor, rank:int, hc:int) -> tuple[Tensor, Tensor, Tensor|
                                                                                 hc=hc, C=C))
   return got[0], got[1], (got[3] if n_inject else None)
 
-def hc_mix_q8(res:Tensor, inv:Tensor, weight:Tensor, gate_partials:Tensor, hc:int, want_fp16:bool=False) -> tuple[Tensor, Tensor, Tensor]:
-  """-> mixed (tokens, dim) fp32 (want_fp16: its fp16 copy instead) and its (q, scale) -- quantized from the fp32 values either way"""
+def hc_mix_q8(res:Tensor, inv:Tensor, weight:Tensor, gate_partials:Tensor, hc:int, want_fp16:bool=False,
+              keep_fp16:bool=False) -> tuple[Tensor, Tensor, Tensor, Tensor|None]:
+  """-> mixed (tokens, dim) fp32 (want_fp16: its fp16 copy instead) and its (q, scale) -- quantized from the fp32 values either way --
+  and (keep_fp16, Q4.6a) the fp16 copy next to the fp32 mixed (the MoE router's f16 gemv input), else None"""
   tokens, C = cast(tuple[int, int], res.shape)
   dim, d = C // hc, res.device
   outs = [Tensor.empty(tokens, dim, dtype=dtypes.float32, device=d), Tensor.empty(tokens, dim // 32, 8, dtype=dtypes.uint32, device=d),
           Tensor.empty(tokens, dim // 32, dtype=dtypes.float32, device=d)]
-  extra = [Tensor.empty(tokens, dim, dtype=dtypes.float16, device=d)] if want_fp16 else []
   fxn = functools.partial(_hc_mix_q8_kernel, tokens=tokens, hc=hc, dim=dim, C=cast(int, gate_partials.shape[-1]))
+  extra = [Tensor.empty(tokens, dim, dtype=dtypes.float16, device=d)] if want_fp16 or keep_fp16 else []
   got = Tensor.custom_kernel(*outs, res, inv, weight, gate_partials, *extra, fxn=fxn)
-  return (got[7] if want_fp16 else got[0]), got[1], got[2]
+  return (got[7] if want_fp16 else got[0]), got[1], got[2], (got[7] if keep_fp16 and not want_fp16 else None)
+
+# Q4.6a: an fp32 mixer output -> the fp16 copy its kernel also wrote (bounded FIFO, nv_quant's idiom: read back within the same block)
+_fp16_copies: dict[UOp, UOp] = {}
+
+def register_fp16_copy(x:Tensor, x16:Tensor) -> None: _fifo_put(_fp16_copies, x.uop, x16.uop)
+def fp16_copy(x:Tensor) -> Tensor|None: return None if (u := _fp16_copies.get(x.uop)) is None else Tensor(u)
+
+# ******** Q4.6a: the MoE routing of a decode/VERIFY step as one kernel ********
+
+NV_MOE_ROUTE = ContextVar("NV_MOE_ROUTE", 1)  # 0 = the generic top-k + softmax + shared-expert gate (5-6 small kernels per block)
+
+@functools.cache
+def _moe_route_kernel(sel:UOp, probs:UOp, sg:UOp, logits:UOp, x:UOp, wsh:UOp, *, tokens:int, experts:int, k:int, dim:int) -> UOp:
+  """one block of `experts` threads per token, thread j = expert j. Its rank among the router logits is model.py pairwise_topk's
+  (#i with l_j > l_i, or l_j == l_i and j < i; one REDUCE loop over the row). Each thread stores its logit and id at slot `rank` of
+  shared memory (a permutation: no gate), so after the barrier slots experts-k .. experts-1 are the top k in pairwise_topk's ascending
+  order; thread s < k writes sel[s] and probs[s] = exp(l - max) / sum over the k (softmax's ops in its order). The shared-expert gate
+  sg = sigmoid(sum_d x[d] * wsh[d]) rides along (per-thread strided partial, warp butterfly, one shared slot per warp)."""
+  warps = experts // 32
+  tok, warp, lane = UOp.range(tokens, 0, AxisType.GLOBAL), UOp.range(warps, 1, AxisType.LOCAL), UOp.range(32, -1, AxisType.WARP)
+  tid = warp * 32 + lane
+  lj = logits[tok, tid].load()
+  acc = UOp.placeholder((1,), dtypes.int32, slot=1, addrspace=AddrSpace.REG)
+  acc = acc.after(acc.after(tok).store(acc.const_like(0)))
+  i = UOp.range(experts, 2, AxisType.REDUCE)
+  li = logits[tok, i].load()
+  beat = (lj > li) | (lj.eq(li) & (tid < i))
+  acc = acc.after(acc[0].store(acc.after(i)[0].load() + beat.where(1, 0)).end(i))
+  rank = acc[0].load().maximum(0).minimum(experts - 1)
+  part = sum((x[tok, tid + experts * r].load().float() * wsh[tid + experts * r].load() for r in range(dim // experts)),
+             UOp.const(0, dtypes.float32))
+  sv = UOp.placeholder((experts,), dtypes.float32, slot=10, addrspace=AddrSpace.LOCAL)
+  si = UOp.placeholder((experts,), dtypes.int32, slot=11, addrspace=AddrSpace.LOCAL)
+  ws = UOp.placeholder((warps,), dtypes.float32, slot=12, addrspace=AddrSpace.LOCAL)
+  # ws[warp]: every lane stores the same butterfly total (a lane gate on an index without the lane would be dropped, see nv_qsa)
+  bar = UOp.group(sv[rank].store(lj), si[rank].store(tid.cast(dtypes.int32)), ws[warp].store(warp_reduce(part, full_wave=True))).barrier()
+  sv, si, ws = sv.after(bar), si.after(bar), ws.after(bar)
+  m = sv[experts - 1].load()
+  total = sum(((sv[experts - k + s].load() - m).exp() for s in range(k)), UOp.const(0, dtypes.float32))
+  s_own = tid.minimum(k - 1)
+  dot = sum((ws[w].load() for w in range(warps)), UOp.const(0, dtypes.float32))
+  stores = [sel[tok, tid.valid(tid < k)].store(si[experts - k + s_own].load()),
+            probs[tok, tid.valid(tid < k)].store((sv[experts - k + s_own].load() - m).exp() / total),
+            sg[tok, tid.valid(tid.eq(0))].store(dot.sigmoid())]
+  return UOp.group(*stores).end(lane, warp, tok).sink(arg=KernelInfo(name="moe_route_nv", opts_to_apply=()))
+
+def moe_route_ok(experts:int, k:int, dim:int) -> bool: return experts % 32 == 0 and experts <= 1024 and 0 < k <= 32 and dim % experts == 0
+
+def moe_route(logits:Tensor, x:Tensor, wsh:Tensor, k:int) -> tuple[Tensor, Tensor, Tensor]:
+  """logits (tokens, E) fp32 router output, x (tokens, D) fp32 the FFN input, wsh (D,) fp32 the shared-expert gate weight ->
+  sel (tokens, k) int32 (pairwise_topk's order), probs (tokens, k) fp32 (softmax over the k), sg (tokens, 1) fp32 = sigmoid(x . wsh)"""
+  tokens, E = cast(tuple[int, int], logits.shape)
+  d = logits.device
+  outs = [Tensor.empty(tokens, k, dtype=dtypes.int32, device=d), Tensor.empty(tokens, k, dtype=dtypes.float32, device=d),
+          Tensor.empty(tokens, 1, dtype=dtypes.float32, device=d)]
+  got = Tensor.custom_kernel(*outs, logits, x, wsh, fxn=functools.partial(_moe_route_kernel, tokens=tokens, experts=E, k=k,
+                                                                          dim=cast(int, x.shape[-1])))
+  return got[0], got[1], got[2]
