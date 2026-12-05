@@ -322,6 +322,8 @@ def extract_images(messages:list[dict]) -> list[bytes]:
         url = c["video_url"]["url"] if isinstance(c["video_url"], dict) else c["video_url"]
         path = url.removeprefix("file://")
         if path.startswith("/"):
+          # off by default: the server listens beyond loopback and a path lets any client make it read local files
+          if not int(os.environ.get("VIDEO_LOCAL_FILES", "0")): raise ImageError("local video paths are off (VIDEO_LOCAL_FILES=1)", code="invalid_video")
           try: images.append(VideoBytes(pathlib.Path(path).read_bytes()))
           except OSError as e: raise ImageError(f"could not read video file {path[:80]!r}: {e}", code="invalid_video") from e
         else: images.append(VideoBytes(_fetch_image_url(url, VIDEO_URL_MAX_BYTES)))
@@ -960,7 +962,7 @@ class Handler(HTTPRequestHandler):
             video_texts.append("".join(f"<{t:.1f} seconds>{VIDEO_PLACEHOLDER}" for t in stamps))
             continue
           patches, grid = load_image(data, self.server.vision_max_pixels, self.server.vision_min_pixels)
-          loaded.append((image_hash(data), patches, grid, self.server.image_pad_id))
+          loaded.append((image_hash(data), patches, grid, self.server.image_pad_id))  # type: ignore[arg-type]
         if video_texts: expand_video_placeholders(body["messages"], video_texts)
       except ImageError as e:
         return self._send_error(400, image_error_response(str(e), e.code))

@@ -1,3 +1,5 @@
+import os
+import unittest.mock
 # T5.4 (VISION_DESIGN.md section 2.1/2.4): server/CLI vision wiring -- pure-function unit tests plus a couple of
 # HTTP-level 400/capability checks in the T4.80 TestLMStudioShim style (test/unit/test_llm_server.py). No real
 # model/encoder: stubs only.
@@ -98,8 +100,11 @@ class TestVideoPrompt(unittest.TestCase):
     with tempfile.NamedTemporaryFile(suffix=".mp4") as f:
       f.write(b"local-bytes")
       f.flush()
-      for url in (f.name, "file://" + f.name):
-        self.assertEqual(extract_images([{"role": "user", "content": [{"type": "video_url", "video_url": url}]}]), [b"local-bytes"])
+      with self.assertRaises(ImageError):  # disabled by default
+        extract_images([{"role": "user", "content": [{"type": "video_url", "video_url": f.name}]}])
+      with unittest.mock.patch.dict(os.environ, {"VIDEO_LOCAL_FILES": "1"}):
+        for url in (f.name, "file://" + f.name):
+          self.assertEqual(extract_images([{"role": "user", "content": [{"type": "video_url", "video_url": url}]}]), [b"local-bytes"])
     with self.assertRaises(ImageError):
       extract_images([{"role": "user", "content": [{"type": "video_url", "video_url": "/nonexistent/clip.mp4"}]}])
 
