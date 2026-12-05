@@ -5,18 +5,18 @@ CPU form) against the generic graph, (3) the routed experts' sel-indexed gemvs, 
 import hashlib, unittest
 from unittest import mock
 import numpy as np
-from tinygrad import Tensor, nn, dtypes
+from tinygrad import Tensor, UOp, nn, dtypes
 from tinygrad.llm.gguf import ggml_data_to_tensor
-from tinygrad.llm.kernels.amd import Linear, Q4_K
+from tinygrad.llm.kernels.amd import Linear, Q4_K, Q6_K
 from tinygrad.llm.model import TransformerConfig, SSMConfig, HCGatedDeltaNetBlock
 
 Q8_0 = 8
 
 def _raw(rng:np.random.Generator, rows:int, in_features:int, ggml_type:int) -> Tensor:
   """random packed blocks with finite fp16 scales, as a realized byte buffer at a 4-byte offset (like gguf.py's staged batches)"""
-  block_bytes, elems = {Q8_0: (34, 32), Q4_K: (144, 256)}[ggml_type]
+  block_bytes, elems = {Q8_0: (34, 32), Q4_K: (144, 256), Q6_K: (210, 256)}[ggml_type]
   b = rng.integers(0, 256, (rows * in_features // elems, block_bytes), dtype=np.uint8)
-  b[:, 0:2] = np.frombuffer(np.float16(0.01).tobytes(), dtype=np.uint8)
+  b[:, (208 if ggml_type == Q6_K else 0):(210 if ggml_type == Q6_K else 2)] = np.frombuffer(np.float16(0.01).tobytes(), dtype=np.uint8)
   if ggml_type == Q4_K: b[:, 2:4] = np.frombuffer(np.float16(0.002).tobytes(), dtype=np.uint8)
   return Tensor(np.pad(b.reshape(-1), (4, 0))).contiguous().realize()[4:]
 
@@ -515,6 +515,88 @@ class TestQ46aKernels(unittest.TestCase):
           self.assertIn("int lidx0 = threadIdx.x; /* 32 */", src)
           self.assertIn("__shfl_xor_sync", src)
           if sink is route: self.assertIn("__syncthreads", src)
+
+@unittest.skipIf(__import__("sys").version_info < (3, 12), "the PYTHON emulator has no float16 before 3.12")
+class TestHCUpMix(unittest.TestCase):
+  """Q4.8a: hc_up_mix_nv (hc_lo_q8 + the up gemv + hc_mix_q8 in one launch) at the real rank (256) on the PYTHON emulator against
+  NV_HC_UP_MIX=0 -- bit-identical mixed, its q8 and the inject logits; every parameter bound; the sm_86 render; the routing"""
+  DIM, HC, RANK = 128, 4, 256
+  def _mixer(self, inject:bool, up_type:int):
+    from tinygrad.llm.model import HCMixer
+    m = HCMixer(self.DIM, self.HC, self.RANK, 1e-6, inject=inject)
+    rng = np.random.default_rng(1)
+    for lin, rows, cols, t in ((m.down, self.RANK + (self.HC if inject else 0), self.HC * self.DIM, Q8_0), (m.up, self.HC * self.DIM, self.RANK, up_type)):
+      lin.set_quantized(ggml_data_to_tensor(_raw(rng, rows, cols, t), rows * cols, t).reshape(rows, cols))
+    m.norm["weight"] = Tensor(rng.uniform(0.5, 1.5, self.HC * self.DIM).astype(np.float32)).realize()
+    with mock.patch("tinygrad.llm.model.nv_quant_supported", return_value=True): m.prepare_nv()
+    return m
+
+  def _emulated(self):
+    from tinygrad.llm.kernels import nv_hc
+    st = TestHCMixer._emulated(self)
+    st.enter_context(mock.patch.object(nv_hc, "_hc_up_mix_kernel", nv_hc._hc_up_mix_kernel.__wrapped__))
+    st.enter_context(mock.patch.object(nv_hc, "_sum8", self._emulated_sum8))
+    return st
+
+  @staticmethod
+  def _emulated_sum8(val):
+    """_sum8 on the emulator: the first add reads the lane's own value back from the exchange buffer, as __fadd_rn keeps it from fusing with
+    the dot's last multiply (the emulator fuses a*b+c into one MULACC: one rounding, as an nvcc fma would)"""
+    from tinygrad.uop.ops import Ops, AxisType
+    from tinygrad.dtype import AddrSpace
+    from test.unit.test_llm_nv_norm import _emulated_warp_reduce, _emu_slot
+    rngs = {u.arg[-1]: u for u in val.toposort() if u.op is Ops.RANGE}
+    tid = rngs[AxisType.LOCAL] * 32 + rngs[AxisType.WARP]
+    buf = UOp.placeholder((rngs[AxisType.LOCAL].src[0].arg * 32,), dtypes.float32, slot=next(_emu_slot), addrspace=AddrSpace.LOCAL)
+    ex = buf.after(buf[tid].store(val))
+    return _emulated_warp_reduce(ex[tid].load() + ex[tid + 4 - (tid // 4) % 2 * 8].load(), offsets=(2, 1))
+
+  def test_matches_three_kernels_on_emulator(self):
+    from tinygrad import Context
+    from tinygrad.llm.kernels.nv_quant import q8_quantize
+    from tinygrad.uop.ops import Ops
+    for T, inject, fp16, up_type in ((1, True, False, Q6_K), (2, True, True, Q8_0), (1, False, False, Q6_K)):
+      with self.subTest(T=T, inject=inject, fp16=fp16, up_type=up_type), Context(DEV="PYTHON"):
+        m = self._mixer(inject, up_type)
+        res = Tensor(np.random.default_rng(T).standard_normal((1, T, self.HC * self.DIM)).astype(np.float32)).realize()
+        outs = []
+        for on in (0, 1):
+          with self._emulated(), Context(NV_HC_UP_MIX=on):
+            mixed, inj = m(res, fp16)
+            self.assertEqual(bool(on), any(u.op is Ops.SINK and getattr(u.arg, "name", "") == "hc_up_mix_nv" for u in mixed.uop.toposort()))
+            q, s = q8_quantize(mixed, T, self.DIM)  # the q8 the kernel registered for the block's consumers
+            outs.append([t.numpy() for t in (mixed, q, s, *([] if inj is None else [inj]))])
+        self.assertEqual(len(outs[0]), 3 + inject)
+        for a, b in zip(*outs): np.testing.assert_array_equal(a, b)
+        self.assertTrue(np.isfinite(outs[1][0].astype(np.float32)).all() and np.abs(outs[1][0]).max() > 0)
+
+  def test_routing(self):
+    from test.unit.test_llm_nv_quant import _decode_census, _nv_gates_open
+    from tinygrad import Context
+    m = self._mixer(True, Q6_K)
+    def names(T:int, **ctx) -> list[str]:
+      with _nv_gates_open(), Context(**ctx): return _decode_census(m(Tensor.empty(1, T, self.HC * self.DIM))[0].contiguous())
+    on, off = names(1), names(1, NV_HC_UP_MIX=0)
+    self.assertEqual([k for k in on if k.startswith(("hc_", "linear_"))], ["hc_norm_q8_nv", "linear_q8_0_nv", "hc_up_mix_nv"], on)
+    for k in ("hc_lo_q8_nv", "linear_q6_nv", "hc_mix_q8_nv"): self.assertEqual(off.count(k), 1, off)
+    self.assertEqual(len(off) - len(on), 2)
+
+  def test_every_parameter_bound_and_renders(self):
+    from test.unit.test_llm_nv_scan import _render_cuda
+    from tinygrad.llm.kernels import nv_hc
+    f32, u32, f16, u8, u16 = dtypes.float32, dtypes.uint32, dtypes.float16, dtypes.uint8, dtypes.uint16
+    hc, dim, rank = 4, 2048, 256
+    for T, fp16, n_inject, up_type in ((1, True, hc, Q6_K), (3, False, hc, Q8_0), (1, False, 0, Q8_0), (2, True, 0, Q6_K)):
+      raw = _ph((hc*dim*210//2,), u16, 4) if up_type == Q6_K else _ph((hc*dim*rank//32*34,), u8, 4)
+      ps = [_ph((T, dim), f32, 0), _ph((T, dim//32, 8), u32, 1), _ph((T, dim//32), f32, 2), _ph((T, rank+n_inject, 8), f32, 3), raw,
+            _ph((T, hc*dim), f32, 5), _ph((T, hc), f32, 6), _ph((hc*dim,), f32, 7)]
+      if fp16: ps.append(_ph((T, dim), f16, len(ps)))
+      if n_inject: ps.append(_ph((T, n_inject), f32, len(ps)))
+      sink = nv_hc._hc_up_mix_kernel(*ps, tokens=T, hc=hc, dim=dim, C=8, ggml_type=up_type, n_inject=n_inject, fp16=fp16)
+      with self.subTest(T=T, fp16=fp16, n_inject=n_inject, up_type=up_type):
+        self.assertEqual(_bound_globals(sink), tuple(range(len(ps))))
+        src = _render_cuda(sink)
+        for frag in ("int lidx0 = threadIdx.x; /* 32 */", "__shfl_xor_sync", "__fadd_rn", "__syncthreads", "__dp4a"): self.assertIn(frag, src)
 
 if __name__ == "__main__":
   unittest.main()

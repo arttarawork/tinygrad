@@ -646,11 +646,9 @@ def ffn_act_q8(gate_partials:Tensor, up_partials:Tensor, tokens:int, hidden_dim:
   outs = Tensor.custom_kernel(q, scale, gate_partials, up_partials, *extra, fxn=fxn)
   return tuple(outs[:2] + outs[4:])
 
-@functools.cache
-def _quant_decode_kernel(out:UOp, raw:UOp, xq:UOp, xd:UOp, grid:UOp|None=None, *, out_features:int, in_features:int, ggml_type:int,
-                          rows_per_warp:int=1, sel:UOp|None=None, act_div:int=1, experts:int=0, order:UOp|None=None, start:UOp|None=None,
-                          warps:int=1, subwarp:int=0) -> UOp:
-  # grid: the IQ3 codebook (nv.py iq_grid) as a 5th kernel input for IQ3_XXS/IQ3_S (T4.98k), None for every other format
+def _make_group_dot(raw:UOp, grid:UOp|None, ggml_type:int, in_features:int) -> Callable[..., UOp]:
+  """Q4.8a: _quant_decode_kernel's per-format group_dot(token, output row, group, xwords, xs) -> fp32, moved out unchanged so the qwen4exp
+  fused mixer kernel (nv_hc._hc_up_mix_kernel) dots the same rows with the same ops"""
   group_count = in_features // Q8_GROUP_SIZE
   def group_dot(token:UOp, output:UOp, group:UOp, xwords:UOp, xs:UOp) -> UOp:
     # T4.125d: xwords (the activation words) and xs (its scale) are hoisted into _decode_linear and passed in --
@@ -838,6 +836,16 @@ def _quant_decode_kernel(out:UOp, raw:UOp, xq:UOp, xd:UOp, grid:UOp|None=None, *
     scale_word = raw[base16 + 96 + subgroup]
     scales = [((scale_word >> (8*i)) & 0xff).cast(dtypes.uint8).bitcast(dtypes.int8).float() for i in range(2)]
     return (dots[0].float()*scales[0] + dots[1].float()*scales[1]) * xs * _half(raw[base16 + 104])
+  return group_dot
+
+
+@functools.cache
+def _quant_decode_kernel(out:UOp, raw:UOp, xq:UOp, xd:UOp, grid:UOp|None=None, *, out_features:int, in_features:int, ggml_type:int,
+                          rows_per_warp:int=1, sel:UOp|None=None, act_div:int=1, experts:int=0, order:UOp|None=None, start:UOp|None=None,
+                          warps:int=1, subwarp:int=0) -> UOp:
+  # grid: the IQ3 codebook (nv.py iq_grid) as a 5th kernel input for IQ3_XXS/IQ3_S (T4.98k), None for every other format
+  group_count = in_features // Q8_GROUP_SIZE
+  group_dot = _make_group_dot(raw, grid, ggml_type, in_features)
   names = {Q4_K: "linear_q4_k_nv", Q5_K: "linear_q5_k_nv", IQ4_XS: "linear_iq4_xs_nv", Q6_K: "linear_q6_nv",
            Q8_0: "linear_q8_0_nv", Q4_0: "linear_q4_0_nv", Q4_1: "linear_q4_1_nv", IQ4_NL: "linear_iq4_nl_nv",
            Q3_K: "linear_q3_k_nv", IQ3_XXS: "linear_iq3_xxs_nv", IQ3_S: "linear_iq3_s_nv"}

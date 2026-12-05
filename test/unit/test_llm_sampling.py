@@ -126,7 +126,7 @@ class TestNVSampleKernels(unittest.TestCase):
     from tinygrad.llm.kernels import nv_sample
     with contextlib.ExitStack() as stack:
       stack.enter_context(mock.patch.object(nv_sample, "_xor", self._emulated_xor))
-      for n in ("_head_max_kernel", "_head_draw_kernel", "_head_pick_kernel"):  # uncached: the emulated shuffle built in
+      for n in ("_head_max_kernel", "_head_draw_kernel", "_head_pick_kernel", "_radix_pass_kernel"):  # uncached: the emulated shuffle built in
         stack.enter_context(mock.patch.object(nv_sample, n, getattr(nv_sample, n).__wrapped__))
       yield
 
@@ -204,3 +204,44 @@ class TestNVSampleKernels(unittest.TestCase):
     self.assertEqual(names(Tensor([0.7])), (["head_max_nv", "head_draw_nv", "head_pick_nv"], True))
     self.assertEqual(names(None), (["head_max_nv", "head_pick_nv"], False))
     self.assertEqual(names(Tensor([0.7]), Tensor([1.5]))[0], [])
+
+class TestNVSampleFilter(unittest.TestCase):
+  """Q4.8a: nv_sample_filtered (head_max_nv, 16 radix_pass_nv, head_draw_nv with the top_k / top_p cut, head_pick_nv) EXECUTED on the
+  PYTHON emulator against forward()'s generic graph ((temp > 0).where(sample_logits(.., filt), argmax)) from the same uniforms, on flat
+  logits where the cut decides the pick (the unfiltered draw differs). top_k counts are exact; the top_p masses are summed in another order,
+  so a top_p cut within float rounding of its target could differ (not hit here). ~2 min per case on the emulator: one case per test."""
+  def _check(self, top_k:int, top_p:float):
+    import numpy as np
+    from tinygrad.llm.model import sample_logits, split_temp
+    from tinygrad.llm.kernels.nv_sample import nv_sample_filtered
+    src = Tensor((np.random.default_rng(0).standard_normal((2, 2048, 2)) * 0.4).astype(np.float32), device="PYTHON")
+    logits = src.sum(-1)
+    t3 = Tensor([1.0, top_k, top_p], device="PYTHON").realize()
+    t, filt = split_temp(t3)
+    Tensor.manual_seed(7)
+    want = (t > 0).reshape(1, 1).where(sample_logits(logits, t, 0.0, filt), logits.argmax(-1, keepdim=True)).numpy()
+    Tensor.manual_seed(7)
+    unfiltered = sample_logits(logits, t, 0.0).numpy()
+    Tensor.manual_seed(7)
+    with TestNVSampleKernels()._emulated(): got = nv_sample_filtered(logits, t3, 0.0, src).numpy()
+    self.assertEqual(got.dtype, want.dtype)
+    self.assertEqual(got.tolist(), want.tolist())
+    self.assertNotEqual(got.tolist(), unfiltered.tolist())  # the cut changed the pick
+
+  @unittest.skipIf(sys.version_info < (3, 12), "the PYTHON emulator")
+  def test_top_k(self): self._check(3, 1.0)
+  @unittest.skipIf(sys.version_info < (3, 12), "the PYTHON emulator")
+  def test_top_p(self): self._check(0, 0.3)
+  @unittest.skipIf(sys.version_info < (3, 12), "the PYTHON emulator")
+  def test_top_k_then_top_p(self): self._check(50, 0.2)
+
+  def test_every_parameter_bound(self):
+    from tinygrad.llm.kernels.nv_sample import nv_sample_filtered
+    tok = nv_sample_filtered(Tensor.empty(1, 248320), Tensor.empty(3), 0.05, Tensor.empty(1, 248320, 5))
+    calls = [u.src[0] for u in tok.uop.toposort() if u.op is Ops.CALL and u.src[0].arg.name.endswith("_nv")]
+    self.assertEqual(sorted(c.arg.name for c in calls), sorted(["head_max_nv", "head_draw_nv", "head_pick_nv"] + ["radix_pass_nv"] * 16))
+    from test.unit.test_qwen4_decode_glue import _bound_globals
+    def n_params(sink) -> int: return len([u for u in sink.toposort() if u.op is Ops.PARAM])
+    for sink in {(c.arg.name, n_params(c)): c for c in calls}.values():  # each kernel and radix variant (3 / 6 / 7 parameters) once
+      n = n_params(sink)
+      with self.subTest(kernel=sink.arg.name, params=n): self.assertEqual(_bound_globals(sink), tuple(range(n)))
