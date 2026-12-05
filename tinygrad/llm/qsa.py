@@ -30,11 +30,13 @@ from tinygrad.llm.kernels.nv_gemm import nv_wmma_f16, f16_weight
 # 0 = the layout before (k_raw + k_pool fp32, one row per cell), bit-identical. The fp16 pooled keys move selection scores in the last bits.
 QSA_STATE_COMPACT = ContextVar("QSA_STATE_COMPACT", 1)
 
-def _rope(x:Tensor, pos:Tensor, inv_freq:Tensor) -> Tensor:
+def _rope(x:Tensor, pos:Tensor, inv_freq:Tensor, mrope:bool=False) -> Tensor:
   """NEOX rope on the first 2*len(inv_freq) dims of x's last axis (pairs i, i+rope_dim/2), the rest passes through.
-  pos broadcasts against x's leading axes (one entry per row). Same float(pos) * inv_freq product as precompute_freqs_cis."""
+  pos broadcasts against x's leading axes (one entry per row). Same float(pos) * inv_freq product as precompute_freqs_cis.
+  mrope (Q4.3c): pos has a trailing (t, h, w) axis and pair i rotates by axis i % 3 (IMROPE, sections [11, 11, 10]: model.mrope_freqs_cis)."""
   r = inv_freq.shape[0]
   ang = pos.float().unsqueeze(-1) * inv_freq
+  if mrope: ang = ((Tensor.arange(r) % 3).reshape(1, r) == Tensor.arange(3).reshape(3, 1)).where(ang, 0.0).sum(-2)  # type: ignore[operator]
   cos, sin = ang.cos(), ang.sin()
   x1, x2 = x[..., :r], x[..., r:2*r]
   return (x1 * cos - x2 * sin).cat(x2 * cos + x1 * sin, x[..., 2*r:], dim=-1)
@@ -117,16 +119,21 @@ class QSAIndexer:
     new = (d < T).unsqueeze(-1).where(kp.cat(kp)[off:off + R], self.k_raw)  # type: ignore[operator]
     return Tensor(self.k_raw.uop.after(self.k_raw.uop.store(new.uop)))
 
-  def _write_and_query(self, x:Tensor, start_pos:int|UOp, pos:Tensor, rope_delta:int|UOp, nv:bool=False) -> tuple[Tensor, Tensor, Tensor]:
+  def _write_and_query(self, x:Tensor, start_pos:int|UOp, pos:Tensor, rope_delta:int|UOp|Tensor, nv:bool=False) -> tuple[Tensor, Tensor, Tensor]:
     """Writes this chunk's indexer rows; returns (k_pool after the store, q (T, H, Dk) normed + roped queries, qpos (T,) cache ranks).
-    nv (Q4.6a, a concrete decode/VERIFY run on the NV select path): everything after the raw-key store as one qsa_prep_nv launch"""
+    nv (Q4.6a, a concrete decode/VERIFY run on the NV select path): everything after the raw-key store as one qsa_prep_nv launch.
+    rope_delta: rope position - cache rank (int/Variable), or (Q4.3c, an image-prompt chunk) a (W, 3) int32 tensor of M-RoPE (t, h, w)
+    positions, row i = cell start_pos - (pool-1) + i, W >= max chunk + pool - 1: queries rotate by their own row, a pooled key by its
+    first member's row (llama.cpp memory-hybrid-idx.cpp:871-891); ranks (visibility, pools) do not move. Always the generic graph."""
     B, T, _ = x.shape
     assert B == 1, "QSA indexer cache is single-sequence"
     assert x.max_shape[1] <= self.max_chunk, f"chunk bound {x.max_shape[1]} > max_chunk {self.max_chunk}"
     P, Dk, end = self.pool, self.head_dim, start_pos + T
     inv_freq = 1.0 / (self.rope_theta ** ((pos[:self.rope_dim // 2] * 2).float() / self.rope_dim))  # == rope_inv_freq (no yarn)
     qpos = pos[:T] + start_pos  # type: ignore[operator]  # (T,) cache rank of each query
-    prep = nv and NV_QSA_PREP.value and self.nv_prep is not None and qsa_prep_ok(Dk, self.rope_dim // 2)
+    pos3 = rope_delta if isinstance(rope_delta, Tensor) else None
+    if pos3 is not None: assert pos3.shape[0] >= x.max_shape[1] + P - 1, f"M-RoPE rows {pos3.shape} < chunk + {P - 1}"
+    prep = pos3 is None and nv and NV_QSA_PREP.value and self.nv_prep is not None and qsa_prep_ok(Dk, self.rope_dim // 2)
     if prep and NV_QSA_PROJ.value and self.nv_qk_cat is not None and (x16 := fp16_copy(x)) is not None:
       q, k_pool = qsa_prep(qsa_proj(x16, self.nv_qk_cat), self.k_raw, self.k_pool, *cast(tuple[Tensor, Tensor, Tensor], self.nv_prep), start_pos,
                            rope_delta, self.n_heads, P, (self.q_norm.eps, self.k_norm.eps), store_k=True, compact=self.compact)
@@ -144,19 +151,25 @@ class QSAIndexer:
       c0 = (j0 * P) % R
       window = k_raw.cat(k_raw)[c0:c0 + P * n].float().reshape(n, P, Dk).mean(1)                    # (n, Dk)
       jpos = pos[:n] + j0  # type: ignore[operator]
-      pooled = _rope(self.k_norm(window), jpos * P + rope_delta, inv_freq).cast(self.k_pool.dtype)  # type: ignore[operator]
+      if pos3 is None: pooled = _rope(self.k_norm(window), jpos * P + rope_delta, inv_freq)  # type: ignore[operator]
+      else:  # pool j's first member P*j sits in row P*j - start_pos + P-1 in [0, P*n) of pos3
+        first = pos3.gather(0, (jpos * P - start_pos + (P - 1)).unsqueeze(-1).expand(n, 3))  # type: ignore[operator]
+        pooled = _rope(self.k_norm(window), first, inv_freq, mrope=True)
+      pooled = pooled.cast(self.k_pool.dtype)
       rows = self.k_pool[j0:j0 + n]
       k_pool = Tensor(self.k_pool.uop.after(rows.uop.store((jpos < end // P).unsqueeze(-1).where(pooled, rows).uop)))  # type: ignore[operator]
     else:
       # 2. for every cell c of the chunk the pooled key of cells c-P+1..c, rotated to c-P+1; read only where c ends a pool
       window = Tensor.stack(*[k_raw[start_pos+k:end+k] for k in range(P)]).float().mean(0)            # (T, Dk)
-      pooled = _rope(self.k_norm(window), qpos - (P - 1) + rope_delta, inv_freq)  # type: ignore[operator]
+      if pos3 is None: pooled = _rope(self.k_norm(window), qpos - (P - 1) + rope_delta, inv_freq)  # type: ignore[operator]
+      else: pooled = _rope(self.k_norm(window), pos3[:T], inv_freq, mrope=True)  # cell t's window starts at cell t-(P-1) = row t
       k_pool = Tensor(self.k_pool.uop.after(self.k_pool[start_pos:end].uop.store(pooled.cast(self.k_pool.dtype).uop)))
     q = self.q_norm(self._proj(self.q_proj, 0, x)[0].float().reshape(T, self.n_heads, Dk))
-    q = _rope(q, (qpos + rope_delta).unsqueeze(-1), inv_freq)  # type: ignore[operator]                                 # (T, H, Dk)
+    if pos3 is None: q = _rope(q, (qpos + rope_delta).unsqueeze(-1), inv_freq)  # type: ignore[operator]               # (T, H, Dk)
+    else: q = _rope(q, pos3[P-1:P-1+T].unsqueeze(1), inv_freq, mrope=True)
     return k_pool, q, qpos
 
-  def _select(self, x:Tensor, start_pos:int|UOp, pos:Tensor, rope_delta:int|UOp, digit_bits:int) -> tuple[Tensor, Tensor, Tensor]:
+  def _select(self, x:Tensor, start_pos:int|UOp, pos:Tensor, rope_delta:int|UOp|Tensor, digit_bits:int) -> tuple[Tensor, Tensor, Tensor]:
     """Writes this chunk's indexer rows; returns (picked (T, NP) bool over the fixed pool axis NP = (max_context+max_chunk)//pool, n_vis (T, 1)
     complete pools at or before each query, qpos (T,) each query's cache rank). Every symbolic size is T or start_pos+T: a floordiv in a
     buffer size (a pool count) fails the kernel-graph spec, so the pools are scored on the fixed NP axis, invisible pools masked out."""
@@ -180,9 +193,10 @@ class QSAIndexer:
     m = _radix_max(lambda t: (ties.unsqueeze(1) & (j.unsqueeze(1) < t.unsqueeze(-1))).sum(-1) < need, NP.bit_length(), digit_bits, x.device)
     return gt | (ties & (j <= m)), n_vis, qpos
 
-  def update_and_mask(self, x:Tensor, start_pos:int|UOp, pos:Tensor, rope_delta:int|UOp=0) -> Tensor:
+  def update_and_mask(self, x:Tensor, start_pos:int|UOp, pos:Tensor, rope_delta:int|UOp|Tensor=0) -> Tensor:
     """x: (1, T, dim) the block's normed input (T a concrete int or a bound Variable). pos: a realized int32 arange of at least
-    max_context + max chunk entries (the block's FFNBlock._positions(x)). rope_delta: rope position - cache position (0 for text).
+    max_context + max chunk entries (the block's FFNBlock._positions(x)). rope_delta: rope position - cache position (0 for text), or
+    an image chunk's M-RoPE rows (_write_and_query).
     Returns the (1, 1, T, start_pos+T) additive mask (0 keep / -inf drop) that replaces the causal mask (prefill chunks)."""
     T, P, end = x.shape[1], self.pool, start_pos + x.shape[1]
     picked, n_vis, qpos = self._select(x, start_pos, pos, rope_delta, 4)
@@ -192,7 +206,7 @@ class QSAIndexer:
     keep = (c <= qpos.unsqueeze(-1)) & (cell_picked | (c >= n_vis * P))   # picked pools (all visible ones in the dense regime) + the tail
     return keep.where(0.0, float("-inf")).cast(x.dtype).reshape(1, 1, T, end)
 
-  def update_and_bitmap(self, x:Tensor, start_pos:int|UOp, pos:Tensor, n_keys:int, rope_delta:int|UOp=0) -> Tensor:
+  def update_and_bitmap(self, x:Tensor, start_pos:int|UOp, pos:Tensor, n_keys:int, rope_delta:int|UOp|Tensor=0) -> Tensor:
     """Q4.5b: update_and_mask's selection for the NV prefill attention kernels (nv_attn.py pool_bit): (T, n_keys/(32*pool)) uint32, bit
     j%32 of word j//32 = pool j is picked or not yet complete (j >= n_vis) -- the kernel's causal limit drops the future cells, so a key
     passes exactly where update_and_mask keeps it. n_keys: the attention cache's length (a multiple of 32*pool)."""
@@ -207,7 +221,7 @@ class QSAIndexer:
     keep = (picked[:, :n_keys // P] | (j >= n_vis)).cast(dtypes.uint32).reshape(T, n_keys // (32 * P), 32)
     return keep.lshift(Tensor.arange(32, dtype=dtypes.uint32)).sum(-1, dtype=dtypes.uint32)  # distinct bits: the sum is the OR
 
-  def update_and_gather(self, x:Tensor, start_pos:int|UOp, pos:Tensor, rope_delta:int|UOp=0) -> tuple[Tensor, Tensor]:
+  def update_and_gather(self, x:Tensor, start_pos:int|UOp, pos:Tensor, rope_delta:int|UOp|Tensor=0) -> tuple[Tensor, Tensor]:
     """Q4.4a, for a concrete small T (decode, VERIFY): the same selection as update_and_mask as (cells, valid), both (T, top_k + pool - 1):
     the cache rows of the picked pools (ascending) then the incomplete tail; valid marks the slots in use (invalid slots point at row 0)."""
     T, P, n_top = x.shape[1], self.pool, self.n_top

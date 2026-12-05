@@ -1881,29 +1881,41 @@ class HCTransformerBlock(HCBlockMixin, TransformerBlock):
        and nv_quant_supported(qn.device):
       self.nv_qk_norm_weights = (qn.float().contiguous().realize(), kn.float().contiguous().realize())
   def _nv_attn(self, q:Tensor, assigned_kv:Tensor, assigned_scale:Tensor|None, start_pos:int|UOp, T:int|UOp) -> Tensor|None: return None
+  @property
+  def rope_pad(self) -> int:
+    """Q4.3c: an image-prompt chunk's rope rows (Transformer.forward's vis_pos) start pool-1 cells before the chunk: the QSA indexer rotates a
+    pooled key by its first member's M-RoPE position, which can sit in the previous chunk"""
+    return self.indexer.pool - 1 if hasattr(self, "indexer") else 0
+  def _rope_freqs(self, rope:int|UOp|Tensor, T:int|UOp) -> Tensor:
+    return TransformerBlock._rope_freqs(self, rope[:, self.rope_pad:self.rope_pad+T] if isinstance(rope, Tensor) else rope, T)
+  def _idx_rope(self, rope:int|UOp|Tensor|None, start_pos:int|UOp) -> int|UOp|Tensor:
+    """Q4.3c: the indexer's rope_delta -- 0 for text (rope is start_pos, the pre-Q4.3c graph), rope_start - start_pos on a decode step after
+    images, an image chunk's (W, 3) M-RoPE rows (qsa.py _write_and_query). Pools and visibility count ranks either way."""
+    if rope is None or rope is start_pos: return 0
+    if isinstance(rope, Tensor): return rope[0]
+    return rope - start_pos
   def _key_mask(self, x:Tensor, start_pos:int|UOp, T:int|UOp, mask:Tensor|None, rope:int|UOp|Tensor|None=None) -> Tensor|None:
     # QSA (tinygrad/llm/qsa.py): the additive selection mask replaces the causal mask, also at T == 1. Equal to dense causal attention
-    # while the query sees <= indexer_top_k + 3 keys. Text only (rope_delta 0): llama.cpp rotates the indexer's queries and pooled keys
-    # with the M-RoPE (t, h, w) positions of image cells (memory-hybrid-idx.cpp:880-890), which qsa.py does not model yet (Q4.3).
+    # while the query sees <= indexer_top_k + 3 keys. Q4.3c: image chunks rotate the indexer's queries and pooled keys with the M-RoPE
+    # (t, h, w) positions (memory-hybrid-idx.cpp:871-891, qwen4exp.cpp:849-876)
     if not hasattr(self, "indexer"): return mask
-    if isinstance(rope, Tensor): raise NotImplementedError("qwen4exp: QSA indexer M-RoPE positions for image chunks are not implemented")
-    return self.indexer.update_and_mask(x, start_pos, self._positions(x)).cast(x.dtype)
+    return self.indexer.update_and_mask(x, start_pos, self._positions(x), self._idx_rope(rope, start_pos)).cast(x.dtype)
   def _sparse_attention(self, x:Tensor, q:Tensor, start_pos:int|UOp, T:int|UOp, rope:int|UOp|Tensor|None, assigned_kv:Tensor,
                         assigned_scale:Tensor|None) -> Tensor|None:
     # Q4.4a: a decode / VERIFY step (concrete T <= QSA_GATHER_T) attends over its <= top_k + pool - 1 selected rows, gathered from the
     # cache as stored and dequantized after the gather: the cost no longer grows with the context. Prefill chunks keep the mask form
     # (T x 2051 gathered rows per chunk would be ~0.5 GB at T=128).
     if not hasattr(self, "indexer"): return None
-    if isinstance(rope, Tensor): raise NotImplementedError("qwen4exp: QSA indexer M-RoPE positions for image chunks are not implemented")
+    rd = self._idx_rope(rope, start_pos)
     if not isinstance(T, int) or T > QSA_GATHER_T:
       # Q4.5b: a prefill chunk on the NV prefill attention kernels with the selection as a key-pool bitmap (NV_QSA_PREFILL; 0 = the
       # additive mask over generic attention, _key_mask)
       N, P = cast(int, self.cache_kv.shape[3]), self.indexer.pool
       if not (NV_QSA_PREFILL.value and nv_decode_attention_ok(q.device, self.config.head_dim, self.cache_kv) and N % (32 * P) == 0
               and q.max_shape[2] <= MAX_PREFILL_ROWS): return None
-      bitmap = self.indexer.update_and_bitmap(x, start_pos, self._positions(x), N)
+      bitmap = self.indexer.update_and_bitmap(x, start_pos, self._positions(x), N, rd)
       return nv_prefill_attention(q, assigned_kv, assigned_scale, start_pos+T, start_pos, pool_mask=bitmap, pool=P).cast(q.dtype)
-    cells, valid = self.indexer.update_and_gather(x, start_pos, self._positions(x))             # (T, S)
+    cells, valid = self.indexer.update_and_gather(x, start_pos, self._positions(x), rd)         # (T, S)
     # Q4.6a: on NV the attention over the gathered rows is qsa_attn_nv's split partials (rows read in place, no gather copies), merged as
     # the dense decode path's are -- so _attention hands them to attn_finish_nv (merge + gate + q8). NV_QSA_ATTN=0 = the generic form below
     if (NV_QSA_ATTN.value and assigned_scale is not None and assigned_kv.dtype in (dtypes.uint8, dtypes.int8)
@@ -2673,6 +2685,10 @@ class Transformer:
       self._placed_devices = frozenset(Device.canonicalize(d) for d in dmap + ([experts_dev] if experts_dev is not None else [])
                                        + ([d for d, _ in tp] if tp is not None else []))
     self.has_recurrent_block = any(isinstance(b, GatedDeltaNetBlock) for b in self.blk)
+    # Q4.3c: extra leading rope rows an image-prompt chunk carries (HCTransformerBlock.rope_pad: the QSA pool's earlier members); 0 = none
+    pads = {b.rope_pad for b in self.blk if isinstance(b, HCTransformerBlock)}
+    assert len(pads) <= 1, f"QSA pool sizes differ between blocks: {pads}"
+    self.rope_pad: int = pads.pop() if pads else 0
     self._cached_tokens: list[int] = []
     # T5.3: rope-position deficit at the end of _cached_tokens -- sum over the images in it of (visual tokens - rope span), 0 for text
     self._rope_delta: int = 0
@@ -2704,7 +2720,8 @@ class Transformer:
       assert vis_m is not None and vis_pos is not None, "image-prompt chunk needs vis_e, vis_m and vis_pos together"
       T = tokens.shape[1]
       x = vis_m[:, :T].to(x.device).unsqueeze(-1).where(vis_e[:, :T].to(x.device).float(), x)
-      rope = vis_pos[:, :T]
+      # Q4.3c: with rope_pad the rows start rope_pad cells before the chunk and stay whole (HCTransformerBlock slices its own)
+      rope = vis_pos if self.rope_pad else vis_pos[:, :T]
     # T4.132: a concrete multi-token spec call is speculative_generate's VERIFY: every GDN block also stores its state after each of the
     # run's first T-1 tokens (GatedDeltaNetBlock.spec_track), which a partial accept adopts (_adopt_step) -- no checkpoint, no REDO
     # forward. The symbolic prefill chunks (and T == 1) have no partial accept and skip it.
@@ -3457,8 +3474,8 @@ class Transformer:
     if start_pos == 0: self._rope_delta = 0
     elif self._rope_delta and start_pos != len(self._cached_tokens):
       start_pos = 0  # ponytail: partial-prefix reuse (attention-only models) behind images -- the stored deficit is the full prefix's; re-prefill
-    plan = _VisionPlan(vision, prompt_len, start_pos, self._rope_delta, chunk_size, int(self.token_embd.weight.shape[1]), t.device) \
-      if vision is not None or self._rope_delta else None
+    plan = _VisionPlan(vision, prompt_len, start_pos, self._rope_delta, chunk_size, int(self.token_embd.weight.shape[1]), t.device,
+                       self.rope_pad) if vision is not None or self._rope_delta else None
     if plan is not None:
       v_rope_start = UOp.variable("rope_start", 0, self.max_context-1)
       self._rope_delta = plan.delta
@@ -4162,18 +4179,25 @@ def vision_positions(spans:list[tuple[int, int, tuple[int, int, int]]], prompt_l
 class _VisionPlan:
   """T5.3, generate()'s per-request image bookkeeping: vision_positions over the chunks still to prefill, the encoder rows on the host,
   and chunk() -- the three chunk-max-sized side inputs (vis_e, vis_m, vis_pos: see Transformer.forward) for the chunk at [sp, sp+n)."""
-  def __init__(self, vision:VisionInput|None, prompt_len:int, start_pos:int, delta:int, chunk:int, dim:int, device:str|tuple[str, ...]|None):
+  def __init__(self, vision:VisionInput|None, prompt_len:int, start_pos:int, delta:int, chunk:int, dim:int, device:str|tuple[str, ...]|None,
+               pad:int=0):
     import numpy as np
     self.spans = sorted(vision.spans) if vision is not None else []
-    self.start, self.width, self.dim, self.device = start_pos, chunk, dim, device
+    self.start, self.width, self.dim, self.device, self.pad, self.delta_in = start_pos, chunk, dim, device, pad, delta
     self.pos3, self.mask, self.delta = vision_positions(self.spans, prompt_len, start_pos, delta)
     self.rows = vision.embeds.numpy().astype(np.float32) if vision is not None else None
     if self.rows is not None: assert self.rows.shape == (sum(c for _, c, _ in self.spans), dim), f"embeds {self.rows.shape} vs spans/dim"
   def chunk(self, sp:int, n:int) -> tuple[Tensor, Tensor, Tensor]:
     import numpy as np
-    e, m, p3 = np.zeros((1, self.width, self.dim), np.float32), np.zeros((1, self.width), bool), np.zeros((1, self.width, 3), np.int32)
+    e, m, p3 = np.zeros((1, self.width, self.dim), np.float32), np.zeros((1, self.width), bool), np.zeros((1, self.width + self.pad, 3), np.int32)
     lo = sp - self.start
-    m[0, :n], p3[0, :n] = self.mask[lo:lo+n], self.pos3[lo:lo+n]
+    m[0, :n], p3[0, self.pad:self.pad+n] = self.mask[lo:lo+n], self.pos3[lo:lo+n]
+    # Q4.3c pad: the rope rows of the pad cells before the chunk (row 0 = cell sp - pad). Before the plan's start they are the cached prefix's
+    # text positions. ponytail: an image cell among a resumed prefix's last pad cells would need its own rows (not kept); resume
+    # boundaries are message ends, and an image is always followed by <|vision_end|> and the rest of its message
+    for i, c in enumerate(range(sp - self.pad, sp)):
+      if c >= self.start: p3[0, i] = self.pos3[c - self.start]
+      elif c >= 0: p3[0, i] = c - self.delta_in
     base = 0
     for off, cnt, _ in self.spans:
       a, b = max(off, sp), min(off + cnt, sp + n)  # the span's overlap with this chunk

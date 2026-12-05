@@ -1,10 +1,11 @@
 """Q4.3a: serving qwen4exp (Qwen4-35B-A3B) -- effort mapping and default sampling, the GGUF chat template rendered byte for byte like
 llama.cpp (when the real model file is on this machine), and an HTTP round trip on DEV=CPU with a tiny random-weight qwen4exp GGUF:
-thinking on and off, a follow-up that extends the live cache, and one that resumes from the state cache."""
+thinking on and off, a follow-up that extends the live cache, and one that resumes from the state cache; Q4.3c an image request."""
 import json, pathlib, tempfile, threading, time, types, unittest, urllib.error, urllib.request
 from unittest.mock import patch
 import numpy as np
 import test.unit.test_qwen4_core as core  # sets KV_F32=1 before tinygrad.llm loads
+from tinygrad import Tensor
 from tinygrad.helpers import Context
 from tinygrad.llm.model import Transformer
 from tinygrad.llm.cli import SimpleTokenizer, chat_template
@@ -65,7 +66,7 @@ class TestQwen4ServerSmoke(unittest.TestCase):
     cls.tmp = tempfile.TemporaryDirectory()
     path = pathlib.Path(cls.tmp.name) / "qwen4-serve.gguf"
     with patch.object(core, "VOCAB", 256 + len(SPECIALS)), patch.object(core, "MAX_CTX", 512): core.build_gguf(path, np.random.default_rng(0))
-    cls.model = Transformer.from_gguf(path, 512)[0]
+    cls.path, cls.model = path, Transformer.from_gguf(path, 512)[0]
     cls.tok = byte_tokenizer()
     cls.server = LLMServer(("127.0.0.1", 0), cls.model, "qwen4-tiny", cls.tok, chat_template(TEMPLATE, cls.tok), state_cache_mb=256, threaded=False)
     threading.Thread(target=cls.server.serve_forever, daemon=True).start()
@@ -109,12 +110,41 @@ class TestQwen4ServerSmoke(unittest.TestCase):
     cold = [x for _, x in zip(range(3), self.model.generate(list(ids4)))]
     self.assertEqual(cold[:len(gen4)], gen4)
 
-  def test_image_rejected(self):
-    body = {"messages": [{"role": "user", "content": [{"type": "text", "text": "what?"},
-                                                      {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]}]}
-    with self.assertRaises(urllib.error.HTTPError) as cm: self.post(body)
+  IMAGE_BODY = {"messages": [{"role": "user", "content": [{"type": "text", "text": "what?"},
+                                                          {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]}]}
+  def test_image_needs_mmproj(self):
+    with self.assertRaises(urllib.error.HTTPError) as cm: self.post(self.IMAGE_BODY)
     self.assertEqual(cm.exception.code, 400)
-    self.assertIn("qwen4exp", json.loads(cm.exception.read())["error"]["message"])
+    self.assertIn("--mmproj", json.loads(cm.exception.read())["error"]["message"])
+
+  def test_round_trip_image(self):
+    """Q4.3c: with an encoder (a stub: 4 rows for a 4x4-patch image) an image request runs: generate() gets the 4-cell span, decodes
+    greedily on the plain path, and what it streams is what a direct generate(ids, vision) of the same prompt gives"""
+    rows = Tensor(np.random.default_rng(9).normal(0, 1, (4, core.DIM)).astype(np.float32)).realize()
+    class FakeVision:
+      device = "CPU"
+      def __call__(self, patches, grid): return rows
+    calls: list[tuple[list[int], dict, list[int]]] = []
+    orig = self.model.generate
+    def spy(ids, **kw):
+      calls.append((list(ids), kw, out := []))
+      for x in orig(ids, **kw):
+        out.append(x)
+        yield x
+    pad = self.tok.encode("<|image_pad|>")[0]
+    # GDN_CHUNK 4: on CPU the default prompt chunk is 1 wide, which shares the decode step's jit key (vis_* vs rope_start args; pre-existing)
+    with Context(GDN_CHUNK=4), patch.object(self.server, "vision", FakeVision()), patch.object(self.server, "image_pad_id", pad), \
+         patch.object(self.model, "generate", spy), patch.object(srv, "load_image", return_value=(np.zeros((16, 8), np.float32), (1, 4, 4))):
+      r = self.post({**self.IMAGE_BODY, "temperature": 0.8})
+    self.assertEqual(len(calls), 1)
+    ids, kw, got = calls[0]
+    v = kw["vision"]
+    self.assertEqual([(n, g) for _, n, g in v.spans], [(4, (1, 4, 4))])
+    self.assertEqual(kw["temperature"], 0.0)
+    self.assertEqual(r["usage"]["prompt_tokens"], len(ids))
+    with Context(GDN_CHUNK=4): cold = [x for _, x in zip(range(len(got)), Transformer.from_gguf(self.path, 512)[0].generate(list(ids), vision=v))]
+    self.assertTrue(got)
+    self.assertEqual(got, cold)
 
 if __name__ == "__main__":
   unittest.main()

@@ -910,8 +910,6 @@ class Handler(HTTPRequestHandler):
       loaded: list[tuple[bytes, np.ndarray, tuple[int, int, int]]] = []
       try:
         images = extract_images(body["messages"])
-        if images and getattr(self.server, "qwen4", False):  # Q4.3a: see HCTransformerBlock._key_mask
-          raise ImageError("images are not supported for qwen4exp yet (QSA indexer M-RoPE)", code="vision_unavailable")
         if images and (self.server.vision is None or self.server.image_pad_id is None):
           raise ImageError("start the server with --mmproj", code="vision_unavailable")
         for data in images:
