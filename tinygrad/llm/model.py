@@ -21,7 +21,7 @@ from tinygrad.llm.kernels.nv_qsa import NV_QSA_ATTN, NV_QSA_PROJ, qsa_attn_parti
 from tinygrad.llm.kernels.nv_gdn_prep import gdn_prefill as nv_gdn_prefill, gdn_post as nv_gdn_post, GDN_NV_PREP
 from tinygrad.llm.kernels.nv_attn_prep import NV_ATTN_PREP, attn_prep, attn_prep_geometry_ok
 from tinygrad.llm.kernels.nv_hc import NV_HC_MIX, NV_HC_COMBINE, NV_HC_FP16, NV_MOE_ROUTE, hc_mix_geometry_ok, hc_norm_q8, hc_lo_q8, hc_mix_q8, \
-  hc_combine_norm_q8, register_fp16_copy, fp16_copy, moe_route, moe_route_ok
+  hc_combine_norm_q8, register_fp16_copy, fp16_copy, moe_route, moe_route_ok, hc_up_mix, hc_up_mix_ok
 from tinygrad.llm.kernels.nv_sample import nv_sample, nv_sample_ok
 from tinygrad.llm.kernels.nv_gemm import nv_wmma_linear, nv_wmma_f16, f16_weight
 from tinygrad.llm.gguf import gguf_load, ggml_data_to_tensor
@@ -1790,6 +1790,15 @@ class HCMixer:
     lo = lo_raw / self.hc
     act, inject = lo[..., :self.rank].silu(), (lo[..., self.rank:] if lo.shape[-1] > self.rank else None)
     if nv and (pd := split_k_partials(lo_raw)) is not None:
+      # Q4.8a: hc_lo_q8, the up gemv and hc_mix_q8 as one launch (NV_HC_UP_MIX; 0 = the three below)
+      if (up := self.up).ggml_type is None and up.use_custom_quant: up.set_quantized(up.weight)  # Linear.__call__'s lazy probe
+      if up.use_custom_quant and hc_up_mix_ok(self.rank, cast(int, C) // self.hc, up.ggml_type):
+        mixed, q, scale, m16, inj = hc_up_mix(pd, up, flat, inv, cast(Tensor, self.nv_weight), self.hc, want_fp16,
+                                              keep_fp16 and bool(NV_HC_FP16.value))
+        mixed = mixed.reshape(B, T, -1)
+        register_fused_q8(mixed, tokens, cast(int, C) // self.hc, q, scale)
+        if m16 is not None: register_fp16_copy(mixed, m16.reshape(B, T, -1))
+        return mixed, (inject if inj is None else inj.reshape(B, T, -1))
       q, scale, inj = hc_lo_q8(pd, self.rank, self.hc)
       register_fused_q8(act, tokens, self.rank, q, scale)
       if inj is not None: inject = inj.reshape(B, T, -1)
