@@ -1,10 +1,10 @@
 from __future__ import annotations
-import collections, hashlib, json, math, os, pathlib, queue, re, socket, socketserver, threading, time, traceback, typing, uuid
+import collections, hashlib, json, math, os, pathlib, queue, re, socket, socketserver, subprocess, threading, time, traceback, typing, uuid
 from typing import TYPE_CHECKING
 from tinygrad import Device, Tensor
 from tinygrad.device import LRUAllocator
 from tinygrad.helpers import ContextVar, DEBUG, colored, getenv, stderr_log
-from tinygrad.llm.image import DEFAULT_MAX_PIXELS, MIN_PIXELS, hash_ids, image_hash, n_visual_tokens, preprocess
+from tinygrad.llm.image import DEFAULT_MAX_PIXELS, MIN_PIXELS, hash_ids, image_hash, n_visual_tokens, preprocess, video_pairs
 from tinygrad.llm.model import IndexedView, SPEC_ADAPTIVE_K, SPEC_LOOKUP_NGRAM, SPEC_LOOKUP_SHADOW, STATE_CACHE_DEVICE, VisionInput, \
   index_lookup_view, snapshot_matches, snapshot_nbytes, snapshot_nbytes_for
 from tinygrad.viz.serve import TCPServerWithReuse, HTTPRequestHandler, filter_keys
@@ -266,6 +266,13 @@ IMAGE_PLACEHOLDER = "<|vision_start|><|image_pad|><|vision_end|>"  # literal tex
                                                                      # image_pad ids get expanded post-tokenize by expand_image_pads
 IMAGE_URL_TIMEOUT_S = 10
 IMAGE_URL_MAX_BYTES = 20 * 1024 * 1024
+# Q4.3d: a video_url part becomes the chat template's own video placeholder; do_POST replaces it with one timestamped
+# "<{t:.1f} seconds>" + VIDEO_PAIR per decoded frame pair (HF Qwen3VLProcessor's layout), each video_pad then expands like an image_pad
+VIDEO_PLACEHOLDER = "<|vision_start|><|video_pad|><|vision_end|>"
+VIDEO_URL_MAX_BYTES = 256 * 1024 * 1024
+
+class VideoBytes(bytes):
+  """Q4.3d: extract_images' marker for a video_url part's bytes (images stay plain bytes)."""
 
 class ImageError(Exception):
   """A client-facing image request error: Handler.do_POST catches this and answers 400 with .code as the OpenAI-style error code
@@ -277,7 +284,7 @@ class ImageError(Exception):
 def image_error_response(message:str, code:str) -> dict:
   return {"error": {"message": message, "type": "invalid_request_error", "code": code}}
 
-def _fetch_image_url(url:str) -> bytes:
+def _fetch_image_url(url:str, max_bytes:int = IMAGE_URL_MAX_BYTES) -> bytes:
   """data:<mime>;base64,<payload> -> base64-decode; http(s) -> fetch with a timeout and a size cap; anything else is a client error."""
   if url.startswith("data:"):
     header, sep, payload = url.partition(",")
@@ -288,9 +295,9 @@ def _fetch_image_url(url:str) -> bytes:
   if url.startswith(("http://", "https://")):
     import urllib.request
     try:
-      with urllib.request.urlopen(url, timeout=IMAGE_URL_TIMEOUT_S) as resp: data = resp.read(IMAGE_URL_MAX_BYTES + 1)
+      with urllib.request.urlopen(url, timeout=IMAGE_URL_TIMEOUT_S) as resp: data = resp.read(max_bytes + 1)
     except Exception as e: raise ImageError(f"could not fetch image url {url[:80]!r}: {e}") from e
-    if len(data) > IMAGE_URL_MAX_BYTES: raise ImageError(f"image at {url[:80]!r} exceeds {IMAGE_URL_MAX_BYTES} bytes")
+    if len(data) > max_bytes: raise ImageError(f"image at {url[:80]!r} exceeds {max_bytes} bytes")
     return data
   raise ImageError(f"unsupported image url scheme: {url[:50]!r}")
 
@@ -311,6 +318,14 @@ def extract_images(messages:list[dict]) -> list[bytes]:
         url = c["image_url"]["url"] if isinstance(c["image_url"], dict) else c["image_url"]
         images.append(_fetch_image_url(url))
         parts.append(IMAGE_PLACEHOLDER)
+      elif c.get("type") == "video_url":  # Q4.3d: data: URL, http(s), or a local file (file:// or an absolute path) on the server
+        url = c["video_url"]["url"] if isinstance(c["video_url"], dict) else c["video_url"]
+        path = url.removeprefix("file://")
+        if path.startswith("/"):
+          try: images.append(VideoBytes(pathlib.Path(path).read_bytes()))
+          except OSError as e: raise ImageError(f"could not read video file {path[:80]!r}: {e}", code="invalid_video") from e
+        else: images.append(VideoBytes(_fetch_image_url(url, VIDEO_URL_MAX_BYTES)))
+        parts.append(VIDEO_PLACEHOLDER)
       else: raise ImageError(f"unsupported content part type: {c.get('type')!r}")
     m["content"] = "".join(parts)
   return images
@@ -321,27 +336,46 @@ def load_image(data:bytes, max_pixels:int, min_pixels:int=MIN_PIXELS) -> tuple[n
   try: return preprocess(data, max_pixels=max_pixels, min_pixels=min(min_pixels, max_pixels))
   except (ValueError, OSError) as e: raise ImageError(f"invalid image: {e}") from e
 
-def expand_image_pads(ids:list[int], pad_id:int, images:list[tuple[bytes, int, tuple[int, int, int]]],
+def load_video(data:bytes, fps:float, max_frames:int, max_pixels:int,
+               min_pixels:int=MIN_PIXELS) -> tuple[list[np.ndarray], tuple[int, int, int], list[float]]:
+  """Q4.3d: image.py's video_pairs() with its failures as ImageError: no ffmpeg -> 400 video_unavailable, a clip that does not decode
+  -> 400 invalid_video."""
+  try: return video_pairs(data, fps, max_frames, max_pixels, min_pixels)
+  except FileNotFoundError as e: raise ImageError(str(e), code="video_unavailable") from e
+  except (ValueError, OSError, subprocess.SubprocessError) as e: raise ImageError(f"invalid video: {e}", code="invalid_video") from e
+
+def expand_video_placeholders(messages:list[dict], texts:list[str]) -> None:
+  """Q4.3d: replaces the VIDEO_PLACEHOLDERs extract_images left in the flattened message contents, in order, with `texts` (IN PLACE)."""
+  it = iter(texts)
+  for m in messages:
+    if isinstance(m.get("content"), str) and VIDEO_PLACEHOLDER in m["content"]:
+      parts = m["content"].split(VIDEO_PLACEHOLDER)
+      m["content"] = parts[0] + "".join(next(it) + p for p in parts[1:])
+
+def expand_image_pads(ids:list[int], pad_id:int,
+                      images:typing.Sequence[tuple[bytes, int, tuple[int, int, int]]|tuple[bytes, int, tuple[int, int, int], int]],
                       vocab_size:int) -> tuple[list[int], list[tuple[int, int, tuple[int, int, int]]]]:
   """Expands each `pad_id` occurrence in `ids` into a run of n ids, one occurrence per (digest, n, grid) in `images`, in order
   (VISION_DESIGN.md section 2.1): the first min(8, n) ids are hash_ids(digest, vocab_size) -- so two prompts differing only in image
   content differ in token ids too, which is what get_start_pos and the T4.67 state cache key their reuse decision on -- the rest of
   the run stays pad_id (the model never embeds these ids as text; T5.3's VisionInput.spans is how it knows to replace them). Returns
   the expanded ids and each image's (offset, n, grid) span into them, in id order. Raises ImageError if the pad-occurrence count in
-  `ids` doesn't match len(images)."""
+  `ids` doesn't match len(images). Q4.3d: an item's optional 4th field is its own pad id (a video pair: <|video_pad|>), matched in order."""
   out: list[int] = []
   spans: list[tuple[int, int, tuple[int, int, int]]] = []
+  pads = {pad_id} | {img[3] for img in images if len(img) > 3}
   it = iter(images)
   for tid in ids:
-    if tid != pad_id:
+    if tid not in pads:
       out.append(tid)
       continue
     img = next(it, None)
     if img is None: raise ImageError("more image placeholders in the prompt than images")
-    digest, n, grid = img
+    if (img[3] if len(img) > 3 else pad_id) != tid: raise ImageError("image and video placeholders out of order")
+    digest, n, grid = img[0], img[1], img[2]
     k = min(8, n)
     spans.append((len(out), n, grid))
-    out += hash_ids(digest, vocab_size)[:k] + [pad_id] * (n - k)
+    out += hash_ids(digest, vocab_size)[:k] + [tid] * (n - k)
   if next(it, None) is not None: raise ImageError("fewer image placeholders in the prompt than images")
   return out, spans
 
@@ -544,7 +578,7 @@ def disconnected(conn:socket.socket) -> bool:
 
 class _QueuedRequest:
   def __init__(self, handler:Handler, body:dict[str, typing.Any],
-               loaded:list[tuple[bytes, np.ndarray, tuple[int, int, int]]], kwargs:dict, request_st:float):
+               loaded:list[tuple[bytes, np.ndarray, tuple[int, int, int], int]], kwargs:dict, request_st:float):
     self.handler, self.body, self.loaded, self.kwargs, self.request_st = handler, body, loaded, kwargs, request_st
     self.queued_at = time.perf_counter()
     self.conn: socket.socket = handler.connection
@@ -852,7 +886,7 @@ class Handler(HTTPRequestHandler):
     try: self.send_data(json.dumps(payload).encode(), status_code=status_code)
     except (BrokenPipeError, ConnectionResetError): pass
 
-  def _prepare_chat(self, body:dict[str, typing.Any], loaded:list[tuple[bytes, np.ndarray, tuple[int, int, int]]],
+  def _prepare_chat(self, body:dict[str, typing.Any], loaded:list[tuple[bytes, np.ndarray, tuple[int, int, int], int]],
                     kwargs:dict, request_st:float, wait_s:float=0.0) -> tuple[int, dict]|typing.Generator[dict, None, None]:
     wait_field = f"wait:{wait_s:5.1f}s  {colored('--', 'BLACK')}  " if wait_s >= 0.1 else ""
     stderr_log(f"{self.path}  {colored('--', 'BLACK')}  {wait_field}")
@@ -870,11 +904,14 @@ class Handler(HTTPRequestHandler):
       vocab_size = int(self.server.model.token_embd.weight.shape[0])
       try:
         ids, spans = expand_image_pads(self.server.tok.encode(rendered), pad_id,
-                                       [(digest, n_visual_tokens(grid), grid) for digest, _, grid in loaded], vocab_size)
+                                       [(digest, n_visual_tokens(grid), grid, pad) for digest, _, grid, pad in loaded], vocab_size)
       except ImageError as e:
         return 400, image_error_response(str(e), e.code)
-      embed_list = [enc(Tensor(patches, device=enc.device), grid) for _, patches, grid in loaded]
-      vision_input = VisionInput(spans, Tensor.cat(*embed_list, dim=0).realize())
+      # Q4.3d: a video is one (1, gh, gw) tower call per frame pair -- the Qwen3-VL ViT attends within one temporal patch only
+      # (cu_seqlens per t) and repeats its position embedding and 2-D RoPE over t, so this equals one (t, gh, gw) call
+      embed_list = [enc(Tensor(patches, device=enc.device), grid) for _, patches, grid, _ in loaded]
+      vision_input = VisionInput(spans, Tensor.cat(*embed_list, dim=0).realize(),
+                                 {off: pad for (off, _, _), (_, _, _, pad) in zip(spans, loaded) if pad != pad_id})
     else:
       turns = getattr(self.server, "turns", None) or ([self.server.last] if self.server.last else [])
       ids = splice_from_turns(turns, rendered, body["messages"], render, self.server.tok) or self.server.tok.encode(rendered)
@@ -907,14 +944,24 @@ class Handler(HTTPRequestHandler):
       normalize_messages(body["messages"])
       # T5.4 (VISION_DESIGN.md section 2.1/2.4): image_url content parts. extract_images flattens body["messages"] content lists to
       # plain text IN PLACE -- a no-op for the common text-only body, which is untouched from here on -- collecting raw image bytes.
-      loaded: list[tuple[bytes, np.ndarray, tuple[int, int, int]]] = []
+      loaded: list[tuple[bytes, np.ndarray, tuple[int, int, int], int]] = []
       try:
         images = extract_images(body["messages"])
         if images and (self.server.vision is None or self.server.image_pad_id is None):
           raise ImageError("start the server with --mmproj", code="vision_unavailable")
+        video_texts: list[str] = []
         for data in images:
+          if isinstance(data, VideoBytes):
+            if self.server.video_pad_id is None: raise ImageError("no <|video_pad|> token in this tokenizer", code="video_unavailable")
+            vp = self.server.video_params
+            pairs, grid, stamps = load_video(data, *vp)
+            key = image_hash(data) + repr(vp).encode()  # the state-cache identity: the bytes and the sampling parameters
+            loaded += [(image_hash(key + str(i).encode()), p, grid, self.server.video_pad_id) for i, p in enumerate(pairs)]
+            video_texts.append("".join(f"<{t:.1f} seconds>{VIDEO_PLACEHOLDER}" for t in stamps))
+            continue
           patches, grid = load_image(data, self.server.vision_max_pixels, self.server.vision_min_pixels)
-          loaded.append((image_hash(data), patches, grid))
+          loaded.append((image_hash(data), patches, grid, self.server.image_pad_id))
+        if video_texts: expand_video_placeholders(body["messages"], video_texts)
       except ImageError as e:
         return self._send_error(400, image_error_response(str(e), e.code))
       kwargs = template_kwargs(body, QWEN4_EFFORT_LEVELS if getattr(self.server, "qwen4", False) else EFFORT_LEVELS)
@@ -1021,6 +1068,12 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
     # a tok stub whose .encode isn't configured for real ids (test/null/*'s bare Mock()) degrades to vision off, not a crash --
     # same outcome as a real tokenizer where "<|image_pad|>" isn't exactly one id.
     self.image_pad_id = pad_ids[0] if isinstance(pad_ids, list) and len(pad_ids) == 1 else None
+    try: pad_ids = tok.encode("<|video_pad|>") if tok is not None else []
+    except Exception: pad_ids = []
+    self.video_pad_id = pad_ids[0] if isinstance(pad_ids, list) and len(pad_ids) == 1 else None
+    # Q4.3d: (fps, max frames (even, >= 2), per-frame pixel budget, min pixels) -- a default clip is <= 16 pairs x 196 tokens
+    self.video_params = (float(os.environ.get("VIDEO_FPS") or 2.0), max(2, int(os.environ.get("VIDEO_MAX_FRAMES") or 32)) // 2 * 2,
+                         int(os.environ.get("VIDEO_MAX_PIXELS") or 200_704), MIN_PIXELS)
     self.threaded = bool(SERVE_THREADS.value) if threaded is None else threaded
     self.waiting: queue.Queue[_QueuedRequest|None] = queue.Queue()
     self._worker_thread: threading.Thread|None = None

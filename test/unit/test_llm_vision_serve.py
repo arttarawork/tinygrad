@@ -1,11 +1,12 @@
 # T5.4 (VISION_DESIGN.md section 2.1/2.4): server/CLI vision wiring -- pure-function unit tests plus a couple of
 # HTTP-level 400/capability checks in the T4.80 TestLMStudioShim style (test/unit/test_llm_server.py). No real
 # model/encoder: stubs only.
-import base64, importlib.util, unittest
+import base64, importlib.util, io, pathlib, shutil, subprocess, tempfile, unittest
 from types import SimpleNamespace
+from unittest import mock
 from tinygrad.llm.image import hash_ids, image_hash
-from tinygrad.llm.serve import (ImageError, IMAGE_PLACEHOLDER, LLMServer, expand_image_pads, extract_images,
-                                lmstudio_models_payload, load_image)
+from tinygrad.llm.serve import (ImageError, IMAGE_PLACEHOLDER, LLMServer, VIDEO_PLACEHOLDER, VideoBytes, expand_image_pads,
+                                expand_video_placeholders, extract_images, lmstudio_models_payload, load_image, load_video)
 
 VOCAB = 151936  # Qwen3.6's real vocab size -- big enough that hash_ids' modulo behaves like it does in production
 
@@ -82,6 +83,92 @@ class TestLoadImage(unittest.TestCase):
     with self.assertRaises(ImageError):
       load_image(b"not an image, just garbage bytes" * 20, 1_000_000)
 
+class TestVideoPrompt(unittest.TestCase):
+  """Q4.3d: the video_url part, the per-pair placeholder text, and mixed image/video pad expansion."""
+  def test_video_url_part_flattens_to_the_template_placeholder(self):
+    payload = base64.b64encode(b"vid").decode()
+    messages = [{"role": "user", "content": [{"type": "video_url", "video_url": {"url": f"data:video/mp4;base64,{payload}"}},
+                                             {"type": "text", "text": "which way?"}]}]
+    items = extract_images(messages)
+    self.assertEqual(messages[0]["content"], f"{VIDEO_PLACEHOLDER}which way?")
+    self.assertEqual(items, [b"vid"])
+    self.assertIsInstance(items[0], VideoBytes)
+
+  def test_video_url_local_path(self):
+    with tempfile.NamedTemporaryFile(suffix=".mp4") as f:
+      f.write(b"local-bytes")
+      f.flush()
+      for url in (f.name, "file://" + f.name):
+        self.assertEqual(extract_images([{"role": "user", "content": [{"type": "video_url", "video_url": url}]}]), [b"local-bytes"])
+    with self.assertRaises(ImageError):
+      extract_images([{"role": "user", "content": [{"type": "video_url", "video_url": "/nonexistent/clip.mp4"}]}])
+
+  def test_placeholders_replaced_in_order(self):
+    messages = [{"role": "user", "content": f"a {VIDEO_PLACEHOLDER} b"}, {"role": "assistant", "content": "ok"},
+                {"role": "user", "content": f"{VIDEO_PLACEHOLDER}{IMAGE_PLACEHOLDER}"}]
+    expand_video_placeholders(messages, ["<0.2 seconds>X", "<0.2 seconds>Y<1.2 seconds>Z"])
+    self.assertEqual([m["content"] for m in messages], ["a <0.2 seconds>X b", "ok", f"<0.2 seconds>Y<1.2 seconds>Z{IMAGE_PLACEHOLDER}"])
+
+  def test_mixed_image_and_video_pads(self):
+    di, d0, d1 = image_hash(b"img"), image_hash(b"pair0"), image_hash(b"pair1")
+    items = [(d0, 10, (1, 4, 10), 998), (di, 6, (1, 4, 6), 999), (d1, 10, (1, 4, 10), 998)]
+    out, spans = expand_image_pads([1, 998, 2, 999, 998], 999, items, VOCAB)
+    self.assertEqual(out, [1, *hash_ids(d0, VOCAB)[:8], 998, 998, 2, *hash_ids(di, VOCAB)[:6], *hash_ids(d1, VOCAB)[:8], 998, 998])
+    self.assertEqual([o for o, _, _ in spans], [1, 12, 18])
+    with self.assertRaises(ImageError):  # the video item where the prompt has the image pad
+      expand_image_pads([999, 998], 999, [items[0], items[1]], VOCAB)
+
+FFMPEG = shutil.which("ffmpeg")
+@unittest.skipUnless(FFMPEG and shutil.which("ffprobe") and importlib.util.find_spec("PIL"), "needs the ffmpeg binaries and Pillow")
+class TestLoadVideo(unittest.TestCase):
+  """Q4.3d: ffmpeg decode + sampling on tiny generated clips; the still-frame pair equals the image path's tower input."""
+  def clip(self, d:pathlib.Path, *args:str) -> bytes:
+    subprocess.run([str(FFMPEG), "-v", "error", "-y", *args, str(d / "c.mkv")], check=True, timeout=60)
+    return (d / "c.mkv").read_bytes()
+
+  def test_sampling_pairs_and_timestamps(self):
+    with tempfile.TemporaryDirectory() as td:
+      data = self.clip(pathlib.Path(td), "-f", "lavfi", "-i", "testsrc=size=64x64:rate=10:duration=3")
+    pairs, grid, stamps = load_video(data, 2.0, 32, 4096, 4096)  # 2 fps over 3 s: 6 frames, 3 pairs
+    self.assertEqual(grid, (1, 4, 4))
+    self.assertEqual([p.shape for p in pairs], [(16, 1536)] * 3)
+    self.assertEqual(stamps, [0.25, 1.25, 2.25])
+    pairs, _, stamps = load_video(data, 2.0, 4, 4096, 4096)  # capped at 4 frames: the rate drops to 4/3 fps, still spanning the clip
+    self.assertEqual(len(pairs), 2)
+    self.assertAlmostEqual(stamps[0], 0.375)
+    self.assertAlmostEqual(stamps[1], 1.875)
+
+  def test_odd_frame_count_repeats_the_last_frame(self):
+    with tempfile.TemporaryDirectory() as td:
+      data = self.clip(pathlib.Path(td), "-f", "lavfi", "-i", "testsrc=size=64x64:rate=10:duration=2.5")
+    pairs, _, stamps = load_video(data, 2.0, 32, 4096, 4096)  # 5 frames -> 3 pairs, the last one frame 4 twice
+    self.assertEqual(stamps, [0.25, 1.25, 2.0])
+    last = pairs[2].reshape(16, 3, 2, 256)
+    self.assertTrue((last[:, :, 0] == last[:, :, 1]).all())
+
+  def test_still_frame_pair_equals_the_image_path(self):
+    import numpy as np
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.fromarray(np.random.default_rng(0).integers(0, 256, (64, 96, 3), dtype=np.uint8)).save(buf, format="PNG")
+    with tempfile.TemporaryDirectory() as td:
+      (pathlib.Path(td) / "s.png").write_bytes(buf.getvalue())
+      data = self.clip(pathlib.Path(td), "-loop", "1", "-framerate", "2", "-i", str(pathlib.Path(td) / "s.png"), "-frames:v", "2",
+                       "-c:v", "png", "-pix_fmt", "rgb24")  # lossless, already on the 32-pixel grid: no resize on either path
+    pairs, grid, _ = load_video(data, 2.0, 32, 64 * 96, 4096)
+    flat, igrid = load_image(buf.getvalue(), 64 * 96, 4096)
+    self.assertEqual((len(pairs), grid), (1, igrid))
+    np.testing.assert_array_equal(pairs[0], flat)
+
+  def test_garbage_is_invalid_video(self):
+    with self.assertRaises(ImageError) as cm: load_video(b"not a video at all" * 50, 2.0, 32, 4096)
+    self.assertEqual(cm.exception.code, "invalid_video")
+
+  def test_no_ffmpeg_is_video_unavailable(self):
+    with mock.patch("tinygrad.llm.image.shutil.which", return_value=None):
+      with self.assertRaises(ImageError) as cm: load_video(b"x", 2.0, 32, 4096)
+    self.assertEqual(cm.exception.code, "video_unavailable")
+
 class TestLmstudioVisionCapability(unittest.TestCase):
   def test_no_vision_key_by_default(self):
     self.assertNotIn("vision", lmstudio_models_payload("tiny", 32)["models"][0]["capabilities"])
@@ -117,6 +204,16 @@ class TestVisionUnavailable(_HTTPCase):
     status, resp = self._run(server, "POST", "/v1/chat/completions", body)
     self.assertEqual(status, 400)
     self.assertEqual(resp["error"]["code"], "vision_unavailable")
+
+  def test_undecodable_video_is_400_invalid_video(self):
+    tok = SimpleNamespace(encode=lambda s: {"<|image_pad|>": [123], "<|video_pad|>": [124]}.get(s, [1]))
+    server = LLMServer(("127.0.0.1", 0), model=SimpleNamespace(max_context=32), model_name="tiny", tok=tok, template=None,
+                       vision=SimpleNamespace())
+    body = {"model": "tiny", "messages": [{"role": "user", "content": [
+      {"type": "video_url", "video_url": {"url": "data:video/mp4;base64," + base64.b64encode(b"garbage" * 30).decode()}}]}]}
+    status, resp = self._run(server, "POST", "/v1/chat/completions", body)
+    self.assertEqual(status, 400)
+    self.assertIn(resp["error"]["code"], ("invalid_video", "video_unavailable"))  # the latter on a machine without ffmpeg
 
 class TestModelsEndpointVisionCapability(_HTTPCase):
   def test_get_models_reports_vision_true_when_encoder_loaded(self):

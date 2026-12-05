@@ -1,6 +1,6 @@
 from __future__ import annotations
 import array, enum, functools, itertools, math, pathlib, re, struct, sys, time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Callable, Sequence, cast, TYPE_CHECKING
 if TYPE_CHECKING: import numpy as np  # T4.65 CI fix: tinygrad's core stays numpy-free at import time -- the minimal
 # CI lanes (Test LLM, SPEC=2) have no numpy installed. The sampled speculative path imports it lazily inside the
@@ -1995,13 +1995,17 @@ class HCGatedDeltaNetBlock(HCBlockMixin, GatedDeltaNetBlock):
     # Q4.5b: nv_gdn_prep's prefill kernels (gdn_post with the sigmoid gate) when HC_GDN_PREP; 0 = the generic glue around the fused scan
     return bool(HC_GDN_PREP.value) and GatedDeltaNetBlock._nv_prefill_ok(self, device)
 
-def ple_row_ids(cfg:PLEConfig, tokens:list[int], start:int, n:int, images:list[tuple[int, int]]|None=None) -> list[int]:
+def ple_row_ids(cfg:PLEConfig, tokens:list[int], start:int, n:int, images:Sequence[tuple[int, ...]]|None=None) -> list[int]:
   """The table rows of positions start..start+n-1 of `tokens`, cfg.n_heads per position (llama.cpp qwen4exp.cpp:1311-1382). ctx[0] is the
   token, ctx[s] the token s back -- EOS from the first missing (before the sequence start) or EOS predecessor on (the token's own EOS
   does not cut). mixed_n = XOR_j (ctx[j]*m[j] mod 2^64) over j < n, head h of n-gram n: mixed_n % vocab[h] + offset[h].
-  images: (offset, count) runs of image positions, which hash as cfg.image_token_id (as the token and as a predecessor)."""
+  images: (offset, count) runs of image positions, which hash as cfg.image_token_id (as the token and as a predecessor); Q4.3d: an
+  (offset, count, id) run hashes as `id` instead (video frame pairs: <|video_pad|>, as HF's input_ids would carry)."""
   M = (1 << 64) - 1
-  def tok(i:int) -> int: return cfg.image_token_id if images and any(o <= i < o + c for o, c in images) else tokens[i]
+  def tok(i:int) -> int:
+    for o, c, *h in images or ():
+      if o <= i < o + c: return h[0] if h else cfg.image_token_id
+    return tokens[i]
   out: list[int] = []
   for p in range(start, start + n):
     ctx, cut = [tok(p)], False
@@ -2055,7 +2059,7 @@ class PLEModule:
 
   _embed_bufs: dict[tuple[int, str], Tensor]
   def embed(self, tokens:list[int], start:int, n:int, width:int, device:str|tuple[str, ...]|None,
-            images:list[tuple[int, int]]|None=None) -> Tensor:
+            images:Sequence[tuple[int, ...]]|None=None) -> Tensor:
     """(1, width, n_heads*head_dim) host lookup of positions start..start+n-1 (rows past n are zero), head-major per position"""
     import numpy as np
     assert self.table is not None, "PLEModule: no n-gram table attached"
@@ -3538,7 +3542,7 @@ class Transformer:
       # its spans -- only its first ngram-1 positions could look back into one, and a resumed prefix ends in generated text
       ple_e = None if self.ple is None else \
         self.ple.embed(tokens, start_pos, n_toks, cast(int, vt.vmax) if start_pos < prompt_len else 1, self.blk[self.ple.cfg.layer].device,
-                       [(o, c) for o, c, _ in vision.spans] if vision is not None else None)
+                       [(o, c, vision.ple_ids[o]) if o in vision.ple_ids else (o, c) for o, c, _ in vision.spans] if vision is not None else None)
       if plan is None: res = self(inp, sp, temp, presence_penalty=penalty, ple_e=ple_e)
       elif start_pos < prompt_len:
         e, m, p3 = plan.chunk(start_pos, n_toks)
@@ -4184,11 +4188,12 @@ class Transformer:
 @dataclass(frozen=True)
 class VisionInput:
   """T5.3: the visual side of one prompt. spans: per image in id order, (offset of its run in the id list, visual token count n,
-  (t, gh, gw) PATCH grid) with n == (gh//2)*(gw//2) (t must be 1 -- video is out of scope); embeds: the encoder's (sum of n, D) rows in
+  (t, gh, gw) PATCH grid) with n == (gh//2)*(gw//2) (t must be 1; Q4.3d: one span per video frame pair); embeds: the encoder's (sum of n, D) rows in
   the same order (T5.2). The ids at a span's positions are placeholders the model never embeds (T5.4 puts hash-derived ids there so the
   sequence stays cache-keyable); vision_start/vision_end are ordinary text tokens outside the span."""
   spans: list[tuple[int, int, tuple[int, int, int]]]
   embeds: Tensor
+  ple_ids: dict[int, int] = field(default_factory=dict)  # Q4.3d: span offset -> the id it hashes as in the PLE (absent: ple.image_token_id)
 
 def vision_positions(spans:list[tuple[int, int, tuple[int, int, int]]], prompt_len:int, start_pos:int,
                      delta:int) -> tuple[np.ndarray, np.ndarray, int]:

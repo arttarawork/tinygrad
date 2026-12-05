@@ -3,7 +3,7 @@
 # transformers/torch dependency on the serving path). Kept numpy/PIL-free at import time like the rest of
 # tinygrad/llm (T4.65): both are imported lazily inside the functions that need them.
 from __future__ import annotations
-import hashlib, io, math
+import hashlib, io, json, math, shutil, subprocess, tempfile
 from typing import TYPE_CHECKING
 if TYPE_CHECKING: import numpy as np
 
@@ -58,8 +58,12 @@ def preprocess(data: bytes, max_pixels: int = DEFAULT_MAX_PIXELS, min_pixels: in
   arr = np.asarray(img, dtype=np.float32) / 255.0   # (h_bar, w_bar, 3) in [0, 1]
   arr = (arr - MEAN) / STD                          # normalize to roughly [-1, 1]
   arr = arr.transpose(2, 0, 1)                      # CHW: (3, h_bar, w_bar)
-  arr = np.stack([arr, arr], axis=0)                # temporal duplicate: (TEMPORAL, 3, h_bar, w_bar)
-  grid_t, grid_h, grid_w = 1, h_bar // PATCH, w_bar // PATCH
+  return _patches(np.stack([arr, arr], axis=0))     # temporal duplicate: (TEMPORAL, 3, h_bar, w_bar)
+
+def _patches(arr:np.ndarray) -> tuple[np.ndarray, tuple[int, int, int]]:
+  """(TEMPORAL, 3, h, w) normalized frames -> preprocess's (flat, grid) layout (see there)."""
+  import numpy as np
+  grid_t, grid_h, grid_w = 1, arr.shape[2] // PATCH, arr.shape[3] // PATCH
   patches = arr.reshape(grid_t, TEMPORAL, 3, grid_h // MERGE, MERGE, PATCH, grid_w // MERGE, MERGE, PATCH)
   patches = patches.transpose(0, 3, 6, 4, 7, 2, 1, 5, 8)
   flat = patches.reshape(grid_t * grid_h * grid_w, 3 * TEMPORAL * PATCH * PATCH).astype(np.float32)
@@ -80,3 +84,38 @@ def hash_ids(digest: bytes, vocab_size: int, n: int = 8) -> list[int]:
   leading ids of an expanded image_pad run depend on the image, so two prompts differing only in image
   content differ in token ids too (see VISION_DESIGN.md section 2.1)."""
   return [int.from_bytes(digest[4 * j:4 * j + 4], "big") % vocab_size for j in range(n)]
+
+def video_pairs(data:bytes, fps:float = 2.0, max_frames:int = 32, max_pixels:int = 200_704,
+                min_pixels:int = MIN_PIXELS) -> tuple[list[np.ndarray], tuple[int, int, int], list[float]]:
+  """Q4.3d: video bytes -> (one preprocess-layout `flat` per frame pair, the shared (1, gh, gw) grid, each pair's timestamp in seconds).
+  Decoded by the ffmpeg binary (frames as raw RGB over a pipe), sampled at `fps` (lowered so the clip yields at most `max_frames`
+  frames), each frame scaled by ffmpeg (bicubic) to smart_resize(max_pixels) of the source size. An odd frame count repeats the last
+  frame (HF Qwen3-VL pads the same way); a pair's timestamp is the mean of its two frames' (HF `_calculate_timestamps`).
+  Raises FileNotFoundError without ffmpeg/ffprobe, ValueError when the clip does not decode."""
+  import numpy as np
+  ffmpeg, ffprobe = shutil.which("ffmpeg"), shutil.which("ffprobe")
+  if ffmpeg is None or ffprobe is None: raise FileNotFoundError("video input needs the ffmpeg and ffprobe binaries on PATH")
+  with tempfile.NamedTemporaryFile(suffix=".video") as f:  # not a pipe: mp4 with the index at the end needs a seekable input
+    f.write(data)
+    f.flush()
+    probe = subprocess.run([ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height:format=duration",
+                            "-of", "json", f.name], capture_output=True, timeout=60)
+    try:
+      info = json.loads(probe.stdout)
+      width, height = int(info["streams"][0]["width"]), int(info["streams"][0]["height"])
+    except (ValueError, KeyError, IndexError) as e: raise ValueError(f"not a video: {probe.stderr.decode(errors='replace')[:200]}") from e
+    h_bar, w_bar = smart_resize(height, width, factor=FACTOR, min_pixels=min(min_pixels, max_pixels), max_pixels=max_pixels)
+    try: duration = float(info.get("format", {}).get("duration", 0.0))
+    except ValueError: duration = 0.0
+    # ponytail: an unknown duration keeps `fps` and -frames:v truncates a long clip to its first max_frames frames
+    rate = min(fps, max_frames / duration) if duration > 0 else fps
+    dec = subprocess.run([ffmpeg, "-v", "error", "-nostdin", "-i", f.name, "-an", "-vf", f"fps={rate!r},scale={w_bar}:{h_bar}:flags=bicubic",
+                          "-frames:v", str(max_frames), "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"], capture_output=True, timeout=600)
+  n = len(dec.stdout) // (h_bar * w_bar * 3)
+  if dec.returncode != 0 or n == 0: raise ValueError(f"video does not decode: {dec.stderr.decode(errors='replace')[:200]}")
+  frames = np.frombuffer(dec.stdout, np.uint8)[:n * h_bar * w_bar * 3].reshape(n, h_bar, w_bar, 3)
+  times = [i / rate for i in range(n)]
+  if n % TEMPORAL: frames, times = np.concatenate([frames, frames[-1:]]), times + times[-1:]
+  arr = ((frames.astype(np.float32) / 255.0 - MEAN) / STD).transpose(0, 3, 1, 2)  # (frames, 3, h_bar, w_bar), preprocess's arithmetic
+  pairs = [_patches(arr[i:i + TEMPORAL]) for i in range(0, len(arr), TEMPORAL)]
+  return [p for p, _ in pairs], pairs[0][1], [(times[i] + times[i + TEMPORAL - 1]) / 2 for i in range(0, len(times), TEMPORAL)]

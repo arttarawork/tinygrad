@@ -423,6 +423,9 @@ class TestQwen4Core(unittest.TestCase):
     sub = [3, 9, IMG, IMG, IMG, 12, 13]
     self.assertEqual(ple_row_ids(cfg, toks, 0, 7, [(2, 3)]), ple_row_ids(cfg, sub, 0, 7))
     self.assertNotEqual(ple_row_ids(cfg, toks, 5, 2, [(2, 3)]), ple_row_ids(cfg, toks, 5, 2))
+    # Q4.3d: a (offset, count, id) run (a video frame pair) hashes as its own id
+    self.assertEqual(ple_row_ids(cfg, toks, 0, 7, [(2, 3, IMG + 1)]), ple_row_ids(cfg, [3, 9, IMG + 1, IMG + 1, IMG + 1, 12, 13], 0, 7))
+    self.assertEqual(ple_row_ids(cfg, toks, 0, 7, [(2, 3, IMG)]), ple_row_ids(cfg, toks, 0, 7, [(2, 3)]))
 
 def np_mrope(x:np.ndarray, p3:np.ndarray) -> np.ndarray:
   """IMROPE on the first ROPE_DIM dims of x (..., d): pair i (dims i, i+ROPE_DIM/2) rotates by p3[..., i % 3] * theta^(-2i/ROPE_DIM)"""
