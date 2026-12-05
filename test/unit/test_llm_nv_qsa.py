@@ -52,7 +52,8 @@ def emulated(warps:int=nv_qsa.SEL_WARPS):
 
 @unittest.skipIf(sys.version_info < (3, 12), "the PYTHON emulator")
 class TestKernelsOnEmulator(unittest.TestCase):
-  def _run(self, T:int, sp:int, n_top:int, NP:int=96, H:int=2, Dk:int=8, pool:int=4, seed:int=0, warps:int=nv_qsa.SEL_WARPS, keys:str="random"):
+  def _run(self, T:int, sp:int, n_top:int, NP:int=96, H:int=2, Dk:int=8, pool:int=4, seed:int=0, warps:int=nv_qsa.SEL_WARPS, keys:str="random",
+           compact:bool=False):
     rng = np.random.default_rng(seed)
     q = rng.standard_normal((T, H, Dk)).astype(np.float32) * (0 if keys == "zero_q" else 1)
     kp = rng.standard_normal((NP * pool, Dk)).astype(np.float32)
@@ -60,10 +61,12 @@ class TestKernelsOnEmulator(unittest.TestCase):
       kp[pool - 1::pool] = rng.standard_normal((3, Dk)).astype(np.float32)[rng.integers(0, 3, NP)]
     with emulated(warps):
       start = UOp.variable("start_pos", 0, NP * pool - 8).bind(sp)
-      cells, valid = nv_qsa.qsa_select(Tensor(q, device="PYTHON"), Tensor(kp, device="PYTHON"), start, pool, n_top)
+      kd = Tensor(kp[pool - 1::pool].astype(np.float16) if compact else kp, device="PYTHON")  # Q4.8c: one fp16 row per pool
+      cells, valid = nv_qsa.qsa_select(Tensor(q, device="PYTHON"), kd, start, pool, n_top, compact=compact)
       names = [u.arg.name for u in cells.uop.toposort() if u.op is Ops.SINK and hasattr(u.arg, "name")]
       self.assertEqual(sorted(set(names)), ["qsa_pick_nv", "qsa_score_nv"])
       c, v = cells.numpy(), valid.numpy()
+    if compact: kp[pool - 1::pool] = kp[pool - 1::pool].astype(np.float16)
     want_c, want_v = np_table(np_scores(q, kp, pool), sp, pool, n_top)
     np.testing.assert_array_equal(v, want_v)
     np.testing.assert_array_equal(c, want_c)
@@ -81,6 +84,9 @@ class TestKernelsOnEmulator(unittest.TestCase):
     c, v = self._run(3, 200, 8, keys="zero_q")                            # every score +0: the lowest 8 pools
     self.assertEqual(c[0, :32].tolist(), list(range(32)))
   def test_duplicate_keys(self): self._run(4, 300, 16, NP=128, keys="dup", seed=5)
+  def test_compact_layout(self):  # Q4.8c: k_pool (NP, Dk) fp16, pool j in row j
+    self._run(3, 248, 8, seed=8, compact=True)
+    self._run(2, 2801, 40, NP=720, warps=2, seed=6, compact=True)
   def test_multi_step_sweeps(self):
     # 2 warps: 256-pool compaction steps / 64-pool count steps, so 700 visible pools cross several of each (carry, partial last step)
     self._run(2, 2801, 40, NP=720, warps=2, seed=6)
@@ -149,6 +155,18 @@ class TestRender(unittest.TestCase):
     pick = nv_qsa._qsa_pick_kernel(*[UOp.placeholder_like(s.uop, slot=i) for i, s in enumerate(
       (Tensor.empty(T, S, dtype=dtypes.int32), Tensor.empty(T, S, dtype=dtypes.bool), bits))], start_pos=sp, pool=self.P, n_top=self.NTOP)
     return _lower_sm86(score)[1], _lower_sm86(pick)[1]
+
+  def test_render_compact_score(self):
+    """Q4.8c: the score kernel over the compact k_pool (NP, 128) fp16: pool j's key in row j, every parameter bound by position"""
+    from test.unit.test_qwen4_decode_glue import _bound_globals
+    sp = nv_qsa._unbind(UOp.variable("start_pos", 0, 262143).bind(5))
+    phs = [UOp.placeholder_like(t.uop, slot=i) for i, t in enumerate((Tensor.empty(4, self.NP, dtype=dtypes.int32), Tensor.empty(4 * 4 * 128),
+                                                                       Tensor.empty(self.NP, 128, dtype=dtypes.float16)))]
+    sink = nv_qsa._qsa_score_kernel(*phs, start_pos=sp, T=4, H=4, pool=self.P, compact=True)
+    self.assertEqual(_bound_globals(sink), (0, 1, 2))
+    src = _lower_sm86(sink)[1]
+    self.assertIn("__launch_bounds__(128)", src)
+    self.assertIn("half", src)
 
   def test_render_for_sm86(self):
     for T in (1, 4, 8):

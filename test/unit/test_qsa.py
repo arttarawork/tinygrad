@@ -1,6 +1,6 @@
 import unittest
 import numpy as np
-from tinygrad import Tensor, dtypes
+from tinygrad import Tensor, dtypes, Context
 from tinygrad.uop.ops import UOp
 from tinygrad.llm.qsa import QSAIndexer
 
@@ -37,7 +37,7 @@ class Oracle:
     return keep
   def pooled_keys(self) -> np.ndarray: return np.stack(self.pooled)
 
-def make(seed=0, zero_q=False):
+def make(seed=0, zero_q=False, max_chunk=512):
   rng = np.random.default_rng(seed)
   wq = rng.standard_normal((H * DK, DIM)).astype(np.float32) / np.sqrt(DIM) * (0 if zero_q else 1)
   wk = rng.standard_normal((DK, DIM)).astype(np.float32) / np.sqrt(DIM)
@@ -46,10 +46,16 @@ def make(seed=0, zero_q=False):
   idx = QSAIndexer(DIM, H, DK, ROPE, THETA, POOL, TOPK, EPS)
   idx.q_proj.weight, idx.k_proj.weight = Tensor(wq), Tensor(wk)
   idx.q_norm.weight, idx.k_norm.weight = Tensor(gq), Tensor(gk)
-  idx.init_state(MAXCTX, "CPU")
+  idx.init_state(MAXCTX, "CPU", max_chunk=max_chunk)
   oracle = Oracle(wq, wk, gq, gk)
   want = [oracle.step(x) for x in xs]
   return idx, xs, oracle, want
+
+def check_pooled(idx:QSAIndexer, oracle:Oracle):
+  """the complete pools' keys vs the oracle: fp32 rows P*j+P-1 (QSA_STATE_COMPACT=0), fp16 rows j (Q4.8c compact)"""
+  got = (idx.k_pool[:N // POOL] if idx.compact else idx.k_pool[POOL-1:N:POOL]).float().numpy()
+  tol = 2e-3 if idx.compact else 1e-5
+  np.testing.assert_allclose(got, oracle.pooled_keys(), rtol=tol, atol=tol)
 
 POS = Tensor.arange(MAXCTX + 32, dtype=dtypes.int32).contiguous().realize()
 
@@ -97,7 +103,7 @@ class TestQSA(unittest.TestCase):
     idx, xs, oracle, want = make()
     got = run(idx, xs, 1, symbolic=False)
     for r in range(N): self.assertEqual(got[r], want[r], f"query {r} (r%4={r % POOL})")
-    np.testing.assert_allclose(idx.k_pool[POOL-1:N:POOL].numpy(), oracle.pooled_keys(), rtol=1e-5, atol=1e-5)
+    check_pooled(idx, oracle)
 
   def test_all_ties(self):
     # q == 0: every score is 0, the selection is decided by the tie rule alone (lowest pool index first)
@@ -112,7 +118,7 @@ class TestQSA(unittest.TestCase):
           idx, xs, oracle, want = make(seed=1)
           got = run(idx, xs, chunk, symbolic)
           for r in range(N): self.assertEqual(got[r], want[r], f"query {r}")
-          np.testing.assert_allclose(idx.k_pool[POOL-1:N:POOL].numpy(), oracle.pooled_keys(), rtol=1e-5, atol=1e-5)
+          check_pooled(idx, oracle)
 
   def test_gather(self):
     # Q4.4a: decode (T=1) and VERIFY-sized (T=2..4) steps through update_and_gather, both regimes, every tail length, symbolic start_pos
@@ -121,7 +127,7 @@ class TestQSA(unittest.TestCase):
         idx, xs, oracle, want = make(seed=1)
         got = run(idx, xs, chunk, symbolic=True, gather=True)
         for r in range(N): self.assertEqual(got[r], want[r], f"query {r}")
-        np.testing.assert_allclose(idx.k_pool[POOL-1:N:POOL].numpy(), oracle.pooled_keys(), rtol=1e-5, atol=1e-5)
+        check_pooled(idx, oracle)
 
   def test_gather_ties_and_mixed(self):
     # all-tie scores, and a prefill through the mask form followed by gathered decode steps on the same cache
@@ -143,6 +149,43 @@ class TestQSA(unittest.TestCase):
       got.append(gather_sets(idx, xs[r:r+1], r, True)[0])   # one token accepted: rewrite row r only
       r += 1
     self.assertEqual(got, want)
+
+  def test_compact_ring_wraps(self):
+    """Q4.8c: max_chunk 8 -> a 16-row raw ring, wrapped twice over N=40 tokens: mask chunks of every residue, gathered steps, and
+    rejected drafts of up to max_chunk tokens (a VERIFY, a wide lookup run) followed by 1..3 accepted tokens rewritten from r -- the same
+    rows and the same pooled keys (bit for bit) as the compact layout that never wraps (max_chunk 512). Against the fp32 oracle the fp16
+    keys flip one near-tie of this seed (query 31: pools 0 / 5 score 2.43202 / 2.43229)."""
+    rng = np.random.default_rng(9)
+    with Context(QSA_STATE_COMPACT=1):
+      ref, xs, oracle, _ = make(seed=4)
+      want = run(ref, xs, 1, symbolic=True, gather=True)
+      for chunk, gather in ((3, False), (8, False), (1, True), (3, True), (0, True)):
+        with self.subTest(chunk=chunk, gather=gather):
+          idx, xs, oracle, _ = make(seed=4, max_chunk=8)
+          self.assertEqual((idx.k_raw.shape[0], idx.k_pool.shape[0], idx.k_pool.dtype), (16, (MAXCTX + 8) // POOL, dtypes.float16))
+          if chunk: got = run(idx, xs, chunk, symbolic=True, gather=gather)
+          else:
+            got, r = [], 0
+            while r < N:
+              gather_sets(idx, rng.standard_normal((int(rng.integers(1, 9)), DIM)).astype(np.float32) * 3, r, True)  # rejected
+              T = min(int(rng.integers(1, 4)), N - r)
+              got += gather_sets(idx, xs[r:r+T], r, True)
+              r += T
+          self.assertEqual(got, want)
+          np.testing.assert_array_equal(idx.k_pool[:N // POOL].numpy(), ref.k_pool[:N // POOL].numpy())
+          check_pooled(idx, oracle)
+
+  def test_layouts_select_alike(self):
+    """QSA_STATE_COMPACT=0 (the layout before) and 1 select the same rows here (fp16 pooled keys move scores in the last bits only)"""
+    sets = []
+    for compact in (0, 1):
+      with Context(QSA_STATE_COMPACT=compact):
+        idx, xs, oracle, want = make(seed=6)
+        self.assertEqual(idx.compact, bool(compact))
+        sets.append(run(idx, xs, 5, symbolic=True))
+        check_pooled(idx, oracle)
+    self.assertEqual(sets[0], sets[1])
+    self.assertEqual(sets[1], want)
 
 if __name__ == "__main__":
   unittest.main()

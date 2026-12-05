@@ -362,12 +362,55 @@ class TestQwen4Core(unittest.TestCase):
       for deferred in (False, True):
         model.prefill_only(p)
         snap = model.finish_snapshot(model.snapshot_gdn()) if deferred else model.snapshot_state()
-        self.assertEqual(snap["blocks"][3]["idx_k_raw"].shape[0], len(p) + 3)
-        self.assertEqual(snap["blocks"][3]["idx_k_pool"].shape[0], len(p))
+        ix = model.blk[3].indexer
+        if ix.compact:  # Q4.8c: the complete pools' fp16 rows + the whole raw ring (fixed size)
+          self.assertEqual(snap["blocks"][3]["idx_k_ring"].shape, ix.k_raw.shape)
+          self.assertEqual(snap["blocks"][3]["idx_k_pool"].shape[0], len(p) // 4)
+        else:
+          self.assertEqual(snap["blocks"][3]["idx_k_raw"].shape[0], len(p) + 3)
+          self.assertEqual(snap["blocks"][3]["idx_k_pool"].shape[0], len(p))
         self.assertAlmostEqual(snapshot_nbytes_for(snap, len(p)) / snapshot_nbytes(snap), 1.0, delta=0.01)
         list(zip(range(3), model.generate(other)))  # clobber every state, the indexer rows included
         model.restore_state(snap)
         self.assertEqual([x for _, x in zip(range(6), model.generate(p + q))], cold)
+
+  def test_deferred_snapshot_keeps_the_ring(self):
+    """Q4.8c: with an 8-token max chunk the compact raw ring is 16 rows; a drafted reply of 20 tokens between snapshot_gdn and
+    finish_snapshot wraps it, so the snapshot must carry the rings staged at the boundary. Restored: the trunk's pools and incomplete-pool
+    raw keys equal a cold prefill's, the MTP block's equal what it held at the boundary, and the continuation equals a cold run."""
+    from unittest import mock
+    from tinygrad.llm.qsa import QSAIndexer
+    init = QSAIndexer.init_state
+    def small(ix, max_context, device=None, dtype=dtypes.float32, max_chunk=512): init(ix, max_context, device, dtype, max_chunk=8)
+    rng = np.random.default_rng(12)
+    p, q = rng.integers(0, VOCAB, 26).tolist(), rng.integers(0, VOCAB, 6).tolist()
+    with mock.patch.object(QSAIndexer, "init_state", small), Context(GDN_CHUNK=4, QSA_STATE_COMPACT=1, MTP=1):
+      model = self.load()
+      gen = model.speculative_generate(list(p), k=2)
+      next(gen)
+      ctx = list(model._cached_tokens)
+      L = len(ctx)
+      mix = model.mtp_head.block.indexer
+      mtp_at = (mix.k_raw.numpy(), mix.k_pool[:L // 4].numpy())
+      staged = model.snapshot_gdn()
+      self.assertEqual(len(staged["idx_rings"]), sum(isinstance(b, HCTransformerBlock) for b in model.blk))
+      self.assertIn("mtp_idx_ring", staged)
+      list(zip(range(20), gen))  # the reply: 20 more cells through the 16-row ring
+      snap = model.finish_snapshot(staged)
+      self.assertIn("mtp_idx_k_ring", snap)
+      model.restore_state(snap)
+      ref = self.load()
+      ref.prefill_only(ctx)
+      rows = [c % 16 for c in range(L - 3, L)]
+      for i, (a, b) in enumerate(zip(model.blk, ref.blk)):
+        if not isinstance(a, HCTransformerBlock): continue
+        self.assertEqual(a.indexer.k_raw.shape[0], 16)
+        np.testing.assert_array_equal(a.indexer.k_raw.numpy()[rows], b.indexer.k_raw.numpy()[rows], err_msg=f"blk {i} raw tail")
+        np.testing.assert_array_equal(a.indexer.k_pool[:L // 4].numpy(), b.indexer.k_pool[:L // 4].numpy(), err_msg=f"blk {i} pools")
+      np.testing.assert_array_equal(mix.k_raw.numpy(), mtp_at[0])
+      np.testing.assert_array_equal(mix.k_pool[:L // 4].numpy(), mtp_at[1])
+      cold = [x for _, x in zip(range(6), self.load().generate(ctx + q))]
+      self.assertEqual([x for _, x in zip(range(6), model.generate(ctx + q))], cold)
 
   def test_ple_image_positions(self):
     """Q4.3a: image positions hash as image_token_id, as the token and as a predecessor"""

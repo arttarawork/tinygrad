@@ -142,9 +142,14 @@ class TestQwen4MTP(unittest.TestCase):
       else:
         assert isinstance(x, HCTransformerBlock) and isinstance(y, HCTransformerBlock)
         close(x.cache_kv[:, :, :, :L], y.cache_kv[:, :, :, :L], f"blk {i} kv")
-        P = x.indexer.pool
-        close(x.indexer.k_raw[:L + P - 1], y.indexer.k_raw[:L + P - 1], f"blk {i} indexer raw")
-        close(x.indexer.k_pool[:L], y.indexer.k_pool[:L], f"blk {i} indexer pooled")
+        P, ix, iy = x.indexer.pool, x.indexer, y.indexer
+        if ix.compact:  # Q4.8c: the ring rows of the incomplete pool's cells (L-P+1..L-1), the complete pools' rows
+          rows = [c % ix.k_raw.shape[0] for c in range(max(L - P + 1, 0), L)]
+          close(ix.k_raw[rows], iy.k_raw[rows], f"blk {i} indexer raw tail")
+          close(ix.k_pool[:L // P].float(), iy.k_pool[:L // P].float(), f"blk {i} indexer pooled")
+        else:
+          close(ix.k_raw[:L + P - 1], iy.k_raw[:L + P - 1], f"blk {i} indexer raw")
+          close(ix.k_pool[:L], iy.k_pool[:L], f"blk {i} indexer pooled")
 
   def test_sampled_runs(self):
     model = self.load()
