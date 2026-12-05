@@ -962,7 +962,8 @@ class TestPackedU16View(unittest.TestCase):
         self.assertIs(u16.uop.buf_uop.buffer.base, linear.weight.uop.buf_uop.buffer.base)
 
   def test_u16_view_none_for_every_other_format(self):
-    for ggml_type, n, row_bytes in ((Q8_0, 32, 34), (Q4_1, 32, 20), (Q4_K, 256, 144)):
+    # Q4.6b: Q8_0 has the view too (a view, no copy; read only by a Linear marked imma_q8_0, see test_qwen4_prefill_tail)
+    for ggml_type, n, row_bytes in ((Q4_1, 32, 20), (Q4_K, 256, 144)):
       with self.subTest(ggml_type=ggml_type):
         linear = self._linear_for(ggml_type, n, row_bytes)
         self.assertIsNone(linear.packed_u16)
