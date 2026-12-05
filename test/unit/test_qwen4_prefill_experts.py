@@ -9,6 +9,7 @@ from tinygrad.llm.gguf import ggml_data_to_tensor
 from tinygrad.llm.kernels import nv_quant, nv_dense
 from tinygrad.llm.kernels.amd import Q4_K, Q5_K, Q6_K, IQ4_XS, IQ4_NL
 from tinygrad.llm.model import TransformerConfig, FFNBlock, ExpertGating
+from tinygrad.llm import model as nv_model
 from test.unit.test_llm_nv_quant import TestKernelGraphAndRender, _decode_census, _nv_gates_open
 from test.unit.test_llm_nv_gemm import _emulated_lane_reduce
 
@@ -259,6 +260,85 @@ class TestPrefillBranch(unittest.TestCase):
         self.assertFalse([n for n in self._names(b, T, **ctx) if n.endswith("_grp")])
     self.assertIn("linear_q6_nv_exp", self._names(self._block(), 1))  # decode keeps the Q4.4c gemv
     print(f"prefill launches: grouped {len(on)}, generic {len(self._names(self._block(), toks, NV_EXPERT_PREFILL=0))}")
+
+class TestSharedExpertFold(unittest.TestCase):
+  """Q4.8b NV_SHEXP_FOLD: a prefill chunk's shared-expert gate + up as one Q8_0 IMMA gemm over their adjacent rows (merged_rows_linear) and
+  SiLU(gate)*up + ffn_down_shexp's q8 as one ffn_act_q8 over its split-K partials"""
+  D = H = 256
+
+  def _pair(self, rng:np.random.Generator, adjacent:bool=True, device:str|None=None) -> tuple:
+    from tinygrad.llm.kernels.amd import Linear, Q8_0
+    from test.unit.test_qwen4_decode_glue import _raw
+    parts = [_raw(rng, self.H, self.D, Q8_0).to(device).realize() for _ in range(2)]
+    if adjacent:  # one loaded buffer, gate's blocks then up's (the GGUF order), at a 4-byte offset like gguf.py's staged batches
+      both = np.concatenate([p.numpy() for p in parts])
+      buf = Tensor(np.pad(both, (4, 0)), device=device).contiguous().realize()[4:]
+      parts = [buf[:len(both)//2], buf[len(both)//2:]]
+    lins = []
+    for p in parts:
+      (lin := Linear(self.D, self.H, bias=False)).set_quantized(ggml_data_to_tensor(p, self.H * self.D, Q8_0).reshape(self.H, self.D))
+      lin.imma_q8_0 = True
+      lins.append(lin)
+    return lins[0], lins[1], nv_model.merged_rows_linear(lins[0], lins[1])
+
+  def test_merged_rows_linear(self):
+    """adjacent gate then up -> one Linear over both, views of the same bytes; up before gate, separate buffers -> None"""
+    from tinygrad.llm.kernels.amd import Q8_0
+    g, u, m = self._pair(np.random.default_rng(0))
+    assert m is not None and m.packed_u16 is not None and g.packed_u16 is not None and u.packed_u16 is not None
+    self.assertEqual((m.ggml_type, m.out_features, m.in_features, m.imma_q8_0), (Q8_0, 2 * self.H, self.D, True))
+    np.testing.assert_array_equal(m.packed_u16.numpy(), np.concatenate([g.packed_u16.numpy(), u.packed_u16.numpy()]))
+    np.testing.assert_array_equal(m.weight.numpy(), np.concatenate([g.weight.numpy(), u.weight.numpy()]))
+    self.assertIsNone(nv_model.merged_rows_linear(u, g))
+    self.assertIsNone(self._pair(np.random.default_rng(1), adjacent=False)[2])
+
+  def test_census(self):
+    """the MoE block's prefill chunk: one gate|up IMMA launch and an ffn_act_q8 replace two IMMA launches, their split-K reduces and the
+    act's q8_quantize; NV_SHEXP_FOLD=0, no merged Linear, a decode step keep the separate path"""
+    from test.unit.test_qwen4_decode_glue import TestExpertRouting
+    from test.unit.test_qwen4_prefill_glue import _prefill_gates_open
+    b = TestExpertRouting()._block(shexp=True)
+    b.ffn_gate_shexp, b.ffn_up_shexp, b.nv_shexp_gate_up = self._pair(np.random.default_rng(2))
+    b.ffn_down_shexp.imma_q8_0 = True
+    def names(T, **ctx) -> list[str]:
+      with _prefill_gates_open(), Context(**ctx): return _decode_census(b._feed_forward(Tensor.empty(1, 128, self.D, dtype=dtypes.float16)[:, :T]))
+    toks = UOp.variable("toks", 1, 128).bind(77)
+    on, off = names(toks), names(toks, NV_SHEXP_FOLD=0)
+    self.assertEqual([on.count(k) for k in ("linear_q8_0_imma_nv", "ffn_act_q8_nv", "q8_quantize_nv")], [2, 2, 1])
+    self.assertEqual([off.count(k) for k in ("linear_q8_0_imma_nv", "ffn_act_q8_nv", "q8_quantize_nv")], [3, 1, 2])
+    self.assertEqual(len(off) - len(on), 2)  # -4 (gemm, two reduces, quantize) +1 (ffn_act_q8) +1 (the test block's unloaded gate-inp const)
+    b.nv_shexp_gate_up = None
+    self.assertEqual(names(toks), off)
+    self.assertNotIn("linear_q8_0_imma_nv", names(1))
+
+  def test_merged_act_kernel_binds_every_parameter(self):
+    from test.unit.test_qwen4_prefill_glue import _globals
+    C, T, H = 8, 128, 512
+    ph = [UOp.placeholder((T, H//32, 8), dtypes.uint32, slot=0), UOp.placeholder((T, H//32), dtypes.float32, slot=1),
+          UOp.placeholder((C, T, 2*H), dtypes.float32, slot=2), UOp.placeholder((C, T, 2*H), dtypes.float32, slot=3)]
+    self.assertEqual(_globals(nv_quant._ffn_act_q8_kernel(*ph, tokens=T, hidden_dim=H, C=C, warps=8, kfirst=True, merged=True)), (0, 1, 2, 3))
+
+  @unittest.skipIf(__import__("sys").version_info < (3, 12), "PYTHON emulator float16 needs 3.12+")
+  def test_fold_bit_identical_on_emulator(self):
+    """the fold's q8 activations for ffn_down_shexp == q8_quantize(SiLU(gate)*up) of the separate gemms, bit for bit, and its gemm's halves ==
+    the separate gemms (one split-K count for both widths here, as at every served chunk), on the PYTHON emulator"""
+    from tinygrad.llm.kernels import nv_gemm
+    T = 32
+    with Context(DEV="PYTHON"):
+      g, u, m = self._pair(np.random.default_rng(3), device="PYTHON")
+      assert m is not None
+      x = Tensor(np.random.default_rng(4).standard_normal((1, T, self.D)).astype(np.float32), device="PYTHON")
+      with mock.patch.object(nv_gemm, "_nv_wmma_ok", lambda device: True), _emulated(), Context(NV_IMMA_WARPS=2, NV_IMMA_Q8_0_SPLITK=2):
+        gu, sg, su = nv_gemm.nv_wmma_linear(m, x), nv_gemm.nv_wmma_linear(g, x), nv_gemm.nv_wmma_linear(u, x)
+        assert gu is not None and sg is not None and su is not None
+        p = nv_quant.split_k_partials(gu)
+        assert p is not None and p.shape == (2, T, 2 * self.H)
+        q, scale = nv_quant.ffn_act_q8(p, p, T, self.H, merged=True)
+        wq, wscale = nv_quant.q8_quantize((sg.silu().contiguous() * su).contiguous(), T, self.H)
+        np.testing.assert_array_equal(gu.numpy()[..., :self.H], sg.numpy())
+        np.testing.assert_array_equal(gu.numpy()[..., self.H:], su.numpy())
+        np.testing.assert_array_equal(scale.numpy(), wscale.numpy())
+        np.testing.assert_array_equal(q.numpy(), wq.numpy())
 
 if __name__ == "__main__":
   unittest.main()

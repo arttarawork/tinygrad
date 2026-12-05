@@ -620,7 +620,7 @@ def add_rmsnorm_q8(residual:Tensor, weight:Tensor, eps:float, partials:Tensor|No
 
 @functools.cache
 def _ffn_act_q8_kernel(q:UOp, scale:UOp, gate:UOp, up:UOp, sums:UOp|None=None, *, tokens:int, hidden_dim:int, C:int, warps:int=0,
-                       kfirst:bool=False) -> UOp:
+                       kfirst:bool=False, merged:bool=False) -> UOp:
   """act = silu(sum_c gate[c]) * sum_c up[c], per element, then _q8_quantize_kernel's exact pack -- gate/up are
   nv_q8_linear's un-summed split-K partials (tokens, hidden_dim, C), summed in index order (matching the generic
   reduce this replaces); SiLU as Tensor.silu lowers it (x * sigmoid(x), tinygrad/mixin/elementwise.py).
@@ -628,16 +628,19 @@ def _ffn_act_q8_kernel(q:UOp, scale:UOp, gate:UOp, up:UOp, sums:UOp|None=None, *
   69632 one-warp blocks at 128 tokens, T4.128 step 6's latency trap), gate/up in the IMMA gemm's (C, tokens, hidden_dim) layout when
   kfirst, and the group sums (q8_quantize's sums=True) for a Q4_1/Q5_K ffn_down. The same formulas: q/scale/sums bit-identical to
   q8_quantize of the materialized activation.
+  Q4.8b merged (prefill, kfirst): gate and up are one (C, tokens, 2*hidden_dim) gemm output -- gate the first hidden_dim columns, up the
+  rest (FFNBlock's merged shared-expert gemm); the caller passes that buffer as both.
   T4.146: the decode step too (NV_ACT_DECODE_WARPS): the one-warp-per-group kernel below issued its whole quantize per group for 8
   useful lanes and loaded each element twice (once for the max, again -- 10 more partial loads per value -- by the 4 packing lanes),
   7.0 us per launch on the card (10-31 profile); the lane-word layout loads each lane's 4 values once (20 consecutive floats of gate and
   of up) and reduces the max over 8 lanes in 3 shuffles: 136 warps per token instead of 544 one-warp blocks."""
   groups = hidden_dim // Q8_GROUP_SIZE
   if warps:
-    g4, u4 = ((p.reshape(C, tokens, groups, 32) if kfirst else p.reshape(tokens, groups, 32, C)) for p in (gate, up))
+    assert kfirst or not merged, "the merged gate|up layout is the IMMA gemm's"
+    g4, u4 = ((p.reshape(C, tokens, groups * (2 if merged else 1), 32) if kfirst else p.reshape(tokens, groups, 32, C)) for p in (gate, up))
     def total(p:UOp, tok:UOp, grp:UOp, e:UOp) -> UOp:
       return sum(((p[c, tok, grp, e] if kfirst else p[tok, grp, e, c]).float() for c in range(C)), UOp.const(0, dtypes.float32))
-    def act(tok:UOp, grp:UOp, e:UOp) -> UOp: return total(g4, tok, grp, e).silu() * total(u4, tok, grp, e)
+    def act(tok:UOp, grp:UOp, e:UOp) -> UOp: return total(g4, tok, grp, e).silu() * total(u4, tok, grp + groups if merged else grp, e)
     return _q8_lane_words(q, scale, sums, tokens, groups, warps, act).sink(arg=KernelInfo(name="ffn_act_q8_nv", opts_to_apply=()))
   assert sums is None and not kfirst, "the decode layout has no sums/IMMA-layout variant"
   token_group, lane = UOp.range(tokens*groups, 0), UOp.range(32, 1, axis_type=AxisType.LOCAL)
@@ -654,13 +657,18 @@ def _ffn_act_q8_kernel(q:UOp, scale:UOp, gate:UOp, up:UOp, sums:UOp|None=None, *
             scale[token, group.valid(lane.eq(0))].store(group_scale))
   return UOp.group(*stores).end(token_group, lane).sink(arg=KernelInfo(name="ffn_act_q8_nv", opts_to_apply=()))
 
-def ffn_act_q8(gate_partials:Tensor, up_partials:Tensor, tokens:int, hidden_dim:int, sums:bool=False) -> tuple[Tensor, ...]:
+def ffn_act_q8(gate_partials:Tensor, up_partials:Tensor, tokens:int, hidden_dim:int, sums:bool=False, merged:bool=False) -> tuple[Tensor, ...]:
   """Thin wrapper (T4.127a) around _ffn_act_q8_kernel -- see FFNBlock._feed_forward's NV decode branch (model.py).
   Returns (q, scale) in the same (tokens, groups, 8) uint32 / (tokens, groups) float32 shape q8_quantize/
   add_rmsnorm_q8 produce, ready for register_fused_q8. T4.141: tokens > 4 = a prefill chunk at its padded width (_feed_forward's
-  prefill branch): gate/up partials may be in the IMMA gemm's (C, tokens, hidden_dim) layout, and sums=True returns (q, scale, sums)."""
-  kfirst = gate_partials.shape[1:] == (tokens, hidden_dim)  # T4.141: the two partials layouts, told apart as in add_rmsnorm_q8
-  assert kfirst != (gate_partials.shape[:2] == (tokens, hidden_dim)) and gate_partials.shape == up_partials.shape, f"{gate_partials.shape=}"
+  prefill branch): gate/up partials may be in the IMMA gemm's (C, tokens, hidden_dim) layout, and sums=True returns (q, scale, sums).
+  Q4.8b merged: one (C, tokens, 2*hidden_dim) IMMA output holding gate then up, passed as both arguments."""
+  if merged:
+    kfirst = gate_partials.shape[1:] == (tokens, 2*hidden_dim)
+    assert kfirst and gate_partials is up_partials, f"{gate_partials.shape=}"
+  else:
+    kfirst = gate_partials.shape[1:] == (tokens, hidden_dim)  # T4.141: the two partials layouts, told apart as in add_rmsnorm_q8
+    assert kfirst != (gate_partials.shape[:2] == (tokens, hidden_dim)) and gate_partials.shape == up_partials.shape, f"{gate_partials.shape=}"
   C = cast(int, gate_partials.shape[0 if kfirst else -1])
   groups = hidden_dim // Q8_GROUP_SIZE
   dev = gate_partials.device
@@ -669,7 +677,8 @@ def ffn_act_q8(gate_partials:Tensor, up_partials:Tensor, tokens:int, hidden_dim:
   extra = [Tensor.empty(tokens, groups, dtype=dtypes.float32, device=dev)] if sums else []
   # T4.141: NV_Q8_WARPS read here (uncached), as q8_quantize does; warps 0 = the decode kernel. T4.146: NV_ACT_DECODE_WARPS at decode width
   warps = max(NV_Q8_WARPS.value, 1) if tokens > 4 else max(NV_ACT_DECODE_WARPS.value, 0)
-  fxn = functools.partial(_ffn_act_q8_kernel, tokens=tokens, hidden_dim=hidden_dim, C=C, warps=warps, kfirst=kfirst)
+  fxn = functools.partial(_ffn_act_q8_kernel, tokens=tokens, hidden_dim=hidden_dim, C=C, warps=warps, kfirst=kfirst,
+                          **({"merged": True} if merged else {}))
   outs = Tensor.custom_kernel(q, scale, gate_partials, up_partials, *extra, fxn=fxn)
   return tuple(outs[:2] + outs[4:])
 

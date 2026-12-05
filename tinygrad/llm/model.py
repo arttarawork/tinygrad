@@ -8,7 +8,7 @@ if TYPE_CHECKING: import numpy as np  # T4.65 CI fix: tinygrad's core stays nump
 from tinygrad import Tensor, nn, UOp, TinyJit, getenv, function, dtypes, Device
 from tinygrad.dtype import DType, least_upper_dtype
 from tinygrad.device import Buffer
-from tinygrad.llm.kernels.amd import Linear, gated_delta_prefill, flash_attention, amd_custom_kernels_supported, Q4_0
+from tinygrad.llm.kernels.amd import Linear, gated_delta_prefill, flash_attention, amd_custom_kernels_supported, Q4_0, Q8_0
 from tinygrad.llm.kernels.nv import gated_delta_prefill as nv_gated_delta_prefill, nv_custom_kernels_supported, nv_decode_kernel_supported, \
   gdn_decode as nv_gdn_decode, GDN_DECODE_TOKENS, GDN_DECODE_Q8
 from tinygrad.llm.kernels.nv_quant import nv_quant_supported, NV_QUANT_TYPES, add_rmsnorm_q8, register_fused_q8, split_k_partials, ffn_act_q8, \
@@ -718,6 +718,10 @@ NV_EXPERT_GEMV = ContextVar("NV_EXPERT_GEMV", 1)
 NV_EXPERT_PREFILL = ContextVar("NV_EXPERT_PREFILL", 1)
 NV_MTP_EXPERTS = ContextVar("NV_MTP_EXPERTS", 1)  # Q4.6a: qwen4exp's MTP block experts prepared for the NV expert kernels (read at load)
 NV_SHEXP_ACT = ContextVar("NV_SHEXP_ACT", 1)  # Q4.4c: the shared expert's SiLU(gate)*up + q8 as one ffn_act_q8 at NV decode steps; 0 = generic
+# Q4.8b: a qwen4exp PREFILL chunk's shared expert gate + up as ONE Q8_0 IMMA launch over their rows read back to back (nv_shexp_gate_up), and
+# SiLU(gate)*up + ffn_down_shexp's q8 as one ffn_act_q8 over its split-K partials -- 3 launches where the separate path ran 6 (two gemms, two
+# split-K reduces, the act, q8_quantize). 0 = the separate path
+NV_SHEXP_FOLD = ContextVar("NV_SHEXP_FOLD", 1)
 
 # T4.141: the same fused kernels at a PREFILL chunk's padded width (nv_prefill_tokens): every norm site (attention q/k/v, the head,
 # ffn_norm with the residual add, GDN's attn_norm) and the FFN activation hand the IMMA gemms (kernels/nv_gemm.py) their q8 activations,
@@ -846,15 +850,16 @@ class FFNBlock:
         out = (x_down.unsqueeze(2).expand(B_, T_, streams, k_, D_) * probs.reshape(B_, T_, 1, k_, 1)).sum(axis=3)  # (B, T, streams, D)
       else: out = (x_down * probs.unsqueeze(-1)).sum(axis=2)  # (B, T, D)
       if hasattr(self, 'ffn_gate_shexp'):
-        sg, su = self.ffn_gate_shexp(x), self.ffn_up_shexp(x)
-        act = sg.silu().contiguous() * su
-        # Q4.4c: at an NV decode step (both gemvs left split-K partials) SiLU(gate)*up and ffn_down_shexp's q8 activations are one
-        # ffn_act_q8 kernel (the dense FFN's T4.127a); the generic act above is then never read. NV_SHEXP_ACT=0 = generic
-        if (NV_SHEXP_ACT.value and self.ffn_down_shexp.ggml_type in NV_QUANT_TYPES and (sgp := split_k_partials(sg)) is not None
-            and (sup := split_k_partials(su)) is not None):
-          tokens, hidden = cast(int, sgp.shape[0]), cast(int, sgp.shape[1])
-          q, scale = ffn_act_q8(sgp, sup, tokens, hidden)
-          register_fused_q8(act, tokens, hidden, q, scale)
+        if (act := self._shexp_act_prefill(x)) is None:
+          sg, su = self.ffn_gate_shexp(x), self.ffn_up_shexp(x)
+          act = sg.silu().contiguous() * su
+          # Q4.4c: at an NV decode step (both gemvs left split-K partials) SiLU(gate)*up and ffn_down_shexp's q8 activations are one
+          # ffn_act_q8 kernel (the dense FFN's T4.127a); the generic act above is then never read. NV_SHEXP_ACT=0 = generic
+          if (NV_SHEXP_ACT.value and self.ffn_down_shexp.ggml_type in NV_QUANT_TYPES and (sgp := split_k_partials(sg)) is not None
+              and (sup := split_k_partials(su)) is not None):
+            tokens, hidden = cast(int, sgp.shape[0]), cast(int, sgp.shape[1])
+            q, scale = ffn_act_q8(sgp, sup, tokens, hidden)
+            register_fused_q8(act, tokens, hidden, q, scale)
         shexp = self.ffn_down_shexp(act)
         if hasattr(self, 'ffn_gate_inp_shexp'):
           shexp = shexp * (shexp_gate if shexp_gate is not None else (x * self.ffn_gate_inp_shexp["weight"]).sum(axis=-1, keepdim=True).sigmoid())
@@ -912,6 +917,19 @@ class FFNBlock:
     return self.ffn_down(self.ffn_gate(x).silu().contiguous() * self.ffn_up(x))
 
   nv_shexp_gate_w: Tensor|None = None  # Q4.6a: the shared-expert gate weight's fp32 copy for moe_route_nv (HCBlockMixin.prepare_nv_norms)
+  nv_shexp_gate_up: Linear|None = None  # Q4.8b: ffn_gate_shexp's rows then ffn_up_shexp's as one Q8_0 Linear (merged_rows_linear)
+  def _shexp_act_prefill(self, x:Tensor) -> Tensor|None:
+    """Q4.8b (NV_SHEXP_FOLD): a prefill chunk's shared-expert act = SiLU(gate)*up from ONE IMMA gemm over the merged gate|up rows, its q8
+    activations for ffn_down_shexp from ffn_act_q8 over that gemm's split-K partials (registered; the generic act is then never read). The
+    same per-row gemm and the same act formula as the separate path, so the same bits while the auto split-K count (nv_gemm._imma_splitk)
+    is the same for the merged and the single width -- true at every chunk up to 256 tokens. None = the separate path."""
+    if (lin := self.nv_shexp_gate_up) is None or not NV_SHEXP_FOLD.value or (T_pad := nv_prefill_tokens(x)) is None: return None
+    if (gu := nv_wmma_linear(lin, x)) is None or (p := split_k_partials(gu)) is None: return None
+    H = self.ffn_gate_shexp.out_features
+    q, scale = ffn_act_q8(p, p, T_pad, H, merged=True)
+    act = gu[..., :H].silu() * gu[..., H:]
+    register_fused_q8(act.pad_to(act.max_shape), T_pad, H, q, scale)
+    return act
   def _router_logits(self, x:Tensor) -> Tensor:
     """the router (ffn_gate_inp) logits; Q4.6a: from the fp16 copy the NV mixer kernel already wrote (fp16_copy), into nv_dense's f16 gemv
     kernel exactly as nv_f16_gemv runs it (x cast to fp16, fp32 out) -- without the cast kernel"""
@@ -1701,6 +1719,20 @@ def mark_imma_q8_0(lin:Linear|None) -> None:
   """Q4.6b: a qwen4exp Linear may take the IMMA prefill gemm if it is Q8_0 (nv_gemm._imma_weight; the flag alone changes nothing else)"""
   if lin is not None: lin.imma_q8_0 = True
 
+def merged_rows_linear(a:Linear, b:Linear) -> Linear|None:
+  """Q4.8b: a's rows then b's as one IMMA-marked Q8_0 Linear when b's packed blocks start right where a's end in one loaded buffer -- the
+  GGUF stores ffn_gate_shexp then ffn_up_shexp back to back. Views, no copy: the byte view (weight, as set_quantized makes for Q8_0, which
+  the fp16 WMMA kernel reads under NV_IMMA_Q8_0=0) and the u16 view (the IMMA kernel's); no dequant graph, so it is only for
+  nv_wmma_linear. None when they are not adjacent, not both Q8_0, or not packed yet."""
+  if a.ggml_type != Q8_0 or b.ggml_type != Q8_0 or a.in_features != b.in_features or a.packed_u16 is None or b.packed_u16 is None: return None
+  ab, bb = cast(Buffer, a.packed_u16.uop.buf_uop.buffer), cast(Buffer, b.packed_u16.uop.buf_uop.buffer)
+  if ab.base is not bb.base or bb.offset != ab.offset + ab.nbytes: return None
+  m = Linear(a.in_features, a.out_features + b.out_features, bias=False)
+  m.ggml_type, m.packed_u16 = Q8_0, Tensor(UOp.from_buffer(ab.base.view(ab.size + bb.size, dtypes.uint16, ab.offset)))
+  m.weight = Tensor(UOp.from_buffer(ab.base.view(ab.nbytes + bb.nbytes, dtypes.uint8, ab.offset)))
+  mark_imma_q8_0(m)
+  return m
+
 def hc_rms(x:Tensor, weight:Tensor, hc:int, eps:float) -> Tensor:
   """per-stream RMSNorm of a (B,T,hc*E) stream-major tensor with a flat (hc*E,) gamma -> (B,T,hc,E) fp32 (the grouped norm of
   build_hc_mix / build_ple: rms over one stream, each stream its own gamma)"""
@@ -1827,6 +1859,11 @@ class HCBlockMixin(FFNBlock):
     for m in (self.hc_attn, self.hc_ffn): m.prepare_nv()  # Q4.4c
     for lin in vars(self).values():  # Q4.6b: this block's Q8_0 projections may take the IMMA prefill gemm
       if isinstance(lin, Linear): mark_imma_q8_0(lin)
+    # Q4.8b: the shared expert's gate|up rows as one Linear for the prefill fold (NV_SHEXP_FOLD), when the loader left them adjacent
+    if hasattr(self, 'ffn_gate_shexp') and nv_quant_supported((g := self.ffn_gate_shexp).weight.device):
+      for lin in (g, self.ffn_up_shexp):
+        if lin.ggml_type is None and lin.use_custom_quant: lin.set_quantized(lin.weight)  # Linear.__call__'s lazy probe, done now
+      self.nv_shexp_gate_up = merged_rows_linear(g, self.ffn_up_shexp)
     # Q4.6a: the shared-expert gate weight as fp32 for moe_route_nv (made at load, like the norm weights)
     if hasattr(self, 'ffn_gate_inp_shexp') and nv_quant_supported((w := self.ffn_gate_inp_shexp["weight"]).device):
       self.nv_shexp_gate_w = w.float().contiguous().realize()
