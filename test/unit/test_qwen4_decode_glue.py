@@ -234,7 +234,7 @@ class TestExpertRouting(unittest.TestCase):
 class TestHCAttnPrep(unittest.TestCase):
   """HCTransformerBlock: attn_prep_nv (one kernel: q/k norms, rope, gate split, KV_INT4 store) feeds the QSA gather-form attention
   (_sparse_attention) at decode/VERIFY steps -- on the PYTHON emulator against NV_ATTN_PREP=0, plain projections, sparse regime"""
-  def _run(self, T:int, start:int, prep:bool):
+  def _run(self, T:int, start:int, prep:bool, qsa_attn:bool=False):
     from unittest.mock import patch
     from tinygrad import Context
     from tinygrad.uop.ops import Ops, KernelInfo
@@ -263,10 +263,16 @@ class TestHCAttnPrep(unittest.TestCase):
     b.indexer.init_state(128, dev)
     b.indexer.k_raw, b.indexer.k_pool = f32(*b.indexer.k_raw.shape, s=1.0), f32(*b.indexer.k_pool.shape, s=1.0)
     x = f32(1, T, 64, s=1.0)
+    from tinygrad.llm.kernels import nv, nv_qsa
+    from test.unit.test_llm_nv_norm import _emulated_warp_reduce
     with patch.object(model, "nv_decode_attention_ok", lambda *a: True), patch.object(nv_attn_prep, "_shfl", _emulated_shfl(2)), \
-         patch.object(nv_attn_prep, "_attn_prep_kernel", nv_attn_prep._attn_prep_kernel.__wrapped__), Context(NV_ATTN_PREP=int(prep)):
+         patch.object(nv_attn_prep, "_attn_prep_kernel", nv_attn_prep._attn_prep_kernel.__wrapped__), \
+         patch.object(nv, "warp_reduce", _emulated_warp_reduce), patch.object(nv_qsa, "_qsa_attn_kernel", nv_qsa._qsa_attn_kernel.__wrapped__), \
+         Context(NV_ATTN_PREP=int(prep), NV_QSA_ATTN=int(qsa_attn), NV_QSA_ATTN_KEYS=4):
       out = b._attention(x, start)
-      self.assertEqual(prep, any(u.op is Ops.SINK and isinstance(u.arg, KernelInfo) and u.arg.name == "attn_prep_nv" for u in out.uop.toposort()))
+      names = {u.arg.name for u in out.uop.toposort() if u.op is Ops.SINK and isinstance(u.arg, KernelInfo)}
+      self.assertEqual(prep, "attn_prep_nv" in names)
+      self.assertEqual(qsa_attn, "qsa_attn_nv" in names)
       out = out.numpy()
     return out, b.cache_kv.numpy()
 
@@ -276,6 +282,13 @@ class TestHCAttnPrep(unittest.TestCase):
         (out_a, kv_a), (out_b, kv_b) = self._run(T, start, True), self._run(T, start, False)
         np.testing.assert_allclose(out_a, out_b, rtol=1e-4, atol=1e-4)
         self.assertLessEqual(int((kv_a != kv_b).sum()), 2, "only exact-tie rounding flips in the stored rows")
+
+  def test_qsa_attn_matches_generic_gather(self):
+    """Q4.6a: qsa_attn_nv's partials (4 rows per warp here: several slots, some all-invalid) merged == the generic gathered attention"""
+    for T, start in ((1, 61), (3, 90), (2, 5)):
+      with self.subTest(T=T, start=start):
+        (out_a, _), (out_b, _) = self._run(T, start, True, qsa_attn=True), self._run(T, start, True)
+        np.testing.assert_allclose(out_a, out_b, rtol=1e-4, atol=1e-5)
 
 @unittest.skipIf(__import__("sys").version_info < (3, 12), "the PYTHON emulator has no float16 before 3.12")
 class TestHCMixer(unittest.TestCase):
@@ -490,7 +503,12 @@ class TestQ46aKernels(unittest.TestCase):
                                       _ph((T, hc), f32, 7), tokens=T, hc=hc, dim=dim, eps=1e-6)
       route = nv_hc._moe_route_kernel(_ph((T, 8), i32, 0), _ph((T, 8), f32, 1), _ph((T, 1), f32, 2), _ph((T, 256), f32, 3),
                                       _ph((T, dim), f32, 4), _ph((dim,), f32, 5), tokens=T, experts=256, k=8, dim=dim)
-      for sink, n in ((norm, 8), (route, 6)):
+      from tinygrad.llm.kernels import nv_qsa
+      S, slots = 2051, 36
+      attn = nv_qsa._qsa_attn_kernel(_ph((1, 16*T, slots, 256), f32, 0), _ph((1, 16*T, slots, 2), f32, 1), _ph((1, 16, T, 256), f32, 2),
+                                     _ph((2, 1, 2, 4096, 128), dtypes.uint8, 3), _ph((2, 1, 2, 4096, 8), dtypes.float16, 4),
+                                     _ph((T, S), i32, 5), _ph((T, S), dtypes.bool, 6), keys=64)
+      for sink, n in ((norm, 8), (route, 6), (attn, 7)):
         with self.subTest(T=T, kernel=sink.arg.name):
           self.assertEqual(_bound_globals(sink), tuple(range(n)))
           src = _render_cuda(sink)
@@ -500,3 +518,65 @@ class TestQ46aKernels(unittest.TestCase):
 
 if __name__ == "__main__":
   unittest.main()
+
+@unittest.skipIf(__import__("sys").version_info < (3, 12), "the PYTHON emulator has no float16 before 3.12")
+class TestQSAPrep(unittest.TestCase):
+  """Q4.6a: QSAIndexer._write_and_query at decode/VERIFY runs -- qsa_prep_nv (NV_QSA_PREP) and the fused fp16 [q; k] projection that also
+  stores the raw keys (NV_QSA_PROJ) -- on the PYTHON emulator against the generic graph, two consecutive runs (the second reads the
+  first's raw keys). Weights and x are fp16-representable, so the fp16 gemv sees the same values the generic fp32 reduce does."""
+  def _run(self, mode:str):
+    from unittest.mock import patch
+    from tinygrad import Context
+    from tinygrad.llm.qsa import QSAIndexer
+    from tinygrad.llm.kernels import nv_attn_prep, nv_dense, nv_qsa
+    from tinygrad.llm.kernels.nv_hc import register_fp16_copy
+    from tinygrad.uop.ops import Ops, KernelInfo
+    from test.unit.test_llm_nv_attn import _emulated_shfl
+    from test.unit.test_llm_nv_gdn_prep import _emulated_warp_reduce
+    dev, rng = "PYTHON", np.random.default_rng(11)
+    def f16v(*shape, s=0.2): return Tensor((rng.standard_normal(shape) * s).astype(np.float16).astype(np.float32), device=dev).contiguous().realize()
+    ix = QSAIndexer(128, n_heads=2, head_dim=64, rope_dim=64, rope_theta=10000.0, pool=4, top_k=16)
+    ix.q_proj.weight, ix.k_proj.weight = f16v(128, 128), f16v(64, 128)
+    ix.q_norm.weight = Tensor(rng.uniform(0.5, 1.5, 64).astype(np.float32), device=dev).realize()
+    ix.k_norm.weight = Tensor(rng.uniform(0.5, 1.5, 64).astype(np.float32), device=dev).realize()
+    ix.init_state(64, dev, max_chunk=8)
+    ix.k_raw, ix.k_pool = f16v(*ix.k_raw.shape, s=1.0), f16v(*ix.k_pool.shape, s=1.0)
+    if mode != "generic": ix.prepare_nv()
+    pos = Tensor.arange(80, dtype=dtypes.int32).clone(dev).realize()
+    outs = []
+    with patch.object(nv_attn_prep, "_shfl", _emulated_shfl(2)), patch.object(nv_qsa, "_qsa_prep_kernel", nv_qsa._qsa_prep_kernel.__wrapped__), \
+         patch.object(nv_dense, "warp_reduce", _emulated_warp_reduce), \
+         patch.object(nv_dense, "_nv_f16_gemv_kernel", nv_dense._nv_f16_gemv_kernel.__wrapped__), Context(NV_QSA_PROJ=int(mode == "proj")):
+      for T, start in ((1, 9), (3, 10)):
+        x = f16v(1, T, 128, s=1.0)
+        if mode == "proj": register_fp16_copy(x, x.half().contiguous())
+        k_pool, q, _ = ix._write_and_query(x, start, pos, 0, nv=mode != "generic")
+        names = {u.arg.name for u in q.uop.toposort() if u.op is Ops.SINK and isinstance(u.arg, KernelInfo)}
+        self.assertEqual(mode != "generic", "qsa_prep_nv" in names)
+        self.assertEqual(mode == "proj", "linear_f16_gemv_nv" in names)
+        Tensor.realize(q, k_pool)  # the stores land in ix.k_raw / ix.k_pool's own buffers
+        outs.append(q.numpy())
+    return outs, ix.k_raw.numpy()[:16], ix.k_pool.numpy()[:16]
+
+  def test_matches_generic(self):
+    gq, graw, gpool = self._run("generic")
+    for mode in ("prep", "proj"):
+      with self.subTest(mode=mode):
+        q, raw, pool = self._run(mode)
+        for a, b in zip(q, gq): np.testing.assert_allclose(a, b, rtol=1e-4, atol=1e-5)
+        np.testing.assert_allclose(raw, graw, rtol=1e-5, atol=1e-6)
+        np.testing.assert_allclose(pool, gpool, rtol=1e-4, atol=1e-5)
+
+  def test_every_parameter_bound_and_renders(self):
+    from test.unit.test_llm_nv_scan import _render_cuda
+    from tinygrad.llm.kernels import nv_qsa
+    f32 = dtypes.float32
+    for store_k in (False, True):
+      with self.subTest(store_k=store_k):
+        sink = nv_qsa._qsa_prep_kernel(_ph((3, 4, 128), f32, 0), _ph((66048, 128), f32, 1), _ph((66051, 128), f32, 2),
+                                       _ph((3, 640 if store_k else 512), f32, 3), _ph((128,), f32, 4), _ph((128,), f32, 5), _ph((32,), f32, 6),
+                                       start_pos=5, rope_delta=0, pool=4, eps_q=1e-6, eps_k=1e-6, store_k=store_k)
+        self.assertEqual(_bound_globals(sink), tuple(range(7)))
+        src = _render_cuda(sink)
+        self.assertIn("__shfl_sync", src)  # the butterfly: nv_attn._shfl from lane ^ off
+        self.assertIn("if (", src)          # the k_pool (and raw key) stores issued from warp 0 only

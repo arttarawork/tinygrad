@@ -16,7 +16,8 @@ from tinygrad.llm.kernels.nv_quant import nv_quant_supported, NV_QUANT_TYPES, ad
 from tinygrad.llm.kernels.amd import IQ_GRID_SIZES
 from tinygrad.llm.kernels.nv_dense import nv_f16_gemv_raw
 from tinygrad.llm.kernels.nv_attn import MAX_PREFILL_ROWS, nv_decode_attention, nv_decode_attention_ok, nv_prefill_attention, nv_verify_attention, \
-  NV_ATTN_FINISH, attn_finish
+  NV_ATTN_FINISH, attn_finish, _merge_partials as attn_merge_partials, _merged as attn_merged
+from tinygrad.llm.kernels.nv_qsa import NV_QSA_ATTN, NV_QSA_PROJ, qsa_attn_partials
 from tinygrad.llm.kernels.nv_gdn_prep import gdn_prefill as nv_gdn_prefill, gdn_post as nv_gdn_post, GDN_NV_PREP
 from tinygrad.llm.kernels.nv_attn_prep import NV_ATTN_PREP, attn_prep, attn_prep_geometry_ok
 from tinygrad.llm.kernels.nv_hc import NV_HC_MIX, NV_HC_COMBINE, NV_HC_FP16, NV_MOE_ROUTE, hc_mix_geometry_ok, hc_norm_q8, hc_lo_q8, hc_mix_q8, \
@@ -1801,7 +1802,8 @@ class HCBlockMixin(FFNBlock):
   def _normed_for_attention(self, x:Tensor) -> Tensor:
     # Q4.4c: keep this call's inject logits for _ffn_output -- calling hc_attn(x) twice dedups the generic graph but not the NV gemv
     # (its Tensor.empty output is a new buffer per call): one extra down gemv + its sums per block per step on the card
-    mixed, inject = self.hc_attn(x, self._attn_fp16)
+    # Q4.6a: the QSA indexer's fp16 projection (NV_QSA_PROJ) reads the mixer kernel's fp16 copy of its output
+    mixed, inject = self.hc_attn(x, self._attn_fp16, keep_fp16=bool(NV_QSA_PROJ.value and hasattr(self, "indexer")))
     self._hc_attn_last = (x, inject)
     return mixed
   def _ffn_output(self, x:Tensor, attn_out:Tensor) -> Tensor:
@@ -1820,8 +1822,10 @@ class HCBlockMixin(FFNBlock):
       h = hc_combine(x, attn_out, cast(Tensor, inject))
       mixed, inject = self.hc_ffn(h, keep_fp16=True)
     # Q4.6a: at a decode/VERIFY step the expert sum, the shared expert's add and this combine are one kernel (NV_HC_FFN_FOLD=0: two)
-    fold = self.config.hc if NV_HC_FFN_FOLD.value and hasattr(self, 'ffn_gate_exps') and isinstance(T, int) and B * T <= NV_SMALL_T else 0
-    return hc_combine(h, self._feed_forward(mixed, fold), cast(Tensor, inject))
+    if (NV_HC_FFN_FOLD.value and hasattr(self, 'ffn_gate_exps') and isinstance(T, int) and B * T <= NV_SMALL_T
+        and nv_quant_supported(mixed.device)):
+      return hc_combine(h, self._feed_forward(mixed, self.config.hc), cast(Tensor, inject))
+    return hc_combine(h, self._feed_forward(mixed), cast(Tensor, inject))
 
 NV_QSA_PREFILL = ContextVar("NV_QSA_PREFILL", 1)  # Q4.5b: HCTransformerBlock's prefill chunk: QSA bitmap + NV prefill attention; 0 = mask form
 QSA_GATHER_T = 8  # Q4.4a: the largest concrete chunk HCTransformerBlock attends through gathered rows (decode 1, VERIFY k+1, spec redos)
@@ -1867,6 +1871,14 @@ class HCTransformerBlock(HCBlockMixin, TransformerBlock):
       bitmap = self.indexer.update_and_bitmap(x, start_pos, self._positions(x), N)
       return nv_prefill_attention(q, assigned_kv, assigned_scale, start_pos+T, start_pos, pool_mask=bitmap, pool=P).cast(q.dtype)
     cells, valid = self.indexer.update_and_gather(x, start_pos, self._positions(x))             # (T, S)
+    # Q4.6a: on NV the attention over the gathered rows is qsa_attn_nv's split partials (rows read in place, no gather copies), merged as
+    # the dense decode path's are -- so _attention hands them to attn_finish_nv (merge + gate + q8). NV_QSA_ATTN=0 = the generic form below
+    if (NV_QSA_ATTN.value and assigned_scale is not None and assigned_kv.dtype in (dtypes.uint8, dtypes.int8)
+        and nv_decode_attention_ok(q.device, self.config.head_dim, self.cache_kv)):
+      B, H, _, D = q.shape
+      qf = q if q.dtype == dtypes.float32 and q.uop.has_buffer_identity(after_ok=True) else q.float().contiguous()
+      partial, stats, vlen = qsa_attn_partials(qf, assigned_kv, assigned_scale, cells, valid)
+      return attn_merged(partial, stats, vlen, attn_merge_partials(partial, stats, vlen).reshape(B, H, T, D))
     S = cast(int, cells.shape[1])
     def rows(t:Tensor) -> Tensor:  # (B, KvH, max_context, W) -> (B, T, KvH, S, W)
       B, KvH, _, W = t.shape

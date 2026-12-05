@@ -15,11 +15,12 @@ ties at the threshold go to the lowest pool index (llama.cpp's std::partial_sort
 gather the selected rows (update_and_gather) instead of masking dense attention (update_and_mask, kept for prefill chunks).
 """
 import math
-from typing import Callable
+from typing import Callable, cast
 from tinygrad import Tensor, nn, dtypes
 from tinygrad.dtype import DType
 from tinygrad.uop.ops import UOp
-from tinygrad.llm.kernels.nv_qsa import nv_qsa_select_ok, qsa_select
+from tinygrad.llm.kernels.nv_qsa import nv_qsa_select_ok, qsa_select, NV_QSA_PREP, NV_QSA_PROJ, qsa_prep_ok, qsa_prep, qsa_proj
+from tinygrad.llm.kernels.nv_hc import fp16_copy
 from tinygrad.llm.kernels.nv_gemm import nv_wmma_f16, f16_weight
 
 def _rope(x:Tensor, pos:Tensor, inv_freq:Tensor) -> Tensor:
@@ -44,7 +45,16 @@ class QSAIndexer:
     self.rope_dim, self.rope_theta = rope_dim, rope_theta
 
   nv_qk: tuple[Tensor, Tensor]|None = None  # Q4.5b: fp16 copies of q_proj/k_proj's weights for the prefill WMMA gemm (prepare_nv)
-  def prepare_nv(self) -> None: self.nv_qk = (f16_weight(self.q_proj.weight), f16_weight(self.k_proj.weight))
+  nv_qk_cat: Tensor|None = None
+  nv_prep: tuple[Tensor, Tensor, Tensor]|None = None  # Q4.6a: fp32 q_norm/k_norm weights + rope inv_freq for qsa_prep_nv (prepare_nv)
+  def prepare_nv(self) -> None:
+    self.nv_qk = (f16_weight(self.q_proj.weight), f16_weight(self.k_proj.weight))
+    dev = self.q_proj.weight.device
+    pos = Tensor.arange(self.rope_dim // 2, dtype=dtypes.int32).clone(dev).realize()  # a realized int32 row, as the block's positions
+    inv_freq = 1.0 / (self.rope_theta ** ((pos * 2).float() / self.rope_dim))  # _write_and_query's expression
+    self.nv_prep = (self.q_norm.weight.float().contiguous().realize(), self.k_norm.weight.float().contiguous().realize(),
+                    inv_freq.contiguous().realize())
+    self.nv_qk_cat = self.nv_qk[0].cat(self.nv_qk[1], dim=0).contiguous().realize()  # Q4.6a: [q_proj; k_proj] fp16 for qsa_proj
   def _proj(self, lin:nn.Linear, i:int, x:Tensor) -> Tensor:
     return y if self.nv_qk is not None and (y := nv_wmma_f16(self.nv_qk[i], x)) is not None else lin(x)
 
@@ -73,18 +83,28 @@ class QSAIndexer:
     kr, kp = bs["idx_k_raw"], bs["idx_k_pool"]
     return [self.k_raw[:kr.shape[0]].assign(kr.to(self.k_raw.device)), self.k_pool[:kp.shape[0]].assign(kp.to(self.k_pool.device))]
 
-  def _write_and_query(self, x:Tensor, start_pos:int|UOp, pos:Tensor, rope_delta:int|UOp) -> tuple[Tensor, Tensor, Tensor]:
-    """Writes this chunk's indexer rows; returns (k_pool after the store, q (T, H, Dk) normed + roped queries, qpos (T,) cache ranks)"""
+  def _write_and_query(self, x:Tensor, start_pos:int|UOp, pos:Tensor, rope_delta:int|UOp, nv:bool=False) -> tuple[Tensor, Tensor, Tensor]:
+    """Writes this chunk's indexer rows; returns (k_pool after the store, q (T, H, Dk) normed + roped queries, qpos (T,) cache ranks).
+    nv (Q4.6a, a concrete decode/VERIFY run on the NV select path): everything after the raw-key store as one qsa_prep_nv launch"""
     B, T, _ = x.shape
     assert B == 1, "QSA indexer cache is single-sequence"
     assert x.max_shape[1] <= self.max_chunk, f"chunk bound {x.max_shape[1]} > max_chunk {self.max_chunk}"
     P, Dk, end = self.pool, self.head_dim, start_pos + T
     inv_freq = 1.0 / (self.rope_theta ** ((pos[:self.rope_dim // 2] * 2).float() / self.rope_dim))  # == rope_inv_freq (no yarn)
+    qpos = pos[:T] + start_pos  # type: ignore[operator]                                                                      # (T,) cache rank of each query
+    prep = nv and NV_QSA_PREP.value and self.nv_prep is not None and qsa_prep_ok(Dk, self.rope_dim // 2)
+    if prep and NV_QSA_PROJ.value and self.nv_qk_cat is not None and (x16 := fp16_copy(x)) is not None:
+      q, k_pool = qsa_prep(qsa_proj(x16, self.nv_qk_cat), self.k_raw, self.k_pool, *cast(tuple[Tensor, Tensor, Tensor], self.nv_prep), start_pos,
+                           rope_delta, self.n_heads, P, (self.q_norm.eps, self.k_norm.eps), store_k=True)
+      return k_pool, q, qpos
     # 1. raw keys into the cache (cell c at row c+P-1)
     k_raw = Tensor(self.k_raw.uop.after(self.k_raw[start_pos+P-1:end+P-1].uop.store(self._proj(self.k_proj, 1, x)[0].cast(self.k_raw.dtype).uop)))
+    if prep:
+      q, k_pool = qsa_prep(self._proj(self.q_proj, 0, x)[0], k_raw, self.k_pool, *cast(tuple[Tensor, Tensor, Tensor], self.nv_prep), start_pos,
+                           rope_delta, self.n_heads, P, (self.q_norm.eps, self.k_norm.eps))
+      return k_pool, q, qpos
     # 2. for every cell c of the chunk the pooled key of cells c-P+1..c, rotated to c-P+1; read only where c ends a pool
     window = Tensor.stack(*[k_raw[start_pos+k:end+k] for k in range(P)]).float().mean(0)            # (T, Dk)
-    qpos = pos[:T] + start_pos  # type: ignore[operator]                                                                      # (T,) cache rank of each query
     pooled = _rope(self.k_norm(window), qpos - (P - 1) + rope_delta, inv_freq)  # type: ignore[operator]
     k_pool = Tensor(self.k_pool.uop.after(self.k_pool[start_pos:end].uop.store(pooled.cast(self.k_pool.dtype).uop)))
     q = self.q_norm(self._proj(self.q_proj, 0, x)[0].float().reshape(T, self.n_heads, Dk))
@@ -144,7 +164,7 @@ class QSAIndexer:
     T, P, n_top = x.shape[1], self.pool, self.n_top
     assert isinstance(T, int)
     if nv_qsa_select_ok(x.device):  # Q4.4b: score + exact select + this table as two NV kernels bounded by the visible pools
-      k_pool, q, _ = self._write_and_query(x, start_pos, pos, rope_delta)
+      k_pool, q, _ = self._write_and_query(x, start_pos, pos, rope_delta, nv=True)
       return qsa_select(q, k_pool, start_pos, P, n_top)
     picked, n_vis, qpos = self._select(x, start_pos, pos, rope_delta, 8)
     rank = picked.cast(dtypes.int32).cumsum(-1)                                                       # (T, NP) picked pools up to j
