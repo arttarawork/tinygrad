@@ -136,13 +136,13 @@ class QSAIndexer:
     prep = pos3 is None and nv and NV_QSA_PREP.value and self.nv_prep is not None and qsa_prep_ok(Dk, self.rope_dim // 2)
     if prep and NV_QSA_PROJ.value and self.nv_qk_cat is not None and (x16 := fp16_copy(x)) is not None:
       q, k_pool = qsa_prep(qsa_proj(x16, self.nv_qk_cat), self.k_raw, self.k_pool, *cast(tuple[Tensor, Tensor, Tensor], self.nv_prep), start_pos,
-                           rope_delta, self.n_heads, P, (self.q_norm.eps, self.k_norm.eps), store_k=True, compact=self.compact)
+                           cast(int|UOp, rope_delta), self.n_heads, P, (self.q_norm.eps, self.k_norm.eps), store_k=True, compact=self.compact)
       return k_pool, q, qpos
     # 1. raw keys into the cache (cell c at row c+P-1; compact: row c % R)
     k_raw = self._store_raw(x, start_pos)
     if prep:
       q, k_pool = qsa_prep(self._proj(self.q_proj, 0, x)[0], k_raw, self.k_pool, *cast(tuple[Tensor, Tensor, Tensor], self.nv_prep), start_pos,
-                           rope_delta, self.n_heads, P, (self.q_norm.eps, self.k_norm.eps), compact=self.compact)
+                           cast(int|UOp, rope_delta), self.n_heads, P, (self.q_norm.eps, self.k_norm.eps), compact=self.compact)
       return k_pool, q, qpos
     if self.compact:
       # 2'. the pools ending in this chunk: j in [start_pos//P, end//P), a fixed n = ceil(max T / P) rows from j0 = start_pos//P (a

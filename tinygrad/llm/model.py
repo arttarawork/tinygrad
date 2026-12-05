@@ -850,7 +850,7 @@ class FFNBlock:
         out = (x_down.unsqueeze(2).expand(B_, T_, streams, k_, D_) * probs.reshape(B_, T_, 1, k_, 1)).sum(axis=3)  # (B, T, streams, D)
       else: out = (x_down * probs.unsqueeze(-1)).sum(axis=2)  # (B, T, D)
       if hasattr(self, 'ffn_gate_shexp'):
-        if (act := self._shexp_act_prefill(x)) is None:
+        if (act := self._shexp_act_prefill(x)) is None:  # type: ignore[assignment]
           sg, su = self.ffn_gate_shexp(x), self.ffn_up_shexp(x)
           act = sg.silu().contiguous() * su
           # Q4.4c: at an NV decode step (both gemvs left split-K partials) SiLU(gate)*up and ffn_down_shexp's q8 activations are one
