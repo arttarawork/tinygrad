@@ -511,15 +511,23 @@ def attn_finish(partial:Tensor, stats:Tensor, valid:int|UOp, gate:Tensor, T:int)
 
 # ******** T4.107b: prefill chunks ********
 
+def pool_bit(mask:UOp, row:UOp|int, key:UOp, pool:int, word:UOp|None=None) -> UOp:
+  """Q4.5b: QSA's prefill selection as a bitmap -- bit j%32 of mask[row, j//32] keeps key pool j = key//pool (qsa.py update_and_bitmap).
+  word: the row's already loaded word when the caller knows every key it tests lies in one word"""
+  w = mask[row, key // (32 * pool)].load() if word is None else word
+  return ((w >> ((key // pool) % 32).cast(dtypes.uint32)) & 1).ne(0)
+
 @functools.cache
 def _prefill_partial_kernel(out:UOp, stats:UOp, q:UOp, cache_kv:UOp, *scale:UOp, valid_kv_len:int|UOp, q_start:int|UOp, max_kv_len:int,
-                            q_rows:int, lanes:int=WARP_SIZE) -> UOp:
+                            q_rows:int, lanes:int=WARP_SIZE, pool:int=0) -> UOp:
   """The decode kernel over q_rows query rows of a (statically padded) chunk: block = (batch, kv head, row tile) x chunk slot; row r
   of the chunk sees keys <= q_start + r (and < valid_kv_len, the load mask). `lanes` is the warp (32: one lane per head_dim/32
   run, warp_reduce for the dots); lanes=1 is the same graph with one lane owning the whole head and no shuffles -- the
-  device-agnostic form the CPU test runs against numpy."""
+  device-agnostic form the CPU test runs against numpy. pool > 0 (Q4.5b): the last parameter is a (M, N/(32*pool)) uint32 key-pool
+  bitmap -- row r also needs bit (key//pool)%32 of word key//(32*pool) (pool_bit)."""
   valid_kv_len, q_start = _unbind(valid_kv_len), _unbind(q_start)
-  sc = scale[0] if scale else None
+  pm = scale[-1] if pool else None
+  sc = scale[0] if len(scale) > (1 if pool else 0) else None
   _, B, H_KV, N, _ = cast(tuple[int, int, int, int, int], cache_kv.shape)
   _, H, M, D = cast(tuple[int, int, int, int], q.shape)
   G, PER, chunks = H // H_KV, D // lanes, cast(int, out.shape[3])
@@ -553,6 +561,10 @@ def _prefill_partial_kernel(out:UOp, stats:UOp, q:UOp, cache_kv:UOp, *scale:UOp,
   updates:list[UOp] = []
   for r, row in enumerate(rows):
     valid = tuple(ok & (key <= q_start + row) for key, ok in zip(keys, loadable))  # the causal limit of this query row
+    if pm is not None:  # a KEY_GROUP run lies inside one 32*pool-key word: one load per row and step
+      assert (32 * pool) % KEY_GROUP == 0
+      word = pm[row, cast(UOp, keys[0]) // (32 * pool)].load()
+      valid = tuple(ok & pool_bit(pm, row, cast(UOp, key), pool, word) for key, ok in zip(keys, valid))
     for head in range(G):
       scores = tuple(dot(qs[r][head], key_kvals) for key_kvals in kvals)
       prev_acc, prev_max, prev_sum = acc.after(offset)[r, head], row_max.after(offset)[r, head], row_sum.after(offset)[r, head]
@@ -734,7 +746,7 @@ def _kv_halves(cache_kv:UOp, sc:UOp|None, kv:int, b:UOp, h:UOp, key:UOp, d0:UOp,
 
 @functools.cache
 def _prefill_gqa_kernel(out:UOp, stats:UOp, q:UOp, cache_kv:UOp, *extra:UOp, valid_kv_len:int|UOp, q_start:int|UOp, max_kv_len:int,
-                        warps:int, keys:int, int8:int=0, toks:UOp|None=None) -> UOp:
+                        warps:int, keys:int, int8:int=0, toks:UOp|None=None, pool:int=0) -> UOp:
   """_prefill_wmma_kernel's contract and arithmetic (m16n8k16, fp32 online softmax per row, P kept in registers as the P.V A operand)
   with the K/V work shared across the GQA group. The G query heads of a kv head x the chunk's rows are G*T/16 query m-tiles; a block
   = `warps` of them (one warp each) x a chunk slot. Per `keys`-key tile, every thread of the block dequantises a share of the tile
@@ -767,9 +779,12 @@ def _prefill_gqa_kernel(out:UOp, stats:UOp, q:UOp, cache_kv:UOp, *extra:UOp, val
   key, one block) cover all 32 banks per half-warp. The K scales go to their own fp32 tile as (n-tile, block pair, t, block parity,
   key parity): lane (g, t) reads sk of keys 8j+2t, 8j+2t+1 at blocks 2p, 2p+1 as one 16-byte load, 4 distinct per warp (64
   contiguous bytes, a broadcast). sm_86 cubin (nvrtc lane, model geometry 8 warps x 32 keys, chunk 128 or 32): 255 registers, 0 B
-  spill stack, 1566 SASS instructions per key-tile iteration (fp16 S: 247 + 0, 1354)."""
+  spill stack, 1566 SASS instructions per key-tile iteration (fp16 S: 247 + 0, 1354).
+  pool > 0 (Q4.5b): the parameter after the scale is QSA's (M, N/(32*pool)) uint32 key-pool bitmap (pool_bit); a key tile lies in one
+  word, so each lane loads one word per fragment row and tile."""
   valid_kv_len, q_start = _unbind(valid_kv_len), _unbind(q_start)
   sc = extra[0] if (extra and cache_kv.dtype != dtypes.float16) else None
+  pm = extra[1 if sc is not None else 0] if pool else None
   _, B, H_KV, N, _ = cast(tuple[int, int, int, int, int], cache_kv.shape)
   _, H, M, D = cast(tuple[int, int, int, int], q.shape)
   G, chunks, W, KT = H // H_KV, cast(int, out.shape[3]), warps, keys
@@ -903,10 +918,14 @@ def _prefill_gqa_kernel(out:UOp, stats:UOp, q:UOp, cache_kv:UOp, *extra:UOp, val
   # masked scores (rows[0] at c0/c1, rows[1] at c2/c3; keys 2t, 2t+1 of each 8-key n-tile), online softmax as _prefill_wmma_kernel
   scale_log2 = LOG2E / math.sqrt(D)
   scores, oks = [], []
+  if pm is not None:
+    assert (32 * pool) % KT == 0
+    words = [pm[rows[r], key0 // (32 * pool)].load() for r in range(2)]
   for j in range(NT):
     for i in range(4):
       key, row = key0 + j * WMMA_N + 2 * t + (i % 2), rows[i // 2]
       ok = (key < valid_kv_len) & (key <= q_start + row)
+      if pm is not None: ok = ok & pool_bit(pm, row, key, pool, words[i // 2])
       oks.append(ok)
       # T4.148: int8 S + (0 | SENTINEL), not a select: as ok.where(S, ...) nvcc sank each score's 8-block epilogue under a branch on
       # its mask, which kept all 32 mma results live across the branches (spills). The same values: S + SENTINEL rounds to SENTINEL
@@ -966,16 +985,20 @@ def _gqa_geometry(H:int, H_KV:int, T_pad:int, D:int, int4:bool=False) -> dict[st
   return {"warps": warps, "keys": keys, "int8": int8} if 4 * keys * D <= SMEM_BYTES else None
 
 def nv_prefill_attention(q:Tensor, cache_kv:Tensor, cache_kv_scale:Tensor|None, valid_kv_len:int|UOp, q_start:int|UOp,
-                         lanes:int=WARP_SIZE) -> Tensor:
+                         lanes:int=WARP_SIZE, pool_mask:Tensor|None=None, pool:int=0) -> Tensor:
   """q (B,H,T,D) for a prefill chunk whose keys are already stored (valid_kv_len = q_start + T); row r attends keys <= q_start + r.
   T may be a bound Variable: the queries are padded to the chunk's static width (padded rows attend every valid key and are
   sliced off), exactly amd.py's flash_attention. Returns (B,H,T,D) float32. `lanes` is only for the CPU test (lanes=1).
   NV_ATTN_WMMA=1 (T4.113) takes the tensor-core kernel when head_dim allows it (16-row tiles); otherwise the T4.107b kernel.
   T4.130: under NV_ATTN_WMMA=1, NV_ATTN_GQA=1 (default) takes the shared-tile kernel (_gqa_geometry); 0 = the T4.113 kernel.
-  T4.148: on a KV_INT4 cache that kernel computes S on the int8 tensor cores (NV_ATTN_GQA_INT8=1, default; 0 = fp16 S)."""
+  T4.148: on a KV_INT4 cache that kernel computes S on the int8 tensor cores (NV_ATTN_GQA_INT8=1, default; 0 = fp16 S).
+  Q4.5b: pool_mask (T, N/(32*pool)) uint32 = QSA's selection (qsa.py update_and_bitmap): row r also needs its key's pool bit. The
+  shared-tile kernel and the T4.107b kernel take it; where the T4.113 kernel would run, the T4.107b kernel does."""
   B, H, T, D = q.shape
   d_split = NV_ATTN_WMMA_DSPLIT.value
   wmma = bool(NV_ATTN_WMMA.value) and lanes == WARP_SIZE and cast(int, D) % WMMA_K == 0 and cast(int, D) % (WMMA_N * d_split) == 0
+  if pool_mask is not None and wmma:
+    wmma = _gqa_geometry(cast(int, H), cast(int, cache_kv.shape[2]), -(-q.max_shape[2] // WMMA_M) * WMMA_M, cast(int, D)) is not None
   q_rows = WMMA_M if wmma else NV_ATTN_QROWS.value
   T_pad = -(-q.max_shape[2] // q_rows) * q_rows
   if resolve(T != T_pad): q = q.pad_to((B, H, T_pad, D))
@@ -987,6 +1010,8 @@ def nv_prefill_attention(q:Tensor, cache_kv:Tensor, cache_kv_scale:Tensor|None, 
   partial = Tensor.empty(B, H, T_pad, chunks, D, dtype="float32", device=q.device)
   stats = Tensor.empty(B, H, T_pad, chunks, 2, dtype="float32", device=q.device)
   srcs = (partial, stats, q.contiguous(), cache_kv) + ((cache_kv_scale,) if cache_kv_scale is not None else ())
+  if pool_mask is not None:  # padded rows keep every key (their output is sliced off; an all-masked row would divide by zero)
+    srcs += ((pool_mask.pad_to((T_pad, pool_mask.shape[1]), value=0xFFFFFFFF) if resolve(pool_mask.shape[0] != T_pad) else pool_mask).contiguous(),)
   early = False
   if wmma and (gqa := _gqa_geometry(cast(int, H), cast(int, cache_kv.shape[2]), T_pad, cast(int, D), cache_kv.dtype == dtypes.uint8)) is not None:
     # T4.130: Tensor.custom_kernel's call by hand so the int4 cache's parameter can be uint32 words over the same uint8 buffer (a
@@ -999,11 +1024,13 @@ def nv_prefill_attention(q:Tensor, cache_kv:Tensor, cache_kv_scale:Tensor|None, 
     else: tk, call_srcs = None, srcs
     params = [UOp.placeholder_like(s.uop, slot=i) for i, s in enumerate(call_srcs)]
     if cache_kv.dtype == dtypes.uint8: params[3] = UOp.placeholder((*cache_kv.shape[:-1], cast(int, cache_kv.shape[-1]) // 4), dtypes.uint32, slot=3)
-    kernel = _prefill_gqa_kernel(*params, valid_kv_len=valid_kv_len, q_start=q_start, max_kv_len=N, toks=tk, **gqa).call(*(s.uop for s in call_srcs))
+    kernel = _prefill_gqa_kernel(*params, valid_kv_len=valid_kv_len, q_start=q_start, max_kv_len=N, toks=tk, pool=pool,
+                                 **gqa).call(*(s.uop for s in call_srcs))
     partial, stats = Tensor(partial.uop.after(kernel)), Tensor(stats.uop.after(kernel))
   else:
     if wmma: fxn = functools.partial(_prefill_wmma_kernel, valid_kv_len=valid_kv_len, q_start=q_start, max_kv_len=N, d_split=d_split)
-    else: fxn = functools.partial(_prefill_partial_kernel, valid_kv_len=valid_kv_len, q_start=q_start, max_kv_len=N, q_rows=q_rows, lanes=lanes)
+    else: fxn = functools.partial(_prefill_partial_kernel, valid_kv_len=valid_kv_len, q_start=q_start, max_kv_len=N, q_rows=q_rows, lanes=lanes,
+                                  pool=pool)
     partial, stats = Tensor.custom_kernel(*srcs, fxn=fxn)[:2]
   if early: return _merge_partials(partial[:, :, :T], stats[:, :, :T], valid_kv_len)
   out = _merge_partials(partial, stats, valid_kv_len)

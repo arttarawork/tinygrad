@@ -21,6 +21,7 @@ from tinygrad.llm.kernels.nv_gdn_prep import gdn_prefill as nv_gdn_prefill, gdn_
 from tinygrad.llm.kernels.nv_attn_prep import NV_ATTN_PREP, attn_prep, attn_prep_geometry_ok
 from tinygrad.llm.kernels.nv_hc import NV_HC_MIX, hc_mix_geometry_ok, hc_norm_q8, hc_lo_q8, hc_mix_q8
 from tinygrad.llm.kernels.nv_sample import nv_sample, nv_sample_ok
+from tinygrad.llm.kernels.nv_gemm import nv_wmma_linear, nv_wmma_f16, f16_weight
 from tinygrad.llm.gguf import gguf_load, ggml_data_to_tensor
 from tinygrad.llm.qsa import QSAIndexer
 from tinygrad.uop.ops import resolve, Ops
@@ -1607,7 +1608,7 @@ class GatedDeltaNetBlock(FFNBlock):
     conv_w, norm_w, dt_bias, ssm_a = cast(tuple[Tensor, Tensor, Tensor, Tensor], self.nv_decode_weights)
     core = nv_gdn_prefill(self.attn_qkv(x_pad), beta_alpha, self.conv_state, self.recurrent_state, conv_w, dt_bias, ssm_a, start_pos, T,
                           k_heads=self.num_k_heads, qk_eps=1e-6)
-    z, q, scale, sums = nv_gdn_post(core, self.attn_gate(x_pad), norm_w, T, self.ssm_norm.eps)
+    z, q, scale, sums = nv_gdn_post(core, self.attn_gate(x_pad), norm_w, T, self.ssm_norm.eps, sigmoid_gate=self.config.gdn_sigmoid_gate)
     register_fused_q8(z, B*T_pad, self.num_v_heads*self.head_v_dim, q, scale, sums)
     if isinstance(T, UOp): register_padded_toks(z, T)
     out = self.ssm_out(z)
@@ -1671,6 +1672,14 @@ def hc_combine(res:Tensor, y:Tensor, inject:Tensor) -> Tensor:
   hc = cast(int, inject.shape[-1])
   return (res.reshape(B, T, hc, cast(int, C) // hc) + y.unsqueeze(2) * (2 * inject.sigmoid()).unsqueeze(-1)).reshape(B, T, C)
 
+# Q4.5b: a prefill chunk's mixer down projection (hc*dim -> rank + hc, Q8_0) on the WMMA gemm as two row slices of the merged weight --
+# rows [0, rank) and the last 8 rows (whose last hc are the inject logits): 260 outputs is not a whole 8-output n-tile, so the merged
+# Linear fell to the generic matmul (r_toks_260_16_16_32, 2.25 ms per call on the card). 0 = the generic matmul
+NV_HC_PREFILL = ContextVar("NV_HC_PREFILL", 1)
+NV_HC_PREFILL_TILE = ContextVar("NV_HC_PREFILL_TILE", 16)  # tokens per warp of the down gemm (16/32/64; card knob, 2 n-tiles per warp)
+
+HC_GDN_PREP = ContextVar("HC_GDN_PREP", 1)  # Q4.5b: HCGatedDeltaNetBlock's prefill chunk on nv_gdn_prep's kernels; 0 = the generic glue
+
 class HCMixer:
   """build_hc_mix (qwen4exp.cpp:359-428): the hyper-connection mixer that replaces a layer norm. (B,T,hc*E) residual -> the block
   input (B,T,E) = the mean over streams of norm(res) * sigmoid(up(silu(down(norm(res)) / hc))), and the (B,T,hc) inject logits
@@ -1681,10 +1690,17 @@ class HCMixer:
     self.down = Linear(hc * dim, rank + (hc if inject else 0), bias=False)
     self.up = Linear(rank, hc * dim, bias=False)
   nv_weight: Tensor|None = None  # Q4.4c: the norm weight's fp32 copy for the NV mixer kernels, set by prepare_nv
+  nv_down_rows: tuple[Linear, Linear|None]|None = None  # Q4.5b: (rows [0, rank), the last 8 rows or None) of down, set by prepare_nv
   def prepare_nv(self) -> None:
     w = self.norm["weight"]
-    if nv_quant_supported(w.device) and hc_mix_geometry_ok(int(w.shape[0]) // self.hc, self.hc, self.rank):
-      self.nv_weight = w.float().contiguous().realize()
+    if not nv_quant_supported(w.device): return
+    if hc_mix_geometry_ok(int(w.shape[0]) // self.hc, self.hc, self.rank): self.nv_weight = w.float().contiguous().realize()
+    # Q4.5b: packed row views of the merged down weight (Linear.set_quantized's rows; no copy) for the prefill gemm
+    dec, n = self.down.weight if self.down.dequant_weight is None else self.down.dequant_weight, self.down.out_features
+    lo, inj = Linear(self.down.in_features, self.rank, bias=False), Linear(self.down.in_features, 8, bias=False) if n > self.rank else None
+    lo.set_quantized(dec, rows=(0, self.rank))
+    if inj is not None: inj.set_quantized(dec, rows=(n - 8, n))
+    if lo.ggml_type is not None and (inj is None or inj.ggml_type is not None): self.nv_down_rows = (lo, inj)
   def __call__(self, res:Tensor, want_fp16:bool=False) -> tuple[Tensor, Tensor|None]:
     B, T, C = res.shape
     xn = hc_rms(res, self.norm["weight"], self.hc, self.eps).reshape(B, T, C)
@@ -1696,6 +1712,12 @@ class HCMixer:
       flat = res.reshape(tokens, C).float()
       q, scale, inv = hc_norm_q8(flat, cast(Tensor, self.nv_weight), self.hc, self.eps)
       register_fused_q8(xn, tokens, cast(int, C), q, scale)
+    if (rows := self.nv_down_rows) is not None and NV_HC_PREFILL.value and not nv and B == 1 and (isinstance(T, UOp) or T > NV_SMALL_T):
+      def down(lin:Linear, tiles:int) -> Tensor:
+        return out if (out := nv_wmma_linear(lin, xn, NV_HC_PREFILL_TILE.value, tiles)) is not None else lin(xn)
+      act = (down(rows[0], 2) / self.hc).silu()
+      inject = None if rows[1] is None else down(rows[1], 1)[..., 8 - self.hc:] / self.hc
+      return (xn * self.up(act).sigmoid()).reshape(B, T, self.hc, cast(int, C) // self.hc).mean(2), inject
     lo_raw = self.down(xn)
     lo = lo_raw / self.hc
     act, inject = lo[..., :self.rank].silu(), (lo[..., self.rank:] if lo.shape[-1] > self.rank else None)
@@ -1739,6 +1761,7 @@ class HCBlockMixin(FFNBlock):
     mixed, inject = self.hc_ffn(h)
     return hc_combine(h, self._feed_forward(mixed), cast(Tensor, inject))
 
+NV_QSA_PREFILL = ContextVar("NV_QSA_PREFILL", 1)  # Q4.5b: HCTransformerBlock's prefill chunk: QSA bitmap + NV prefill attention; 0 = mask form
 QSA_GATHER_T = 8  # Q4.4a: the largest concrete chunk HCTransformerBlock attends through gathered rows (decode 1, VERIFY k+1, spec redos)
 
 class HCTransformerBlock(HCBlockMixin, TransformerBlock):
@@ -1771,8 +1794,16 @@ class HCTransformerBlock(HCBlockMixin, TransformerBlock):
     # Q4.4a: a decode / VERIFY step (concrete T <= QSA_GATHER_T) attends over its <= top_k + pool - 1 selected rows, gathered from the
     # cache as stored and dequantized after the gather: the cost no longer grows with the context. Prefill chunks keep the mask form
     # (T x 2051 gathered rows per chunk would be ~0.5 GB at T=128).
-    if not hasattr(self, "indexer") or not isinstance(T, int) or T > QSA_GATHER_T: return None
+    if not hasattr(self, "indexer"): return None
     if isinstance(rope, Tensor): raise NotImplementedError("qwen4exp: QSA indexer M-RoPE positions for image chunks are not implemented")
+    if not isinstance(T, int) or T > QSA_GATHER_T:
+      # Q4.5b: a prefill chunk on the NV prefill attention kernels with the selection as a key-pool bitmap (NV_QSA_PREFILL; 0 = the
+      # additive mask over generic attention, _key_mask)
+      N, P = cast(int, self.cache_kv.shape[3]), self.indexer.pool
+      if not (NV_QSA_PREFILL.value and nv_decode_attention_ok(q.device, self.config.head_dim, self.cache_kv) and N % (32 * P) == 0
+              and q.max_shape[2] <= MAX_PREFILL_ROWS): return None
+      bitmap = self.indexer.update_and_bitmap(x, start_pos, self._positions(x), N)
+      return nv_prefill_attention(q, assigned_kv, assigned_scale, start_pos+T, start_pos, pool_mask=bitmap, pool=P).cast(q.dtype)
     cells, valid = self.indexer.update_and_gather(x, start_pos, self._positions(x))             # (T, S)
     S = cast(int, cells.shape[1])
     def rows(t:Tensor) -> Tensor:  # (B, KvH, max_context, W) -> (B, T, KvH, S, W)
@@ -1789,7 +1820,7 @@ class HCTransformerBlock(HCBlockMixin, TransformerBlock):
 
 class HCGatedDeltaNetBlock(HCBlockMixin, GatedDeltaNetBlock):
   """qwen4exp GDN block: the qwen35 GDN (sigmoid output gate: config.gdn_sigmoid_gate) on the hc residual. Q4.4c: the NV decode glue
-  (nv.py's gdn_decode, sigmoid gate) serves its decode steps; prefill keeps the generic glue (nv_gdn_prep's kernels apply silu(z))."""
+  (nv.py's gdn_decode, sigmoid gate) serves its decode steps; Q4.5b: nv_gdn_prep's kernels (gdn_post's sigmoid gate) its prefill chunks."""
   def __init__(self, config:TransformerConfig, ssm:SSMConfig):
     GatedDeltaNetBlock.__init__(self, config, ssm)
     self._hc_init(config)
@@ -1804,7 +1835,9 @@ class HCGatedDeltaNetBlock(HCBlockMixin, GatedDeltaNetBlock):
         lin.set_quantized(Tensor(u.src[0]), rows=(u.marg[0][0], u.marg[0][0] + u.marg[0][1]))
         lin.use_custom_quant = lin.ggml_type is not None
     GatedDeltaNetBlock.prepare_nv_decode(self)
-  def _nv_prefill_ok(self, device:str|tuple[str, ...]|None) -> bool: return False
+  def _nv_prefill_ok(self, device:str|tuple[str, ...]|None) -> bool:
+    # Q4.5b: nv_gdn_prep's prefill kernels (gdn_post with the sigmoid gate) when HC_GDN_PREP; 0 = the generic glue around the fused scan
+    return bool(HC_GDN_PREP.value) and GatedDeltaNetBlock._nv_prefill_ok(self, device)
 
 def ple_row_ids(cfg:PLEConfig, tokens:list[int], start:int, n:int, images:list[tuple[int, int]]|None=None) -> list[int]:
   """The table rows of positions start..start+n-1 of `tokens`, cfg.n_heads per position (llama.cpp qwen4exp.cpp:1311-1382). ctx[0] is the
@@ -1872,6 +1905,9 @@ class PLEModule:
     e[0, :n] = self.table.rows(ple_row_ids(self.cfg, tokens, start, n, images)).reshape(n, -1)
     return Tensor(e, device=device)
 
+  nv_key_w: Tensor|None = None  # Q4.5b: key's fp16 copy for the prefill WMMA gemm (prepare_nv; 2048 -> 8192 is past the f16 gemv's 2048 rows)
+  def prepare_nv(self) -> None: self.nv_key_w = f16_weight(self.key.weight)
+
   spec_track: Tensor|None = None  # Q4.2: (S,B,H,C) -- a VERIFY run's conv history after each of its first T-1 tokens (GDN's spec_track)
   def __call__(self, res:Tensor, emb:Tensor, start_pos:int|UOp, track:int=0) -> Tensor:
     """track (Q4.2): speculative_generate's VERIFY (a concrete run of T > 1 tokens) also stores the history after each of its first T-1
@@ -1881,7 +1917,8 @@ class PLEModule:
     if not hasattr(self, "conv_state"): self.conv_state = Tensor.zeros(B, H, C, dtype=dtypes.float32, device=res.device).clone()
     track = track if isinstance(T, int) and T > 1 else 0
     if track and self.spec_track is None: self.spec_track = Tensor.empty(track, B, H, C, dtype=dtypes.float32, device=res.device)
-    s = (hc_rms(self.key(emb), self.norm_key["weight"], hc, self.eps) * hc_rms(res, self.norm_query["weight"], hc, self.eps)).sum(-1) / math.sqrt(E)
+    key = k if (k := nv_wmma_f16(self.nv_key_w, emb)) is not None else self.key(emb)
+    s = (hc_rms(key, self.norm_key["weight"], hc, self.eps) * hc_rms(res, self.norm_query["weight"], hc, self.eps)).sum(-1) / math.sqrt(E)
     gate = (s.sign() * s.abs().maximum(1e-6).sqrt()).sigmoid()                                   # (B,T,hc)
     gated = (self.value(emb).unsqueeze(2) * gate.unsqueeze(-1)).reshape(B, T, C)
     nconv = hc_rms(gated, self.norm_conv["weight"], hc, self.eps).reshape(B, T, C)
@@ -2884,6 +2921,10 @@ class Transformer:
       if config.hc and hasattr(blk, "ffn_gate_exps"):  # Q4.4c: qwen4exp's routed experts on the NV gemv (FFNBlock._nv_experts)
         for ew in (blk.ffn_gate_exps, blk.ffn_up_exps, blk.ffn_down_exps): ew.prepare_nv()
     if model.mtp_head is not None: model.mtp_head.block.prepare_nv_norms()
+    # Q4.5b: fp16 copies of qwen4exp's BF16 prefill projections (PLE key, the QSA indexers' q/k) for the WMMA gemm, on the card only
+    if model.ple is not None and nv_quant_supported(model.ple.key.weight.device): model.ple.prepare_nv()
+    for blk in (*model.blk, *([model.mtp_head.block] if model.mtp_head is not None else [])):
+      if hasattr(blk, "indexer") and nv_quant_supported(blk.indexer.q_proj.weight.device): blk.indexer.prepare_nv()
     for m in (model.output_norm, getattr(model.mtp_head, "hc_head", None)):  # Q4.4c: the final mixers (HCMixer.prepare_nv)
       if isinstance(m, HCMixer): m.prepare_nv()
     if isinstance(model.output_norm, nn.RMSNorm) and model.output_norm.weight is not None and nv_quant_supported(model.output_norm.weight.device):

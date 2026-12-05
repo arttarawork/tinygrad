@@ -205,9 +205,10 @@ def _offsets(n:int) -> tuple[int, ...]: return tuple(1 << i for i in reversed(ra
 
 @functools.cache
 def _gdn_post_kernel(z:UOp, xq:UOp, xd:UOp, xs:UOp, core:UOp, gate:UOp, norm_w:UOp, *bound:UOp, toks:UOp|int, norm_eps:float,
-                     lanes:int=32) -> UOp:
+                     lanes:int=32, sigmoid_gate:bool=False) -> UOp:
   """z (B,T,H*V) fp16, xq (B*T,H*V/32,8) uint32, xd/xs (B*T,H*V/32) fp32 out (q8_quantize(z, sums=True)'s layout); core (B,H,T,V) fp32 =
-  the scan's output, gate (B,T,H*V) = attn_gate(x), norm_w (V,) fp32 = ssm_norm's weight."""
+  the scan's output, gate (B,T,H*V) = attn_gate(x), norm_w (V,) fp32 = ssm_norm's weight. sigmoid_gate (Q4.5b, qwen4exp): sigmoid(gate)
+  in place of SiLU(gate)."""
   batch, heads, tokens, value_dim = cast(tuple[int, int, int, int], core.shape)
   per = 4 if lanes > 1 else value_dim  # values per thread: one q8 word, or the CPU form's whole head row
   hl = value_dim // per  # threads per head row
@@ -222,7 +223,8 @@ def _gdn_post_kernel(z:UOp, xq:UOp, xd:UOp, xs:UOp, core:UOp, gate:UOp, norm_w:U
   sq = _added(x*x for x in vals)
   if hl > 1: sq = xor_reduce(sq, _offsets(hl))
   inv, ok = (sq * (1/value_dim) + norm_eps).rsqrt(), t < toks  # nn.RMSNorm: x * (mean(x^2) + eps).rsqrt(), then * weight
-  zh = [ok.where(x*inv*norm_w[li*per + j].load() * gate[b, t, base + j].load().float().silu(), 0.0).cast(dtypes.float16) for j, x in enumerate(vals)]
+  def act(g:UOp) -> UOp: return g.sigmoid() if sigmoid_gate else g.silu()
+  zh = [ok.where(x*inv*norm_w[li*per + j].load() * act(gate[b, t, base + j].load().float()), 0.0).cast(dtypes.float16) for j, x in enumerate(vals)]
   stores = [z[b, t, base + j].store(x) for j, x in enumerate(zh)]
   # quantize the STORED fp16 z (q8_quantize's input): the codegen folds a cast(half).float() pair back to the fp32 value, so read the
   # thread's own stores back (an L1 hit) -- this keeps the q8 words bit-identical to the old path's q8_quantize_nv of z
@@ -242,7 +244,7 @@ def _gdn_post_kernel(z:UOp, xq:UOp, xd:UOp, xs:UOp, core:UOp, gate:UOp, norm_w:U
       stores += [xd[row, g].store(scale), xs[row, g].store(scale * qsum(vs, scale))]
   return UOp.group(*stores).end(*(r for r in (lane, w) if r.op is Ops.RANGE)).sink(arg=KernelInfo(name="gdn_post_nv", opts_to_apply=()))
 
-def gdn_post(core:Tensor, gate:Tensor, norm_w:Tensor, toks:int|UOp, norm_eps:float) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+def gdn_post(core:Tensor, gate:Tensor, norm_w:Tensor, toks:int|UOp, norm_eps:float, sigmoid_gate:bool=False) -> tuple[Tensor, Tensor, Tensor, Tensor]:
   """(z (B,T,H*V) fp16 = (ssm_norm(core) * SiLU(gate)) with rows >= toks zeroed, and q8_quantize(z, sums=True)'s (q, scale, sums)):
   core = gdn_prefill's output, gate = attn_gate(x) at the padded width, norm_w = prepare_nv_decode's fp32 ssm_norm weight."""
   batch, heads, tokens, value_dim = cast(tuple[int, int, int, int], core.shape)
@@ -251,6 +253,6 @@ def gdn_post(core:Tensor, gate:Tensor, norm_w:Tensor, toks:int|UOp, norm_eps:flo
   outs = [Tensor.empty(batch, tokens, features, dtype=dtypes.float16, device=device),
           Tensor.empty(batch*tokens, features // 32, 8, dtype=dtypes.uint32, device=device)] + \
          [Tensor.empty(batch*tokens, features // 32, dtype=dtypes.float32, device=device) for _ in range(2)]
-  fxn = functools.partial(_gdn_post_kernel, toks=tk, norm_eps=norm_eps, lanes=lanes_for(device))
+  fxn = functools.partial(_gdn_post_kernel, toks=tk, norm_eps=norm_eps, lanes=lanes_for(device), sigmoid_gate=sigmoid_gate)
   z, xq, xd, xs = Tensor.custom_kernel(*outs, core, gate.reshape(batch, tokens, features), norm_w, *bound, fxn=fxn)[:4]
   return z, xq, xd, xs

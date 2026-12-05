@@ -20,6 +20,7 @@ from tinygrad import Tensor, nn, dtypes
 from tinygrad.dtype import DType
 from tinygrad.uop.ops import UOp
 from tinygrad.llm.kernels.nv_qsa import nv_qsa_select_ok, qsa_select
+from tinygrad.llm.kernels.nv_gemm import nv_wmma_f16, f16_weight
 
 def _rope(x:Tensor, pos:Tensor, inv_freq:Tensor) -> Tensor:
   """NEOX rope on the first 2*len(inv_freq) dims of x's last axis (pairs i, i+rope_dim/2), the rest passes through.
@@ -41,6 +42,11 @@ class QSAIndexer:
     self.k_proj = nn.Linear(dim, head_dim, bias=False)
     self.q_norm, self.k_norm = nn.RMSNorm(head_dim, eps), nn.RMSNorm(head_dim, eps)
     self.rope_dim, self.rope_theta = rope_dim, rope_theta
+
+  nv_qk: tuple[Tensor, Tensor]|None = None  # Q4.5b: fp16 copies of q_proj/k_proj's weights for the prefill WMMA gemm (prepare_nv)
+  def prepare_nv(self) -> None: self.nv_qk = (f16_weight(self.q_proj.weight), f16_weight(self.k_proj.weight))
+  def _proj(self, lin:nn.Linear, i:int, x:Tensor) -> Tensor:
+    return y if self.nv_qk is not None and (y := nv_wmma_f16(self.nv_qk[i], x)) is not None else lin(x)
 
   def init_state(self, max_context:int, device:str|tuple[str, ...]|None=None, dtype:DType=dtypes.float32, max_chunk:int=512) -> None:
     """The indexer cache, llama.cpp's layout (memory-hybrid-idx: one [raw | pooled] row per cell, the pooled half read only in a pool's
@@ -75,13 +81,13 @@ class QSAIndexer:
     P, Dk, end = self.pool, self.head_dim, start_pos + T
     inv_freq = 1.0 / (self.rope_theta ** ((pos[:self.rope_dim // 2] * 2).float() / self.rope_dim))  # == rope_inv_freq (no yarn)
     # 1. raw keys into the cache (cell c at row c+P-1)
-    k_raw = Tensor(self.k_raw.uop.after(self.k_raw[start_pos+P-1:end+P-1].uop.store(self.k_proj(x)[0].cast(self.k_raw.dtype).uop)))
+    k_raw = Tensor(self.k_raw.uop.after(self.k_raw[start_pos+P-1:end+P-1].uop.store(self._proj(self.k_proj, 1, x)[0].cast(self.k_raw.dtype).uop)))
     # 2. for every cell c of the chunk the pooled key of cells c-P+1..c, rotated to c-P+1; read only where c ends a pool
     window = Tensor.stack(*[k_raw[start_pos+k:end+k] for k in range(P)]).float().mean(0)            # (T, Dk)
     qpos = pos[:T] + start_pos  # type: ignore[operator]                                                                      # (T,) cache rank of each query
     pooled = _rope(self.k_norm(window), qpos - (P - 1) + rope_delta, inv_freq)  # type: ignore[operator]
     k_pool = Tensor(self.k_pool.uop.after(self.k_pool[start_pos:end].uop.store(pooled.cast(self.k_pool.dtype).uop)))
-    q = self.q_norm(self.q_proj(x)[0].float().reshape(T, self.n_heads, Dk))
+    q = self.q_norm(self._proj(self.q_proj, 0, x)[0].float().reshape(T, self.n_heads, Dk))
     q = _rope(q, (qpos + rope_delta).unsqueeze(-1), inv_freq)  # type: ignore[operator]                                 # (T, H, Dk)
     return k_pool, q, qpos
 
@@ -120,6 +126,17 @@ class QSAIndexer:
     c = pos[:end].unsqueeze(0)                                                                        # (1, end) cell index
     keep = (c <= qpos.unsqueeze(-1)) & (cell_picked | (c >= n_vis * P))   # picked pools (all visible ones in the dense regime) + the tail
     return keep.where(0.0, float("-inf")).cast(x.dtype).reshape(1, 1, T, end)
+
+  def update_and_bitmap(self, x:Tensor, start_pos:int|UOp, pos:Tensor, n_keys:int, rope_delta:int|UOp=0) -> Tensor:
+    """Q4.5b: update_and_mask's selection for the NV prefill attention kernels (nv_attn.py pool_bit): (T, n_keys/(32*pool)) uint32, bit
+    j%32 of word j//32 = pool j is picked or not yet complete (j >= n_vis) -- the kernel's causal limit drops the future cells, so a key
+    passes exactly where update_and_mask keeps it. n_keys: the attention cache's length (a multiple of 32*pool)."""
+    P, T = self.pool, x.shape[1]
+    assert n_keys % (32 * P) == 0 and n_keys // P <= (self.max_context + self.max_chunk) // P
+    picked, n_vis, _ = self._select(x, start_pos, pos, rope_delta, 4)
+    j = Tensor.arange(n_keys // P, dtype=dtypes.int32).unsqueeze(0)
+    keep = (picked[:, :n_keys // P] | (j >= n_vis)).cast(dtypes.uint32).reshape(T, n_keys // (32 * P), 32)
+    return keep.lshift(Tensor.arange(32, dtype=dtypes.uint32)).sum(-1, dtype=dtypes.uint32)  # distinct bits: the sum is the OR
 
   def update_and_gather(self, x:Tensor, start_pos:int|UOp, pos:Tensor, rope_delta:int|UOp=0) -> tuple[Tensor, Tensor]:
     """Q4.4a, for a concrete small T (decode, VERIFY): the same selection as update_and_mask as (cells, valid), both (T, top_k + pool - 1):
