@@ -81,7 +81,7 @@ class TestHCMixerPrefill(unittest.TestCase):
   def test_routing(self):
     m = self._mixer()
     def names(T:int, **ctx) -> list[str]:
-      with _prefill_gates_open(), Context(**ctx):
+      with _prefill_gates_open(), Context(**{"NV_HC_DOWN_ONE": 0, **ctx}):  # Q4.6b's one-launch form: test_qwen4_prefill_tail
         mixed, inj = m(Tensor.empty(1, T, self.HC * self.DIM))
         return _census(mixed.contiguous() + inj.sum())
     on, off = names(32), names(32, NV_HC_PREFILL=0)

@@ -19,7 +19,7 @@ from typing import Callable
 from tinygrad import Tensor, nn, dtypes
 from tinygrad.dtype import DType
 from tinygrad.uop.ops import UOp
-from tinygrad.llm.kernels.nv_qsa import nv_qsa_select_ok, qsa_select
+from tinygrad.llm.kernels.nv_qsa import nv_qsa_select_ok, qsa_select, qsa_bitmap, qsa_bitmap_ok, NV_QSA_PREFILL_SELECT
 from tinygrad.llm.kernels.nv_gemm import nv_wmma_f16, f16_weight
 
 def _rope(x:Tensor, pos:Tensor, inv_freq:Tensor) -> Tensor:
@@ -99,7 +99,7 @@ class QSAIndexer:
     k_pool, q, qpos = self._write_and_query(x, start_pos, pos, rope_delta)
     # 3. one score per pool (T, NP): pool j's key sits in row P*j+P-1
     # ponytail: the fixed axis makes every step cost a max_context-sized selection (262k: 65.7k pools x 128 fp32 = 34 MB read per layer)
-    # even at short fills; decode/VERIFY on NV take kernels/nv_qsa.py instead (Q4.4b), prefill chunks still pay it
+    # even at short fills; on NV decode/VERIFY (Q4.4b) and prefill chunks (Q4.6b) take kernels/nv_qsa.py instead
     NP = (self.max_context + self.max_chunk) // P
     keys = k_pool.reshape(NP, P, Dk)[:, P-1].float()                                                 # (NP, Dk)
     dots = q.transpose(0, 1) @ keys.T                                                                 # (H, T, NP)
@@ -133,6 +133,10 @@ class QSAIndexer:
     passes exactly where update_and_mask keeps it. n_keys: the attention cache's length (a multiple of 32*pool)."""
     P, T = self.pool, x.shape[1]
     assert n_keys % (32 * P) == 0 and n_keys // P <= (self.max_context + self.max_chunk) // P
+    # Q4.6b: score + exact select + the bitmap as two NV kernels over the visible pools only (NV_QSA_PREFILL_SELECT=0: the graph below)
+    if NV_QSA_PREFILL_SELECT.value and nv_qsa_select_ok(x.device) and qsa_bitmap_ok(n_keys, P):
+      k_pool, q, _ = self._write_and_query(x, start_pos, pos, rope_delta)
+      return qsa_bitmap(q, k_pool, start_pos, P, self.n_top, n_keys)
     picked, n_vis, _ = self._select(x, start_pos, pos, rope_delta, 4)
     j = Tensor.arange(n_keys // P, dtype=dtypes.int32).unsqueeze(0)
     keep = (picked[:, :n_keys // P] | (j >= n_vis)).cast(dtypes.uint32).reshape(T, n_keys // (32 * P), 32)

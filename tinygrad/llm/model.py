@@ -921,10 +921,12 @@ class FFNBlock:
     Tm (T's bound): the (token, k) pairs sorted by expert (expert_order: padded tokens get expert E, in no run), then the decode path's three
     q8 gemms + ffn_act_q8 as expert-grouped kernels that read each routed expert's weights once per chunk (nv_expert_grouped_linear) --
     the decode step's q8 numerics, so prefill and decode agree up to near-ties. Returns (1, T, k, D) fp32, like the decode branch."""
-    from tinygrad.llm.kernels.nv_quant import expert_order, nv_expert_grouped_linear
+    from tinygrad.llm.kernels.nv_quant import expert_order, expert_order_nv, nv_expert_grouped_linear, NV_EXPERT_ORDER
     T, Tm, k, D, E = x.shape[1], x.max_shape[1], self.config.num_experts_per_tok, cast(int, x.shape[-1]), self.config.num_experts
     gp, up, dp = (cast(Linear, w.nv_probe) for w in (self.ffn_gate_exps, self.ffn_up_exps, self.ffn_down_exps))
-    order, start = expert_order(sel.reshape(T, k).cast(dtypes.int32).pad_to(Tm, k, value=E).reshape(Tm * k), E)
+    # Q4.6b: one NV kernel for the counting sort (NV_EXPERT_ORDER; 0 = expert_order's three generic reduces)
+    order, start = (expert_order_nv if NV_EXPERT_ORDER.value else expert_order)(
+      sel.reshape(T, k).cast(dtypes.int32).pad_to(Tm, k, value=E).reshape(Tm * k), E)
     xq, xd = q8_quantize(x.pad_to(x.max_shape), Tm, D)
     q, scale = ffn_act_q8(nv_expert_grouped_linear(gp, E, order, start, xq, xd, k), nv_expert_grouped_linear(up, E, order, start, xq, xd, k),
                           Tm * k, gp.out_features)
@@ -1659,6 +1661,10 @@ class GatedDeltaNetBlock(FFNBlock):
 
 # --- Q4.1a: qwen4exp (Qwen4-35B-A3B) -- hyper-connections and the n-gram (PLE) embedding. Math: llama.cpp src/models/qwen4exp.cpp ---
 
+def mark_imma_q8_0(lin:Linear|None) -> None:
+  """Q4.6b: a qwen4exp Linear may take the IMMA prefill gemm if it is Q8_0 (nv_gemm._imma_weight; the flag alone changes nothing else)"""
+  if lin is not None: lin.imma_q8_0 = True
+
 def hc_rms(x:Tensor, weight:Tensor, hc:int, eps:float) -> Tensor:
   """per-stream RMSNorm of a (B,T,hc*E) stream-major tensor with a flat (hc*E,) gamma -> (B,T,hc,E) fp32 (the grouped norm of
   build_hc_mix / build_ple: rms over one stream, each stream its own gamma)"""
@@ -1678,6 +1684,10 @@ def hc_combine(res:Tensor, y:Tensor, inject:Tensor) -> Tensor:
 NV_HC_PREFILL = ContextVar("NV_HC_PREFILL", 1)
 NV_HC_PREFILL_TILE = ContextVar("NV_HC_PREFILL_TILE", 16)  # tokens per warp of the down gemm (16/32/64; card knob, 2 n-tiles per warp)
 
+# Q4.6b: with Q8_0 on the IMMA gemm (nv_gemm.NV_IMMA_Q8_0) the down projection is ONE launch over the whole merged weight -- rows [0, rank +
+# hc) on an 8-aligned grid, the last rows' indices clamped (pad_rows) -- instead of the two row-slice gemms. 0 = the two slices
+NV_HC_DOWN_ONE = ContextVar("NV_HC_DOWN_ONE", 1)
+
 HC_GDN_PREP = ContextVar("HC_GDN_PREP", 1)  # Q4.5b: HCGatedDeltaNetBlock's prefill chunk on nv_gdn_prep's kernels; 0 = the generic glue
 
 class HCMixer:
@@ -1691,6 +1701,7 @@ class HCMixer:
     self.up = Linear(rank, hc * dim, bias=False)
   nv_weight: Tensor|None = None  # Q4.4c: the norm weight's fp32 copy for the NV mixer kernels, set by prepare_nv
   nv_down_rows: tuple[Linear, Linear|None]|None = None  # Q4.5b: (rows [0, rank), the last 8 rows or None) of down, set by prepare_nv
+  nv_down_all: Linear|None = None  # Q4.6b: every row of down as one packed Linear (NV_HC_DOWN_ONE), set by prepare_nv
   def prepare_nv(self) -> None:
     w = self.norm["weight"]
     if not nv_quant_supported(w.device): return
@@ -1701,6 +1712,9 @@ class HCMixer:
     lo.set_quantized(dec, rows=(0, self.rank))
     if inj is not None: inj.set_quantized(dec, rows=(n - 8, n))
     if lo.ggml_type is not None and (inj is None or inj.ggml_type is not None): self.nv_down_rows = (lo, inj)
+    (full := Linear(self.down.in_features, n, bias=False)).set_quantized(dec)
+    if full.ggml_type is not None: self.nv_down_all = full
+    mark_imma_q8_0(full)  # the row slices stay unmarked: NV_HC_DOWN_ONE=0 is the Q4.5b pair on the fp16 kernel
   def __call__(self, res:Tensor, want_fp16:bool=False) -> tuple[Tensor, Tensor|None]:
     B, T, C = res.shape
     xn = hc_rms(res, self.norm["weight"], self.hc, self.eps).reshape(B, T, C)
@@ -1715,8 +1729,14 @@ class HCMixer:
     if (rows := self.nv_down_rows) is not None and NV_HC_PREFILL.value and not nv and B == 1 and (isinstance(T, UOp) or T > NV_SMALL_T):
       def down(lin:Linear, tiles:int) -> Tensor:
         return out if (out := nv_wmma_linear(lin, xn, NV_HC_PREFILL_TILE.value, tiles)) is not None else lin(xn)
-      act = (down(rows[0], 2) / self.hc).silu()
-      inject = None if rows[1] is None else down(rows[1], 1)[..., 8 - self.hc:] / self.hc
+      if NV_HC_DOWN_ONE.value and self.nv_down_all is not None and (lo := nv_wmma_linear(self.nv_down_all, xn, NV_HC_PREFILL_TILE.value,
+                                                                                         pad_rows=True)) is not None:
+        # Q4.6b: one IMMA launch, every row (the inject logits are rows [rank, rank + hc) of the same output)
+        act = (lo[..., :self.rank] / self.hc).silu()
+        inject = lo[..., self.rank:self.rank + self.hc] / self.hc if rows[1] is not None else None
+      else:
+        act = (down(rows[0], 2) / self.hc).silu()
+        inject = None if rows[1] is None else down(rows[1], 1)[..., 8 - self.hc:] / self.hc
       return (xn * self.up(act).sigmoid()).reshape(B, T, self.hc, cast(int, C) // self.hc).mean(2), inject
     lo_raw = self.down(xn)
     lo = lo_raw / self.hc
@@ -1746,6 +1766,8 @@ class HCBlockMixin(FFNBlock):
   def device(self) -> str|tuple[str, ...]|None: return self.hc_attn.norm["weight"].device
   def prepare_nv_norms(self) -> None:
     for m in (self.hc_attn, self.hc_ffn): m.prepare_nv()  # Q4.4c
+    for lin in vars(self).values():  # Q4.6b: this block's Q8_0 projections may take the IMMA prefill gemm
+      if isinstance(lin, Linear): mark_imma_q8_0(lin)
   _hc_attn_last: tuple[Tensor, Tensor|None]|None = None
   _attn_fp16 = False  # Q4.4c: HCGatedDeltaNetBlock reads x.half(): the NV mixer hands it its fp16 copy
   def _normed_for_attention(self, x:Tensor) -> Tensor:
