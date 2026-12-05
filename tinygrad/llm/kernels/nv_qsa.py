@@ -230,7 +230,7 @@ def qsa_bitmap(q:Tensor, k_pool:Tensor, start_pos:int|UOp, pool:int, n_top:int, 
   qsa_score_nv over token tiles of SCORE_TILE queries and the visible pools only, then qsa_bitmap_nv (qsa_pick_nv's exact select per row,
   bitmap out). q (T, H, Dk) fp32 normed + roped, k_pool (NP*pool, Dk) after this chunk's store."""
   assert qsa_bitmap_ok(n_keys, pool)
-  T, Tm = q.shape[0], cast(int, q.max_shape[0])
+  T, Tm = q.shape[0], q.max_shape[0]
   H, Dk = cast(tuple[int, int], q.shape[1:])
   NP = cast(int, k_pool.shape[0]) // pool
   NPpad = -(-NP // (SEL_THREADS * PER)) * SEL_THREADS * PER

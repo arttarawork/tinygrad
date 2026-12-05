@@ -1757,7 +1757,8 @@ class HCMixer:
   def nv_ok(self, res:Tensor) -> bool:
     """Q4.4c: a decode/VERIFY step on NV (NV_HC_MIX): the mixer kernels below run"""
     B, T, _ = res.shape
-    return self.nv_weight is not None and bool(NV_HC_MIX.value) and isinstance(T, int) and B * T <= NV_SMALL_T and nv_quant_supported(res.device)
+    small = isinstance(T, int) and cast(int, B) * T <= NV_SMALL_T
+    return self.nv_weight is not None and bool(NV_HC_MIX.value) and small and nv_quant_supported(res.device)
   def __call__(self, res:Tensor, want_fp16:bool=False, pre:tuple[Tensor, Tensor, Tensor]|None=None,
                keep_fp16:bool=False) -> tuple[Tensor, Tensor|None]:
     """pre (Q4.6a): hc_norm_q8's (q, scale, inv) of res, already computed (hc_combine_norm_q8); keep_fp16 (Q4.6a): register the kernel's

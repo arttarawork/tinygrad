@@ -53,7 +53,7 @@ class QSAIndexer:
     dev = self.q_proj.weight.device
     pos = Tensor.arange(self.rope_dim // 2, dtype=dtypes.int32).clone(dev).realize()  # a realized int32 row, as the block's positions
     inv_freq = 1.0 / (self.rope_theta ** ((pos * 2).float() / self.rope_dim))  # _write_and_query's expression
-    self.nv_prep = (self.q_norm.weight.float().contiguous().realize(), self.k_norm.weight.float().contiguous().realize(),
+    self.nv_prep = (cast(Tensor, self.q_norm.weight).float().contiguous().realize(), cast(Tensor, self.k_norm.weight).float().contiguous().realize(),
                     inv_freq.contiguous().realize())
     self.nv_qk_cat = self.nv_qk[0].cat(self.nv_qk[1], dim=0).contiguous().realize()  # Q4.6a: [q_proj; k_proj] fp16 for qsa_proj
   def _proj(self, lin:nn.Linear, i:int, x:Tensor) -> Tensor:
@@ -92,7 +92,7 @@ class QSAIndexer:
     assert x.max_shape[1] <= self.max_chunk, f"chunk bound {x.max_shape[1]} > max_chunk {self.max_chunk}"
     P, Dk, end = self.pool, self.head_dim, start_pos + T
     inv_freq = 1.0 / (self.rope_theta ** ((pos[:self.rope_dim // 2] * 2).float() / self.rope_dim))  # == rope_inv_freq (no yarn)
-    qpos = pos[:T] + start_pos  # type: ignore[operator]                                                                      # (T,) cache rank of each query
+    qpos = pos[:T] + start_pos  # type: ignore[operator]  # (T,) cache rank of each query
     prep = nv and NV_QSA_PREP.value and self.nv_prep is not None and qsa_prep_ok(Dk, self.rope_dim // 2)
     if prep and NV_QSA_PROJ.value and self.nv_qk_cat is not None and (x16 := fp16_copy(x)) is not None:
       q, k_pool = qsa_prep(qsa_proj(x16, self.nv_qk_cat), self.k_raw, self.k_pool, *cast(tuple[Tensor, Tensor, Tensor], self.nv_prep), start_pos,
