@@ -11,7 +11,7 @@ import numpy as np
 from tinygrad import Tensor, Context, UOp, dtypes
 from tinygrad.uop.ops import Ops
 from tinygrad.llm.kernels import nv_gemm, nv_quant, nv_qsa
-from tinygrad.llm.kernels.amd import Q8_0, Q6_K
+from tinygrad.llm.kernels.amd import Q8_0
 from test.unit.test_llm_nv_gemm import _quantized_linear, _kernels, _emulated_lane_reduce
 from test.unit.test_qwen4_prefill_glue import _globals, _prefill_gates_open, _census
 

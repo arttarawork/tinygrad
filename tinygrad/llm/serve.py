@@ -323,7 +323,7 @@ def extract_images(messages:list[dict]) -> list[bytes]:
         path = url.removeprefix("file://")
         if path.startswith("/"):
           # off by default: the server listens beyond loopback and a path lets any client make it read local files
-          if not int(os.environ.get("VIDEO_LOCAL_FILES", "0")): raise ImageError("local video paths are off (VIDEO_LOCAL_FILES=1)", code="invalid_video")
+          if not int(os.environ.get("VIDEO_LOCAL_FILES", "0")): raise ImageError("local video paths are off", code="invalid_video")
           try: images.append(VideoBytes(pathlib.Path(path).read_bytes()))
           except OSError as e: raise ImageError(f"could not read video file {path[:80]!r}: {e}", code="invalid_video") from e
         else: images.append(VideoBytes(_fetch_image_url(url, VIDEO_URL_MAX_BYTES)))

@@ -525,7 +525,8 @@ class TestHCUpMix(unittest.TestCase):
     from tinygrad.llm.model import HCMixer
     m = HCMixer(self.DIM, self.HC, self.RANK, 1e-6, inject=inject)
     rng = np.random.default_rng(1)
-    for lin, rows, cols, t in ((m.down, self.RANK + (self.HC if inject else 0), self.HC * self.DIM, Q8_0), (m.up, self.HC * self.DIM, self.RANK, up_type)):
+    down_rows = self.RANK + (self.HC if inject else 0)
+    for lin, rows, cols, t in ((m.down, down_rows, self.HC * self.DIM, Q8_0), (m.up, self.HC * self.DIM, self.RANK, up_type)):
       lin.set_quantized(ggml_data_to_tensor(_raw(rng, rows, cols, t), rows * cols, t).reshape(rows, cols))
     m.norm["weight"] = Tensor(rng.uniform(0.5, 1.5, self.HC * self.DIM).astype(np.float32)).realize()
     with mock.patch("tinygrad.llm.model.nv_quant_supported", return_value=True): m.prepare_nv()

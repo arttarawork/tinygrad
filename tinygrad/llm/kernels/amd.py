@@ -130,7 +130,8 @@ class Linear(nn.Linear):
     # T4.125a: a uint16 view of the same buffer (no copy) for the three formats whose decode gemv (nv_quant.py)
     # halves its load-instruction count with 16-bit instead of 8-bit loads. raw_offset % 4 == 0 is already
     # asserted above, so % 2 == 0 (all this view needs) holds too; every block width here (18, 18, 210) is even.
-    self.packed_u16 = Tensor(UOp.from_buffer(buffer.view(nbytes // 2, dtypes.uint16, raw_offset))) if self.ggml_type in (Q4_0, IQ4_NL, Q6_K, Q8_0) else None
+    u16 = self.ggml_type in (Q4_0, IQ4_NL, Q6_K, Q8_0)
+    self.packed_u16 = Tensor(UOp.from_buffer(buffer.view(nbytes // 2, dtypes.uint16, raw_offset))) if u16 else None
     self.packed_u32 = Tensor(UOp.from_buffer(buffer.view(nbytes // 4, dtypes.uint32, raw_offset))) if self.ggml_type == Q4_1 else None
   def __call__(self, x:Tensor) -> Tensor:
     from tinygrad.llm.kernels import nv_quant, nv_dense, nv_gemm  # local: both import Linear/QUANT_SIZES etc. from here --
