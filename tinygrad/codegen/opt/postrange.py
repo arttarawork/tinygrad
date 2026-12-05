@@ -56,8 +56,10 @@ class Scheduler:
       special_ops = [colored(str(x.vmax+1), "blue" if x.arg[0] == "g" else "cyan") for x in special_uops]
       name = k_type + colored('_', 'BLACK').join(['']+special_ops+[colored(x.src[0].render(), color) for x,color in zip(self.rngs, self.colors())])
     self.ast = graph_rewrite(self.ast, pm_flatten_range, name="flatten range")
+    # Q4.5a (fork): keep a custom kernel's own estimates (a loop whose trip count is a load has no symbolic one)
+    est = self.ast.arg.estimates if isinstance(self.ast.arg, KernelInfo) else None
     return self.ast.replace(arg=KernelInfo(name=name, applied_opts=tuple(self.applied_opts), dont_use_locals=self.dont_use_locals,
-                                           min_blocks=self.min_blocks), tag=1)
+                                           min_blocks=self.min_blocks, estimates=est), tag=1)
 
   def _output_rngs(self) -> list[UOp]:
     return flatten([[r for r in UOp.sink(*s.src[1:]).ranges if r.arg[-1] != AxisType.REDUCE] for s in self.ast.src if s.op is Ops.END])
