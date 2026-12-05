@@ -7,7 +7,7 @@ from tinygrad import Tensor, Context, dtypes
 from tinygrad.uop.ops import UOp
 from tinygrad.llm.gguf import ggml_data_to_tensor
 from tinygrad.llm.kernels import nv_quant, nv_dense
-from tinygrad.llm.kernels.amd import Q4_K, Q5_K, Q6_K, IQ4_XS
+from tinygrad.llm.kernels.amd import Q4_K, Q5_K, Q6_K, IQ4_XS, IQ4_NL
 from tinygrad.llm.model import TransformerConfig, FFNBlock, ExpertGating
 from test.unit.test_llm_nv_quant import TestKernelGraphAndRender, _decode_census, _nv_gates_open
 from test.unit.test_llm_nv_gemm import _emulated_lane_reduce
@@ -24,11 +24,19 @@ def _emu_byte_perm(a:UOp, b:UOp, selectors:UOp) -> UOp:
     return (k < 4).where((b32 >> (k*8)) & 0xff, (a32 >> ((k-4)*8)) & 0xff) << (8*i)
   return lane(0) | lane(1) | lane(2) | lane(3)
 
+def _emu_prmt(x:UOp, y:UOp, selectors:UOp) -> UOp:
+  # nv_quant._nv_prmt's CUDA contract: output byte n = byte (s_n & 7) of the 8-byte (x low, y high)
+  x32, y32, sel = (v.cast(dtypes.uint32) for v in (x, y, selectors))
+  def lane(i:int) -> UOp:
+    k = (sel >> (4*i)) & 7
+    return (((k < 4).where(x32, y32) >> ((k & 3)*8)) & 0xff) << (8*i)
+  return lane(0) | lane(1) | lane(2) | lane(3)
+
 @contextlib.contextmanager
 def _emulated():
   # the shuffles as shared exchanges (one-warp and WARP+LOCAL layouts), dp4a in plain ops, the cached kernel builders bypassed
   with mock.patch.object(nv_quant, "warp_reduce", _emulated_lane_reduce), mock.patch.object(nv_quant, "_nv_dp4a", _emu_dp4a), \
-       mock.patch.object(nv_quant, "_nv_byte_perm", _emu_byte_perm), \
+       mock.patch.object(nv_quant, "_nv_byte_perm", _emu_byte_perm), mock.patch.object(nv_quant, "_nv_prmt", _emu_prmt), \
        mock.patch.object(nv_quant, "_quant_decode_kernel", nv_quant._quant_decode_kernel.__wrapped__), \
        mock.patch.object(nv_quant, "_ffn_act_q8_kernel", nv_quant._ffn_act_q8_kernel.__wrapped__), \
        mock.patch.object(nv_quant, "_q8_quantize_kernel", nv_quant._q8_quantize_kernel.__wrapped__):
@@ -56,7 +64,7 @@ class TestExpertOrder(unittest.TestCase):
 class TestGroupedKernel(unittest.TestCase):
   """_grouped_linear == the decode expert gemv (_expert_decode_kernel, Q4.4c) slot by slot, bit for bit on the PYTHON emulator, for every
   expert format the two qwen4exp files use; padding slots are never written"""
-  def _run(self, ggml_type:int, E:int, O:int, I:int, S:int, pad:int, act_div:int, rng:np.random.Generator):
+  def _run(self, ggml_type:int, E:int, O:int, I:int, S:int, pad:int, act_div:int, rng:np.random.Generator, lut:int=0):
     shape, dtype = TestKernelGraphAndRender._raw_shape(ggml_type, E*O, I)
     raw = rng.integers(0, 256, int(np.prod(shape)) * dtype.itemsize, dtype=np.uint8)
     raw[1::2] &= 0x3b  # finite fp16 scales
@@ -68,13 +76,17 @@ class TestGroupedKernel(unittest.TestCase):
       with self.subTest(ggml_type=ggml_type, O=O, I=I, S=S, pad=pad, act_div=act_div, sel=name), _emulated():
         order, start = (P(t.numpy()) for t in nv_quant.expert_order(Tensor(sel), E))
         fxn = functools.partial(nv_quant._grouped_expert_kernel, out_features=O, in_features=I, ggml_type=ggml_type, rows_per_warp=4,
-                                act_div=act_div, experts=E, warps=2)
+                                act_div=act_div, experts=E, warps=2, iq4_lut=lut)
         C = (I + 1023) // 1024
         got = Tensor.custom_kernel(P(np.full((St, O, C), -7.0, np.float32)), w, P(xq), P(xd), order, start, fxn=fxn)[0].numpy()
         efxn = functools.partial(nv_quant._expert_decode_kernel, out_features=O, in_features=I, ggml_type=ggml_type, rows_per_warp=4,
                                  act_div=act_div, experts=E)
         real = sel[:S]
         want = Tensor.custom_kernel(Tensor.empty(S, O, C, device="PYTHON"), w, P(xq), P(xd), P(real), fxn=efxn)[0].numpy()
+        if lut:  # Q4.8b: the decode gemv on the table decode too, against its _iq4_bytes self (want)
+          lfxn = functools.partial(efxn, iq4_lut=1)
+          np.testing.assert_array_equal(Tensor.custom_kernel(Tensor.empty(S, O, C, device="PYTHON"), w, P(xq), P(xd), P(real), fxn=lfxn)[0].numpy(),
+                                        want)
         np.testing.assert_array_equal(got[:S], want)
         self.assertTrue((got[S:] == -7.0).all(), "a padding slot was written")
         self.assertTrue(np.isfinite(want).all() and np.abs(want).max() > 0)
@@ -86,17 +98,44 @@ class TestGroupedKernel(unittest.TestCase):
       self._run(ggml_type, E=4, O=32, I=512, S=12, pad=4, act_div=2, rng=rng)  # gate/up shape: two slots per token
     self._run(Q4_K, E=3, O=16, I=2048, S=6, pad=0, act_div=1, rng=rng)  # two 32-group chunks (C=2), the down shape's act_div 1
 
+  @unittest.skipIf(__import__("sys").version_info < (3, 12), "PYTHON emulator float16 needs 3.12+")
+  def test_iq4_table_decode_bit_identical(self):
+    """Q4.8b (NV_EXPERT_IQ4_LUT): the grouped gemm and the decode gemv on _iq4_lut8 == the decode gemv on _iq4_bytes, bit for bit (random
+    packed words: every nibble value in every position)"""
+    rng = np.random.default_rng(5)
+    for ggml_type in (IQ4_XS, IQ4_NL):
+      self._run(ggml_type, E=4, O=32, I=512, S=12, pad=4, act_div=2, rng=rng, lut=1)
+
+  def test_iq4_lut8_matches_kvalues(self):
+    """_iq4_lut8 on single nibbles in every position (emulated prmt, plain ints): low word = byte i's low nibble, high word = its high"""
+    from tinygrad.runtime.autogen.ggml_common import kvalues_iq4nl
+    kv = [v & 0xff for v in kvalues_iq4nl]
+    edge = np.array([0, 2**32-1, 0x88888888, 0x77777777], np.uint64)
+    words = np.concatenate([np.random.default_rng(6).integers(0, 2**32, 64, dtype=np.uint64), edge])
+    with mock.patch.object(nv_quant, "_nv_prmt", _emu_prmt):  # the emulated graph on a tensor of words, run on CPU
+      lo, hi = (Tensor(u).numpy() for u in nv_quant._iq4_lut8(Tensor(words.astype(np.uint32)).uop))
+    for word, l, h in zip(words.tolist(), lo.tolist(), hi.tolist()):
+      nib = [(word >> (4*n)) & 0xf for n in range(8)]
+      self.assertEqual(l, sum(kv[nib[2*i]] << (8*i) for i in range(4)), hex(word))
+      self.assertEqual(h, sum(kv[nib[2*i+1]] << (8*i) for i in range(4)), hex(word))
+
+class TestIQ4LutSwitch(unittest.TestCase):
+  def test_knob(self):
+    """NV_EXPERT_IQ4_LUT (default 1) reaches the expert kernels' cache key for IQ4_XS / IQ4_NL only; 0 = _iq4_bytes"""
+    self.assertEqual([nv_quant._iq4_lut_knob(t) for t in (IQ4_XS, IQ4_NL, Q4_K, Q6_K)], [1, 1, 0, 0])
+    with Context(NV_EXPERT_IQ4_LUT=0): self.assertEqual(nv_quant._iq4_lut_knob(IQ4_XS), 0)
+
 class TestRenders(unittest.TestCase):
   E, S = 256, 1024
   GEOM = {IQ4_XS: (512, 2048, 128), Q4_K: (2048, 512, 1024), Q5_K: (512, 2048, 128), Q6_K: (2048, 512, 1024)}  # (out, in, act rows)
 
-  def _sink(self, ggml_type:int, O:int, I:int, A:int, warps:int=4) -> UOp:
+  def _sink(self, ggml_type:int, O:int, I:int, A:int, warps:int=4, iq4_lut:int=0) -> UOp:
     shape, dtype = TestKernelGraphAndRender._raw_shape(ggml_type, self.E*O, I)
     ph = [UOp.placeholder((self.S, O, (I+1023)//1024), dtypes.float32, slot=0), UOp.placeholder(shape, dtype, slot=1),
           UOp.placeholder((A, I//32, 8), dtypes.uint32, slot=2), UOp.placeholder((A, I//32), dtypes.float32, slot=3),
           UOp.placeholder((self.S,), dtypes.int32, slot=4), UOp.placeholder((self.E+1,), dtypes.int32, slot=5)]
     return nv_quant._grouped_expert_kernel(*ph, out_features=O, in_features=I, ggml_type=ggml_type, rows_per_warp=4, act_div=self.S//A,
-                                           experts=self.E, warps=warps)
+                                           experts=self.E, warps=warps, iq4_lut=iq4_lut)
 
   def test_renders_for_sm86(self):
     """the qwen4exp geometries: the lane is threadIdx.x, the weight words are loaded before the per-expert loop (gated on the expert having
@@ -128,6 +167,32 @@ class TestRenders(unittest.TestCase):
         with self.subTest(ggml_type=ggml_type, warps=warps):
           sink = self._sink(ggml_type, O, I, A, warps)
           self.assertEqual(ProgramInfo.from_sink(full_rewrite_to_sink(sink, r), r.target).globals, tuple(range(6)))
+    O, I, A = self.GEOM[IQ4_XS]  # Q4.8b: the table decode
+    sink = self._sink(IQ4_XS, O, I, A, iq4_lut=1)
+    self.assertEqual(ProgramInfo.from_sink(full_rewrite_to_sink(sink, r), r.target).globals, tuple(range(6)))
+    shape, dtype = TestKernelGraphAndRender._raw_shape(IQ4_XS, self.E*O, I)  # and the decode expert gemv (5 params) on it
+    ph = [UOp.placeholder((16, O, (I+1023)//1024), dtypes.float32, slot=0), UOp.placeholder(shape, dtype, slot=1),
+          UOp.placeholder((2, I//32, 8), dtypes.uint32, slot=2), UOp.placeholder((2, I//32), dtypes.float32, slot=3),
+          UOp.placeholder((16,), dtypes.int32, slot=4)]
+    sink = nv_quant._expert_decode_kernel(*ph, out_features=O, in_features=I, ggml_type=IQ4_XS, rows_per_warp=4, act_div=8, experts=self.E,
+                                          iq4_lut=1)
+    self.assertEqual(ProgramInfo.from_sink(full_rewrite_to_sink(sink, r), r.target).globals, tuple(range(5)))
+
+  def test_iq4_table_decode_render(self):
+    """Q4.8b: the IQ4_XS gemm on _iq4_lut8 -- 8 prmt per packed word (_iq4_bytes: 6 plus three per-byte selector repacks, the `&3840u`
+    masks), every prmt a named value before the per-expert loop (the loop body is dp4a + scale + shuffles); the weight loads still hoisted
+    and gated; the switch-off render is the pinned Q4.5a/Q4.6b kernel above; the source md5 is pinned"""
+    from test.unit.test_llm_nv_scan import _render_cuda
+    O, I, A = self.GEOM[IQ4_XS]
+    on, off = _render_cuda(self._sink(IQ4_XS, O, I, A, iq4_lut=1)), _render_cuda(self._sink(IQ4_XS, O, I, A))
+    self.assertIn("&3840u", off)
+    self.assertNotIn("&3840u", on)
+    loop = on.index("for (")
+    self.assertEqual(on[:loop].count("__byte_perm("), 4*4*8, "not 8 prmt per packed word (4 rows x 4 words), each once")
+    self.assertNotIn("__byte_perm(", on[loop:], "the decode is not hoisted out of the per-expert loop")
+    self.assertNotIn("data1_", on[loop:], "a weight load inside the per-expert loop")
+    self.assertIn("?*(", on[:loop])
+    self.assertEqual(hashlib.md5(on.encode()).hexdigest(), "4f61ae06062d01ea2be26bac2255add7")
 
 class TestPrefillBranch(unittest.TestCase):
   """FFNBlock._feed_forward's MoE branch on a prefill chunk: the grouped kernels under the NV gates, == the decode path token by token
