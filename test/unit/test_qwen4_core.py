@@ -9,6 +9,7 @@ import numpy as np
 import gguf
 from tinygrad import Tensor, UOp, Context, dtypes
 from tinygrad.llm.model import Transformer, Qwen4MTPHead, HCGatedDeltaNetBlock, HCTransformerBlock, PLETable, ple_row_ids, hc_combine
+from tinygrad.llm.model import VisionInput, _VisionPlan, positions
 from tinygrad.llm.gguf import ggml_data_to_tensor
 from tinygrad.llm.cli import SimpleTokenizer
 
@@ -422,6 +423,156 @@ class TestQwen4Core(unittest.TestCase):
     sub = [3, 9, IMG, IMG, IMG, 12, 13]
     self.assertEqual(ple_row_ids(cfg, toks, 0, 7, [(2, 3)]), ple_row_ids(cfg, sub, 0, 7))
     self.assertNotEqual(ple_row_ids(cfg, toks, 5, 2, [(2, 3)]), ple_row_ids(cfg, toks, 5, 2))
+
+def np_mrope(x:np.ndarray, p3:np.ndarray) -> np.ndarray:
+  """IMROPE on the first ROPE_DIM dims of x (..., d): pair i (dims i, i+ROPE_DIM/2) rotates by p3[..., i % 3] * theta^(-2i/ROPE_DIM)"""
+  r = ROPE_DIM // 2
+  inv = 1.0 / (10000.0 ** (np.arange(r) * 2 / ROPE_DIM))
+  ang = p3[..., np.arange(r) % 3] * inv
+  x1, x2 = x[..., :r], x[..., r:2*r]
+  return np.concatenate([x1 * np.cos(ang) - x2 * np.sin(ang), x2 * np.cos(ang) + x1 * np.sin(ang), x[..., 2*r:]], -1)
+
+class TestQwen4Images(unittest.TestCase):
+  """Q4.3c: image spans on qwen4exp -- M-RoPE in the attention blocks and the QSA indexer (pools by rank, a pooled key rotated to its first
+  member's (t, h, w)), PLE image rows, chunking, decode after images, snapshots across an image. 30+ cells: past the 16-key QSA budget."""
+  IDS = np.random.default_rng(31).integers(0, VOCAB, 30).tolist()
+  VIS = [(9, 8, (1, 4, 8)), (19, 4, (1, 4, 4))]  # a 2x4 and a 2x2 merged grid
+  @classmethod
+  def setUpClass(cls):
+    cls.tmp = tempfile.TemporaryDirectory()
+    cls.path = pathlib.Path(cls.tmp.name) / "qwen4-tiny.gguf"
+    build_gguf(cls.path, np.random.default_rng(0))
+    cls.vision = VisionInput(cls.VIS, Tensor(np.random.default_rng(32).normal(0, 1, (12, DIM)).astype(np.float32)))
+  @classmethod
+  def tearDownClass(cls): cls.tmp.cleanup()
+  def load(self) -> Transformer: return Transformer.from_gguf(self.path, MAX_CTX)[0]
+  def gen(self, ids:list[int], n:int, chunk:int, vision:VisionInput|None=None, model:Transformer|None=None) -> list[int]:
+    with Context(GDN_CHUNK=chunk): return [x for _, x in zip(range(n), (model or self.load()).generate(list(ids), vision=vision))]
+
+  def _vis_logits(self, model:Transformer, toks:list[int], vision:VisionInput, chunk:int) -> np.ndarray:
+    """per-position logits of an image prompt through Transformer.__call__(spec=True) in symbolic chunks, generate()'s side inputs"""
+    assert model.ple is not None
+    plan = _VisionPlan(vision, len(toks), 0, 0, chunk, DIM, None, model.rope_pad)
+    v_sp, v_t = UOp.variable("start_pos", 0, MAX_CTX - 1), UOp.variable("toks", 1, chunk)
+    t = Tensor([toks + [0] * chunk], dtype=dtypes.int32).realize()
+    out = []
+    for sp in range(0, len(toks), chunk):
+      n = min(chunk, len(toks) - sp)
+      e, m, p3 = plan.chunk(sp, n)
+      full, _ = model(t[:, v_sp.bind(sp):v_sp.bind(sp)+v_t.bind(n)], v_sp.bind(sp), None, spec=True, vis_e=e, vis_m=m, vis_pos=p3,
+                      ple_e=model.ple.embed(toks, sp, n, chunk, None, [(o, c) for o, c, _ in vision.spans]))
+      out += [full[:, i, :].numpy()[0] for i in range(n)]
+    return np.stack(out)
+
+  def test_rope_pad_rows(self):
+    model = self.load()
+    self.assertEqual(model.rope_pad, 3)
+    plan = _VisionPlan(self.vision, 30, 0, 0, 4, DIM, None, 3)
+    _, _, p3 = plan.chunk(8, 4)
+    self.assertEqual(p3.shape, (1, 7, 3))
+    self.assertEqual(p3.numpy()[0, :4].tolist(), [[5, 5, 5], [6, 6, 6], [7, 7, 7], [8, 8, 8]])  # cells 5..7 then the chunk's text cell 8
+    self.assertEqual(p3.numpy()[0, 4:].tolist(), [[9, 9, 9], [9, 9, 10], [9, 9, 11]])          # the image's first row
+    # a resumed plan (start 13, deficit 2 behind it): the pad cells before the start are the prefix's text positions
+    _, _, p3 = _VisionPlan(None, 20, 13, 2, 4, DIM, None, 3).chunk(13, 4)
+    self.assertEqual(p3.numpy()[0, :3, 0].tolist(), [8, 9, 10])
+
+  def test_indexer_text_rows_equal_rope_delta(self):
+    """an M-RoPE row block of text cells (t = h = w = rank + d) selects and stores exactly what rope_delta d does, both layouts"""
+    rng = np.random.default_rng(33)
+    x = rng.normal(0, 1, (1, 30, DIM)).astype(np.float32)
+    d, chunk = 5, 7
+    for compact in (0, 1):
+      a, b = self.load().blk[3].indexer, self.load().blk[3].indexer
+      with Context(QSA_STATE_COMPACT=compact):
+        for ix in (a, b): ix.init_state(MAX_CTX)
+      self.assertEqual(a.compact, bool(compact))
+      pos = positions(MAX_CTX + chunk)
+      for sp in range(0, 30, chunk):
+        n = min(chunk, 30 - sp)
+        xs = Tensor(x[:, sp:sp+n])
+        rows = Tensor(np.repeat(np.arange(sp - 3, sp + chunk)[:, None] + d, 3, axis=1).astype(np.int32))
+        np.testing.assert_array_equal(a.update_and_mask(xs, sp, pos, d).numpy(), b.update_and_mask(xs, sp, pos, rows).numpy())
+      np.testing.assert_array_equal(a.k_pool.numpy(), b.k_pool.numpy())
+
+  def test_indexer_pool_rotated_to_first_member(self):
+    """the oracle: pooled key j = rope(rms(mean of raw keys of cells 4j..4j+3) * k_norm) at cell 4j's (t, h, w), across chunk edges"""
+    rng = np.random.default_rng(34)
+    x = rng.normal(0, 1, (1, 30, DIM)).astype(np.float32)
+    p3 = rng.integers(0, 40, (30, 3)).astype(np.int32)
+    chunk = 5
+    for compact in (0, 1):
+      ix = self.load().blk[3].indexer
+      with Context(QSA_STATE_COMPACT=compact): ix.init_state(MAX_CTX)
+      self.assertEqual(ix.compact, bool(compact))
+      pos = positions(MAX_CTX + chunk)
+      for sp in range(0, 30, chunk):
+        rows = np.zeros((chunk + 3, 3), np.int32)
+        for i, c in enumerate(range(sp - 3, sp + chunk)):
+          if 0 <= c < 30: rows[i] = p3[c]
+        ix.update_and_mask(Tensor(x[:, sp:sp+chunk]), sp, pos, Tensor(rows)).realize()
+      raw = x[0].astype(np.float64) @ npw(ix.k_proj.weight).T
+      mean = raw[:28].reshape(7, 4, -1).mean(1)
+      normed = mean / np.sqrt((mean ** 2).mean(-1, keepdims=True) + EPS) * npw(ix.k_norm.weight)
+      ref = np_mrope(normed, p3[0:28:4].astype(np.float64))
+      got = ix.k_pool.numpy()[:7] if ix.compact else ix.k_pool.numpy()[3:28:4]
+      np.testing.assert_allclose(got, ref, rtol=2e-3 if compact else 1e-4, atol=2e-3 if compact else 1e-4)
+
+  def test_chunked_prefill_matches_token_by_token(self):
+    """atol 5e-3: past ~14 cells this model's TEXT path already differs by up to 3e-3 between chunk 1 and chunk 4 (pre-Q4.3c; the
+    13-token text test above stays below it); the image prompt shows the same size, within the image span below 1e-4"""
+    model = self.load()
+    stepped = self._vis_logits(model, self.IDS, self.vision, 1)
+    for chunk in (4, 5):
+      got = self._vis_logits(model, self.IDS, self.vision, chunk)
+      np.testing.assert_allclose(got[:17], stepped[:17], rtol=1e-4, atol=1e-4, err_msg=f"chunk {chunk}")
+      np.testing.assert_allclose(got, stepped, rtol=0, atol=5e-3, err_msg=f"chunk {chunk}")
+    text = TestQwen4Core._logits(None, model, self.IDS, 4)  # type: ignore[arg-type]
+    self.assertGreater(np.abs(text[9:] - stepped[9:]).max(), 1e-2)  # the image rows change the output
+    np.testing.assert_allclose(text[:9], stepped[:9], rtol=1e-4, atol=1e-4)  # and nothing before the first image
+
+  def test_decode_after_images_matches_prefill(self):
+    """generate()'s decode steps (rope_start: the indexer's rope_delta is a Variable expression) == the same tokens prefilled as prompt"""
+    out = self.gen(self.IDS, 5, 4, self.vision)
+    self.assertEqual(out, self.gen(self.IDS, 5, 2, self.vision))  # (GDN_CHUNK=1: a 1-wide prompt chunk shares the decode jit key, pre-existing)
+    self.assertEqual(out, self.gen(self.IDS, 5, 5, self.vision))
+    logits = self._vis_logits(self.load(), self.IDS + out[:-1], self.vision, 4)
+    self.assertEqual(logits[len(self.IDS) - 1:].argmax(-1).tolist(), out)
+
+  def test_text_through_the_vision_plan(self):
+    """no spans: every chunk carries text M-RoPE rows (rope_pad included) and decode a rope_start -- the text path's tokens"""
+    ref = self.gen(self.IDS, 6, 4)
+    self.assertEqual(self.gen(self.IDS, 6, 4, VisionInput([], Tensor.zeros(0, DIM))), ref)
+
+  def test_text_fingerprint(self):
+    """recorded before Q4.3c (base ebb5b8770, this file's GGUF, seed 21): a text request is unchanged"""
+    toks = np.random.default_rng(21).integers(0, VOCAB, 30).tolist()
+    self.assertEqual(self.gen(toks, 8, 4), [52, 47, 44, 30, 52, 29, 19, 31])
+
+  def test_snapshot_across_an_image(self):
+    with Context(GDN_CHUNK=4):
+      ref = self.load()
+      ga = ref.generate(list(self.IDS), vision=self.vision)
+      first = next(ga)
+      rest = [next(ga) for _ in range(4)]
+      for deferred in (False, True):
+        a = self.load()
+        ga = a.generate(list(self.IDS), vision=self.vision)
+        self.assertEqual(next(ga), first)
+        snap = a.finish_snapshot(a.snapshot_gdn()) if deferred else a.snapshot_state()
+        self.assertEqual(snap["rope_delta"], 6)  # the 2x4 image spans 4 positions for 8 cells, the 2x2 one 2 for 4
+        b = self.load()
+        list(zip(range(3), b.generate(list(self.IDS[::-1]))))  # every state clobbered
+        b.restore_state(snap)
+        self.assertEqual(b.get_start_pos(self.IDS + [first]), len(self.IDS))
+        # the continuation, with the images re-sent (deferred) or as plain text extending the cached image prefix
+        got = [x for _, x in zip(range(4), b.generate(list(self.IDS) + [first], vision=self.vision if deferred else None))]
+        self.assertEqual(got, rest)
+
+  def test_warmup_vision(self):
+    model = self.load()
+    with Context(GDN_CHUNK=4): model.warmup(vision=True)
+    toks = np.random.default_rng(21).integers(0, VOCAB, 30).tolist()
+    self.assertEqual(self.gen(toks, 8, 4, model=model), [52, 47, 44, 30, 52, 29, 19, 31])
 
 class TestQwen4Tokenizer(unittest.TestCase):
   def test_ignore_merges(self):
