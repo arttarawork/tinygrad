@@ -78,12 +78,93 @@ def _head_max_kernel(bmax:UOp, bidx:UOp, *rest:UOp, rows:int, vocab:int, nb:int,
   v, i = _block_best(cands, warp, lane, slot=0)
   return UOp.group(*stores, bmax[row, b].store(v), bidx[row, b].store(i)).end(*ends).sink(arg=KernelInfo(name="head_max_nv", opts_to_apply=()))
 
+# ******** Q4.8a: sample_filter_mask's top_k / top_p cut (the radix thresholds) as NV kernels ********
+# _radix_max_key finds, per row, the largest uint32 t with sum(weight[key >= t]) >= target MSB-first; the answer does not depend on the digit
+# width, so 4-bit digits (16 thresholds a pass, 8 passes) give the same t with 16x less compare work than its 8-bit generic passes. Kernel k
+# (k < 8: top_k, weight 1; 8 <= k < 16: top_p, weight exp(l - max) over the top_k survivors) sums each block's 2048 logits per threshold
+# into part (rows, nb, 16); kernel k+1 (or the draw kernel) sums the blocks, takes the digit and the next prefix. Counts are exact; the
+# top_p masses are summed in another order than the generic reduce (and the target top_p * sum too), so a top_p cut can differ from
+# the generic one when a threshold's mass is within float rounding of the target. 0 = the generic sample_filter_mask graph.
+NV_SAMPLE_FILTER = ContextVar("NV_SAMPLE_FILTER", 1)
+RADIX_BITS, RADIX_PASSES = 4, 8
+BINS = 1 << RADIX_BITS
+RADIX_KERNELS = 2 * RADIX_PASSES
+GROUPS = THREADS // BINS
+
+def _ordered(x:UOp) -> UOp:
+  """sample_filter_mask's order-preserving uint32 of an fp32 value"""
+  b = x.bitcast(dtypes.uint32)
+  return (b >= 0x80000000).where(b.const_like(0xFFFFFFFF) - b, b + 0x80000000)
+
+def _xsum(v:UOp, offsets:tuple[int, ...]) -> UOp:
+  for off in offsets: v = v + _xor(v, off)
+  return v
+
+def _radix_prologue(part:UOp, state:UOp, temp:UOp, row:UOp, tid:UOp, k:int, slot:int) -> tuple[UOp, UOp, UOp, UOp]:
+  """kernel k (k >= 1, RADIX_KERNELS = the draw) from kernel k-1's partials and state ([P, thr_k, total bits, 0]): (P, thr_k, the top_p
+  chain's final prefix (the draw), total mass). Thread t sums bin t % 16 over every 16th block, shared memory, then each thread every
+  group of its bin; the digit = #(bins >= 1 whose mass reaches the target), a 16-lane sum (every warp holds the 16 bins twice)."""
+  pk, nb = k - 1, cast(int, part.shape[1])
+  pshift = 32 - RADIX_BITS * (pk % RADIX_PASSES + 1)
+  j, grp = tid % BINS, tid // BINS
+  zero = UOp.const(0.0, dtypes.float32)
+  part_sum = zero
+  for r in range(-(-nb // GROUPS)):
+    blk = grp + GROUPS * r
+    part_sum = part_sum + ((blk < nb).where(part[row, blk.minimum(nb - 1), j].load(), 0.0) if nb % GROUPS else part[row, blk, j].load())
+  sf = UOp.placeholder((THREADS,), dtypes.float32, slot=slot, addrspace=AddrSpace.LOCAL)
+  sf = sf.after(sf[tid].store(part_sum).barrier())
+  F = functools.reduce(lambda a, g: a + sf[g * BINS + j].load(), range(GROUPS), zero)
+  P_prev, thr_k_prev = state[row, 0].load(), state[row, 1].load()
+  total = zero
+  if pk == RADIX_PASSES: total = _xsum(j.eq(0).where(F, 0.0), (8, 4, 2, 1))  # the first top_p pass's bin 0: every weight
+  elif pk > RADIX_PASSES: total = state[row, 2].load().bitcast(dtypes.float32)
+  target = temp[2].load() * total if pk >= RADIX_PASSES else temp[1].load()
+  digit = _xsum(((j >= 1) & (F >= target)).where(1.0, 0.0), (8, 4, 2, 1)).cast(dtypes.uint32)
+  P = P_prev + (digit << pshift)
+  if k == RADIX_PASSES: return P.const_like(0), (temp[1].load() > 0).where(P, 0), P, total  # top_k's cut; the top_p chain starts at 0
+  return P, (thr_k_prev if k > RADIX_PASSES else P.const_like(0)), P, total
+
 @functools.cache
-def _head_draw_kernel(bv:UOp, bi:UOp, logits:UOp, u:UOp, temp:UOp, bmax:UOp, *, rows:int, vocab:int, nb:int, min_p:float) -> UOp:
+def _radix_pass_kernel(part:UOp, state:UOp, logits:UOp, *rest:UOp, rows:int, vocab:int, nb:int, k:int) -> UOp:
+  """part (rows, nb, 16) fp32, state (rows, 4) uint32 out; rest = [temp, the previous kernel's part and state] (k >= 1) + [bmax] (top_p)"""
+  row, b, warp, lane, tid, ends = _grid(rows, nb)
+  mass, shift = k >= RADIX_PASSES, 32 - RADIX_BITS * (k % RADIX_PASSES + 1)
+  u32 = UOp.const(0, dtypes.uint32)
+  P, thr_k, total = u32, u32, UOp.const(0.0, dtypes.float32)
+  if k: P, thr_k, _, total = _radix_prologue(rest[1], rest[2], rest[0], row, tid, k, slot=20)
+  m = None
+  if mass:
+    bmax = rest[-1]
+    m = _block_best([((tid < nb).where(bmax[row, tid.minimum(nb - 1)].load(), -math.inf), UOp.const(0.0, dtypes.float32))], warp, lane, 22)[0]
+  sums = [UOp.const(0.0, dtypes.float32)] * BINS
+  for idx, ok in _elements(b, tid, vocab):
+    lv = logits[row, idx if ok is None else idx.valid(ok)].load()
+    key = _ordered(lv)
+    w = (key >= thr_k).where((lv - m).exp(), 0.0) if m is not None else UOp.const(1.0, dtypes.float32)
+    if ok is not None: w = ok.where(w, 0.0)
+    sums = [s + (key >= P + (jj << shift)).where(w, 0.0) for jj, s in enumerate(sums)]
+  sw = UOp.placeholder((WARPS * BINS,), dtypes.float32, slot=24, addrspace=AddrSpace.LOCAL)
+  sw = sw.after(UOp.group(*(sw[warp * BINS + jj].store(_xsum(s, (16, 8, 4, 2, 1))) for jj, s in enumerate(sums))).barrier())
+  jt = tid % BINS
+  tot = functools.reduce(lambda a, w_: a + sw[w_ * BINS + jt].load(), range(WARPS), UOp.const(0.0, dtypes.float32))
+  f = tid % 4
+  st = f.eq(0).where(P, f.eq(1).where(thr_k, f.eq(2).where(total.bitcast(dtypes.uint32), 0)))
+  stores = [part[row, b, jt.valid(tid < BINS)].store(tot), state[row, f.valid(b.eq(0) & (tid < 4))].store(st)]
+  return UOp.group(*stores).end(*ends).sink(arg=KernelInfo(name="radix_pass_nv", opts_to_apply=()))
+
+@functools.cache
+def _head_draw_kernel(bv:UOp, bi:UOp, logits:UOp, u:UOp, temp:UOp, bmax:UOp, *filt:UOp, rows:int, vocab:int, nb:int, min_p:float) -> UOp:
   """bv/bi (rows, nb) fp32 out: each block's best of sample_logits' Gumbel-perturbed (masked) scaled logits; logits/u (rows, vocab), temp (1,),
-  bmax (rows, nb) = head_max_nv's block maxima of the logits"""
+  bmax (rows, nb) = head_max_nv's block maxima of the logits. Q4.8a: filt = (the last radix pass's partials, its state) -- temp is then
+  [temperature, top_k, top_p] and sample_filter_mask's top_k / top_p cut comes first (_radix_pass_kernel)"""
   row, b, warp, lane, tid, ends = _grid(rows, nb)
   tp = temp[0].load().maximum(1e-12)
+  cut: UOp|None = None
+  if filt:
+    _, thr_k, thr_p, _ = _radix_prologue(filt[0], filt[1], temp, row, tid, RADIX_KERNELS, slot=20)
+    gm = _block_best([((tid < nb).where(bmax[row, tid.minimum(nb - 1)].load(), -math.inf), UOp.const(0, dtypes.float32))], warp, lane, 22)[0]
+    cut = thr_k.maximum((temp[2].load() < 1).where(thr_p, 0)).minimum(_ordered(gm))  # sample_filter_mask: the top token always
   thr = None
   if min_p > 0:  # sample_logits: scaled.max(-1) + log(min_p), scaled = logits / tp
     # each block maximum scaled first, then the max of those: the threshold's add then reads a shuffled max, never the product itself, so
@@ -94,7 +175,9 @@ def _head_draw_kernel(bv:UOp, bi:UOp, logits:UOp, u:UOp, temp:UOp, bmax:UOp, *, 
   cands = []
   for idx, ok in _elements(b, tid, vocab):
     g = idx if ok is None else idx.valid(ok)
-    s = logits[row, g].load() / tp
+    lv = logits[row, g].load()
+    s = lv / tp
+    if cut is not None: s = (_ordered(lv) >= cut).where(s, -math.inf)
     if thr is not None: s = (s >= thr).where(s, -math.inf)
     cands.append(_cand(s - u[row, g].load().maximum(1e-12).log().neg().log(), idx, vocab, ok))
   v, i = _block_best(cands, warp, lane, slot=2)
@@ -134,3 +217,26 @@ def nv_sample(logits:Tensor, temperature:Tensor|None, min_p:float, partials:Tens
   bv, bi = Tensor.custom_kernel(empty(rows, nb), empty(rows, nb), lg, u, temp, bmax,
                                 fxn=functools.partial(_head_draw_kernel, rows=rows, vocab=vocab, nb=nb, min_p=min_p))[:2]
   return Tensor.custom_kernel(empty(rows, 1, dtype=dtypes.int32), bmax, bidx, bv, bi, temp, fxn=pick)[0]
+
+def nv_sample_filtered(logits:Tensor, temp3:Tensor, min_p:float, partials:Tensor|None=None) -> Tensor:
+  """Q4.8a: nv_sample for a sample_filter process: temp3 = [temperature, top_k, top_p] (a realized (3,) buffer) -> forward()'s
+  (temperature > 0).where(sample_logits(logits, temperature, min_p, filt), argmax): head_max_nv, 16 radix_pass_nv, head_draw_nv with the
+  top_k / top_p cut, head_pick_nv"""
+  rows, vocab = cast(int, logits.shape[0]), cast(int, logits.shape[1])
+  nb, dev = -(-vocab // (THREADS*PER_THREAD)), logits.device
+  def empty(*shape, dtype=dtypes.float32) -> Tensor: return Tensor.empty(*shape, dtype=dtype, device=dev)
+  C = 0 if partials is None else cast(int, partials.shape[-1])
+  srcs = (empty(rows, vocab), partials) if partials is not None else (logits,)
+  outs = Tensor.custom_kernel(empty(rows, nb), empty(rows, nb), *srcs, fxn=functools.partial(_head_max_kernel, rows=rows, vocab=vocab, nb=nb, C=C))
+  bmax, bidx, lg = outs[0], outs[1], (outs[2] if partials is not None else logits)
+  part: Tensor|None = None
+  state: Tensor|None = None
+  for k in range(RADIX_KERNELS):
+    rest = ([temp3, cast(Tensor, part), cast(Tensor, state)] if k else []) + ([bmax] if k >= RADIX_PASSES else [])
+    part, state = Tensor.custom_kernel(empty(rows, nb, BINS), empty(rows, 4, dtype=dtypes.uint32), lg, *rest,
+                                       fxn=functools.partial(_radix_pass_kernel, rows=rows, vocab=vocab, nb=nb, k=k))[:2]
+  u = Tensor.rand_like(logits)  # sample_logits' own draw: the same uniforms, the same RNG counter advance
+  bv, bi = Tensor.custom_kernel(empty(rows, nb), empty(rows, nb), lg, u, temp3, bmax, cast(Tensor, part), cast(Tensor, state),
+                                fxn=functools.partial(_head_draw_kernel, rows=rows, vocab=vocab, nb=nb, min_p=min_p))[:2]
+  pick = functools.partial(_head_pick_kernel, rows=rows, nb=nb, vocab=vocab)
+  return Tensor.custom_kernel(empty(rows, 1, dtype=dtypes.int32), bmax, bidx, bv, bi, temp3, fxn=pick)[0]

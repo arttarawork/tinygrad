@@ -22,7 +22,7 @@ from tinygrad.llm.kernels.nv_gdn_prep import gdn_prefill as nv_gdn_prefill, gdn_
 from tinygrad.llm.kernels.nv_attn_prep import NV_ATTN_PREP, attn_prep, attn_prep_geometry_ok
 from tinygrad.llm.kernels.nv_hc import NV_HC_MIX, NV_HC_COMBINE, NV_HC_FP16, NV_MOE_ROUTE, hc_mix_geometry_ok, hc_norm_q8, hc_lo_q8, hc_mix_q8, \
   hc_combine_norm_q8, register_fp16_copy, fp16_copy, moe_route, moe_route_ok, hc_up_mix, hc_up_mix_ok
-from tinygrad.llm.kernels.nv_sample import nv_sample, nv_sample_ok
+from tinygrad.llm.kernels.nv_sample import nv_sample, nv_sample_ok, nv_sample_filtered, NV_SAMPLE_FILTER
 from tinygrad.llm.kernels.nv_gemm import nv_wmma_linear, nv_wmma_f16, f16_weight
 from tinygrad.llm.gguf import gguf_load, ggml_data_to_tensor
 from tinygrad.llm.qsa import QSAIndexer
@@ -2765,10 +2765,14 @@ class Transformer:
     # Tensor (T4.105), so its graph carries both the argmax and the Gumbel sampler and picks at runtime: temperature <= 0 = greedy.
     # The unused branch costs a vocab-sized argmax/softmax per token (~1 % of a decode step); it buys one jit family instead of two.
     # T4.146: on the card the same pick as three kernels (nv_sample: the head's split-K sum, the vocab-wide argmax and Gumbel draw)
-    # Q4.3b: a sample_filter process's packed [temperature, top_k, top_p] takes the generic sampler (nv_sample has no filter)
+    # Q4.3b: a sample_filter process's packed [temperature, top_k, top_p] takes nv_sample_filtered (Q4.8a) or the generic sampler
+    temp_all = temperature
     temperature, filt = (None, None) if temperature is None else split_temp(temperature)
     if presence_penalty is None and filt is None and nv_sample_ok(logits):
       tok = nv_sample(logits, None if temperature is None else temperature.to(logits.device), MIN_P, split_k_partials(out))
+    elif presence_penalty is None and filt is not None and temp_all is not None and NV_SAMPLE_FILTER.value and nv_sample_ok(logits):
+      # Q4.8a: the same kernels with the top_k / top_p cut (nv_sample_filtered; NV_SAMPLE_FILTER=0 = the generic graph below)
+      tok = nv_sample_filtered(logits, temp_all.to(logits.device), MIN_P, split_k_partials(out))
     elif temperature is None: tok = logits.argmax(-1, keepdim=True)
     else:
       temperature = temperature.to(logits.device)
