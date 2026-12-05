@@ -715,6 +715,7 @@ NV_SMALL_T = 4
 NV_EXPERT_GEMV = ContextVar("NV_EXPERT_GEMV", 1)
 # Q4.5a: qwen4exp's routed experts of a PREFILL chunk as expert-grouped NV q8 gemms (FFNBlock._nv_experts_prefill); 0 = the generic graph
 NV_EXPERT_PREFILL = ContextVar("NV_EXPERT_PREFILL", 1)
+NV_MTP_EXPERTS = ContextVar("NV_MTP_EXPERTS", 1)  # Q4.6a: qwen4exp's MTP block experts prepared for the NV expert kernels (read at load)
 NV_SHEXP_ACT = ContextVar("NV_SHEXP_ACT", 1)  # Q4.4c: the shared expert's SiLU(gate)*up + q8 as one ffn_act_q8 at NV decode steps; 0 = generic
 
 # T4.141: the same fused kernels at a PREFILL chunk's padded width (nv_prefill_tokens): every norm site (attention q/k/v, the head,
@@ -2981,7 +2982,11 @@ class Transformer:
       if isinstance(blk, GatedDeltaNetBlock): blk.prepare_nv_decode()  # T4.123f+g: same reason
       if config.hc and hasattr(blk, "ffn_gate_exps"):  # Q4.4c: qwen4exp's routed experts on the NV gemv (FFNBlock._nv_experts)
         for ew in (blk.ffn_gate_exps, blk.ffn_up_exps, blk.ffn_down_exps): ew.prepare_nv()
-    if model.mtp_head is not None: model.mtp_head.block.prepare_nv_norms()
+    if model.mtp_head is not None:
+      model.mtp_head.block.prepare_nv_norms()
+      # Q4.6a: the MTP block's routed experts (Q5_K on the card files) on the same NV expert kernels as the trunk's; NV_MTP_EXPERTS=0 = generic
+      if config.hc and NV_MTP_EXPERTS.value and hasattr(mb := model.mtp_head.block, "ffn_gate_exps"):
+        for ew in (mb.ffn_gate_exps, mb.ffn_up_exps, mb.ffn_down_exps): ew.prepare_nv()
     # Q4.5b: fp16 copies of qwen4exp's BF16 prefill projections (PLE key, the QSA indexers' q/k) for the WMMA gemm, on the card only
     if model.ple is not None and nv_quant_supported(model.ple.key.weight.device): model.ple.prepare_nv()
     for blk in (*model.blk, *([model.mtp_head.block] if model.mtp_head is not None else [])):
