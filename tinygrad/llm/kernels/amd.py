@@ -84,6 +84,8 @@ class Linear(nn.Linear):
                                   # load-instruction count; None for every other format
   packed_u32:Tensor|None = None  # T4.128: a uint32 view for Q4_1 (20-byte blocks, 4-byte aligned): the IMMA prefill gemm (nv_gemm.py) reads
                                   # its d|m and qs words with aligned 32-bit loads; Q4_1's self.weight stays the byte view the decode gemv uses
+  imma_q8_0 = False  # Q4.6b: a Q8_0 Linear the int8 IMMA prefill gemm may take (nv_gemm.NV_IMMA_Q8_0) -- set only by qwen4exp's blocks, so
+                     # every other model's Q8_0 layers (the 27B's MTP eh_proj) keep the fp16 WMMA kernel
   dense_weight:Tensor|None = None  # T4.98h: cached realized-fp16 copy of a non-quantized dense weight (nv_dense.py's
                                     # gemv) -- cast+.contiguous() is real work, cached so it runs once, not every decode step
   def __init__(self, in_features:int, out_features:int, bias=True):
@@ -124,10 +126,11 @@ class Linear(nn.Linear):
     buffer = cast(Buffer, raw.buf_uop.buffer)
     self.weight = Tensor(UOp.from_buffer(buffer.view(nbytes // packed_dtype.itemsize, packed_dtype, raw_offset)))
     self.packed_bytes = Tensor(UOp.from_buffer(buffer.view(nbytes, dtypes.uint8, raw_offset))) if packed_dtype != dtypes.uint8 else None
+    # Q4.6b: Q8_0 too (34-byte blocks: the IMMA prefill gemm's 17-word rows; the decode gemv keys on the type and keeps the byte view)
     # T4.125a: a uint16 view of the same buffer (no copy) for the three formats whose decode gemv (nv_quant.py)
     # halves its load-instruction count with 16-bit instead of 8-bit loads. raw_offset % 4 == 0 is already
     # asserted above, so % 2 == 0 (all this view needs) holds too; every block width here (18, 18, 210) is even.
-    self.packed_u16 = Tensor(UOp.from_buffer(buffer.view(nbytes // 2, dtypes.uint16, raw_offset))) if self.ggml_type in (Q4_0, IQ4_NL, Q6_K) else None
+    self.packed_u16 = Tensor(UOp.from_buffer(buffer.view(nbytes // 2, dtypes.uint16, raw_offset))) if self.ggml_type in (Q4_0, IQ4_NL, Q6_K, Q8_0) else None
     self.packed_u32 = Tensor(UOp.from_buffer(buffer.view(nbytes // 4, dtypes.uint32, raw_offset))) if self.ggml_type == Q4_1 else None
   def __call__(self, x:Tensor) -> Tensor:
     from tinygrad.llm.kernels import nv_quant, nv_dense, nv_gemm  # local: both import Linear/QUANT_SIZES etc. from here --

@@ -82,6 +82,11 @@ NV_IMMA_WPREFETCH = ContextVar("NV_IMMA_WPREFETCH", 0)
 # 1 = off (today's kernel); 0 = auto (the smallest divisor of the step count that gives ~2 waves of resident blocks, else the
 # largest <= 8; the wide layers keep one pass); n = that split wherever it divides the step count
 NV_IMMA_SPLITK = ContextVar("NV_IMMA_SPLITK", 1)
+# Q4.6b: Q8_0 on the IMMA kernel (q8 activations x the int8 weights as stored: the decode gemv's numerics) for the Linears marked
+# imma_q8_0 (qwen4exp's blocks); 0 = their fp16 WMMA kernel. Its own split-K knob (0 = auto: _imma_splitk's rule; qwen4exp's Q8_0
+# layers are all low-N: 512-2048 outputs at 128 tokens are 16-64 blocks of the default tile), n = that split where it divides
+NV_IMMA_Q8_0 = ContextVar("NV_IMMA_Q8_0", 1)
+NV_IMMA_Q8_0_SPLITK = ContextVar("NV_IMMA_Q8_0_SPLITK", 0)
 
 WMMA_M, WMMA_N, WMMA_K, WARP_SIZE = 16, 8, 16, 32  # mma.sync.aligned.m16n8k16, fp16 in / fp32 accumulate
 WMMA_ARG = ((WMMA_N, WMMA_M, WMMA_K), 'NV', WARP_SIZE)  # UOp.wmma's `dims` is (N,M,K), matching TensorCore.dims
@@ -476,10 +481,20 @@ def _q5_k_imma_scales(raw:UOp, n:UOp, groups:int, group:UOp) -> tuple[UOp, UOp|N
   mn = low.where(lo_mn & 63, ((hi >> 4) & 0xF) | (((lo_mn >> 6) & 3) << 4))
   return _half(dm) * sc.float(), _half((dm >> 16) ^ 0x8000) * mn.float()
 
+def _q8_0_imma_b(raw:UOp, n:UOp, groups:int, group:UOp, t:UOp) -> tuple[UOp, UOp]:
+  # Q4.6b: u16 view (packed_u16), 17 per 34-byte block (d, qs[0:32] signed int8 in element order): qs[4t..4t+3] are words 1+2t, 2+2t
+  # (low byte first) and qs[16+4t..] words 9+2t, 10+2t -- the B registers as stored, no unpack. |c| <= 32*127*127 < 2**22: exact
+  base16 = (n*groups + group)*17
+  def w(i:UOp) -> UOp: return raw[base16 + i].cast(dtypes.uint32)
+  return w(1 + 2*t) | (w(2 + 2*t) << 16), w(9 + 2*t) | (w(10 + 2*t) << 16)
+
+def _q8_0_imma_scales(raw:UOp, n:UOp, groups:int, group:UOp) -> tuple[UOp, UOp|None]: return _half(raw[(n*groups + group)*17]), None
+
 # ggml_type -> (B-register builder, epilogue scales, kernel name); the formats with an M need q8_quantize's sums
 IMMA_FORMATS: dict[int, tuple[Callable, Callable, str]] = {
   Q4_0: (_q4_0_imma_b, _q4_0_imma_scales, "linear_q4_0_imma_nv"), Q4_1: (_q4_1_imma_b, _q4_1_imma_scales, "linear_q4_1_imma_nv"),
-  Q5_K: (_q5_k_imma_b, _q5_k_imma_scales, "linear_q5_k_imma_nv")}
+  Q5_K: (_q5_k_imma_b, _q5_k_imma_scales, "linear_q5_k_imma_nv"), Q8_0: (_q8_0_imma_b, _q8_0_imma_scales, "linear_q8_0_imma_nv")}
+IMMA_NO_SUMS = (Q4_0, Q8_0)  # weight = D*q exactly (no M term): the kernel takes no group sums
 
 class _RegRaw:
   """T4.131 (NV_IMMA_WPREFETCH=1): a stand-in for `raw` in the imma_b/imma_scales calls. Record mode (regs and raw): every raw[i]
@@ -502,7 +517,7 @@ class _RegRaw:
 @functools.cache
 def _linear_imma_nv(out:UOp, raw:UOp, xq:UOp, xd:UOp, *extra:UOp, ggml_type:int, out_features:int, in_features:int,
                     token_tile:int, warps:int, out_tiles:int, stage:int, pipe:int=0, minblocks:int=0, wprefetch:int=0, splitk:int=1,
-                    toks:UOp|None=None) -> UOp:
+                    toks:UOp|None=None, rows:int=0) -> UOp:
   """T4.126: Q4_0 prefill gemm on the int8 tensor cores (mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32): one mma per
   (16-token m-tile, 8-output n-tile, 32-wide group) from a zero int32 accumulator -- exact int dot -- then
   acc += (float(c) * d_w[n]) * xd[m] in fp32, llama.cpp MMQ's numerics. Inputs: out (tokens, out_features) fp32, raw = the
@@ -540,8 +555,10 @@ def _linear_imma_nv(out:UOp, raw:UOp, xq:UOp, xd:UOp, *extra:UOp, ggml_type:int,
 
   So a0..a3 are xq words t, t, t+4, t+4 of tokens g, g+8, g, g+8 -- the quantizer's packing IS the fragment, no unpack. b0/b1
   come from ONE 32-bit qs word in Q4_0/Q4_1 (low and high nibbles, _q4_0_imma_b). C's n index (2t, 2t+1) is a different lane
-  split than B's (g) -- the scales the epilogue needs are those of outputs 2t and 2t+1, not of the row this lane decoded."""
-  xsum: UOp|None = extra[0] if ggml_type != Q4_0 else None
+  split than B's (g) -- the scales the epilogue needs are those of outputs 2t and 2t+1, not of the row this lane decoded.
+  Q4.6b rows > 0: the weight has only `rows` rows (< out_features, the 8-aligned grid): every weight row index is clamped to rows-1, so
+  outputs past `rows` repeat the last row (the caller slices them off) and no read leaves the weight."""
+  xsum: UOp|None = extra[0] if ggml_type not in IMMA_NO_SUMS else None
   imma_b, imma_scales, name = IMMA_FORMATS[ggml_type]
   groups, S = in_features // Q8_GROUP_SIZE, max(stage, 1)  # S groups per REDUCE iteration
   assert (groups // S) % splitk == 0, f"split-K {splitk} must divide the {groups // S} stage steps"
@@ -623,11 +640,12 @@ def _linear_imma_nv(out:UOp, raw:UOp, xq:UOp, xd:UOp, *extra:UOp, ggml_type:int,
     # the weight side of stage `at` read through raw view rr (raw itself, or T4.131's _RegRaw): per (s, n-tile) the B fragment and
     # (D, M) for outputs 2t and 2t+1 -- this call order is _RegRaw's record/replay contract
     vals = []
+    def row(n:UOp) -> UOp: return n.minimum(rows - 1) if rows else n  # Q4.6b
     for s in range(S):
       group = at*S + s
       for n0 in n0s:
-        bfrag = UOp.stack(*(b for word32 in imma_b(rr, n0 + g, groups, group, t) for b in _i8x4(word32)))
-        vals.append((bfrag, tuple(imma_scales(rr, n0 + 2*t + j, groups, group) for j in (0, 1))))
+        bfrag = UOp.stack(*(b for word32 in imma_b(rr, row(n0 + g), groups, group, t) for b in _i8x4(word32)))
+        vals.append((bfrag, tuple(imma_scales(rr, row(n0 + 2*t + j), groups, group) for j in (0, 1))))
     return vals
   if wprefetch:
     # T4.131: the weight words of stage step+1 (every raw[] read imma_b/imma_scales make: Q4_0 2 qs + 2 d per (group, n-tile)) are
@@ -688,48 +706,64 @@ def _wmma_kernel(out:UOp, raw:UOp, x:UOp, grid:UOp|None=None, *, out_features:in
   return _quant_linear_wmma_nv(out, raw, x, out_features, in_features, layout, dequant4, name)
 
 def _imma_weight(layer:Linear) -> Tensor|None:
-  # T4.128: the aligned view each IMMA format reads (amd.py set_quantized): Q4_0's u16 view, Q4_1's u32 view, Q5_K's word view
-  return {Q4_0: layer.packed_u16, Q4_1: layer.packed_u32, Q5_K: layer.weight}.get(cast(int, layer.ggml_type))
+  # T4.128: the aligned view each IMMA format reads (amd.py set_quantized): Q4_0's u16 view, Q4_1's u32 view, Q5_K's word view;
+  # Q4.6b: Q8_0's u16 view, only for a Linear marked imma_q8_0 while NV_IMMA_Q8_0 is on
+  q8 = layer.packed_u16 if layer.imma_q8_0 and NV_IMMA_Q8_0.value else None
+  return {Q4_0: layer.packed_u16, Q4_1: layer.packed_u32, Q5_K: layer.weight, Q8_0: q8}.get(cast(int, layer.ggml_type))
 
-def _imma_geometry(layer:Linear, tokens:int) -> dict[str, int]|None:
+def _imma_geometry(layer:Linear, tokens:int, token_tile_hint:int=0, out_features:int=0) -> dict[str, int]|None:
   # T4.126: the IMMA kernel's shape arguments from the NV_IMMA_* knobs, or None (-> the fp16 WMMA kernel) when NV_IMMA is off,
   # the layer isn't an IMMA format (T4.128: Q4_0, Q4_1, Q5_K), or out_features doesn't split into whole blocks. tokens % 16 == 0
   # and in_features % 32 (Q5_K: 256) == 0 hold here.
+  # Q4.6b, Q8_0 only: out_features (the grid's width, >= the layer's, 8-aligned) may be any multiple of 8 -- the knob's warps/out_tiles
+  # shrink to the largest pair that divides it; token_tile_hint (16/32/64 dividing tokens: a caller's tile for a low-N, high-K shape)
+  # replaces NV_IMMA_TOKEN_TILE; the split-K knob is NV_IMMA_Q8_0_SPLITK (default auto)
   warps, out_tiles = NV_IMMA_WARPS.value, NV_IMMA_OUT_TILES.value
-  if not NV_IMMA.value or _imma_weight(layer) is None or layer.out_features % (WMMA_N*out_tiles*warps): return None
+  out_features = out_features or layer.out_features
+  if not NV_IMMA.value or _imma_weight(layer) is None: return None
+  q8_0 = layer.ggml_type == Q8_0
+  if q8_0 and out_features % (WMMA_N*out_tiles*warps):
+    tiles = out_features // WMMA_N
+    warps, out_tiles = next((w, o) for o in (out_tiles, 1) for w in range(warps, 0, -1) if tiles % (w*o) == 0)
+  if out_features % (WMMA_N*out_tiles*warps): return None
   token_tile = WMMA_M
   while token_tile*2 <= NV_IMMA_TOKEN_TILE.value and tokens % (token_tile*2) == 0: token_tile *= 2
+  if q8_0 and token_tile_hint in (16, 32, 64) and tokens % token_tile_hint == 0: token_tile = token_tile_hint
   groups = layer.in_features // Q8_GROUP_SIZE
   stage = NV_IMMA_STAGE.value and math.gcd(NV_IMMA_STAGE.value, groups)  # must divide the groups; 0 = off
-  scale_rows = 1 if layer.ggml_type == Q4_0 else 2  # T4.128: the sums buffer is a second scale-sized tile
+  scale_rows = 1 if layer.ggml_type in IMMA_NO_SUMS else 2  # T4.128: the sums buffer is a second scale-sized tile
   copies = 2 if NV_IMMA_PIPE.value and stage else 1  # T4.128: the pipelined kernel holds two copies of the stage tile
   # static __shared__ is capped at 48 KB: shrink the stage rather than hand nvrtc a kernel it rejects mid-serve
   while stage > 1 and copies*token_tile*((8*stage + 4) + scale_rows*(stage + 1))*4 > 48*1024: stage = math.gcd(stage // 2, groups)
   return {"token_tile": token_tile, "warps": warps, "out_tiles": out_tiles, "stage": stage, "pipe": int(copies == 2),
           "minblocks": NV_IMMA_MINBLOCKS.value, "wprefetch": NV_IMMA_WPREFETCH.value,
-          "splitk": _imma_splitk(groups // max(stage, 1), layer.out_features // (WMMA_N*out_tiles*warps) * (tokens // token_tile))}
+          "splitk": _imma_splitk(groups // max(stage, 1), out_features // (WMMA_N*out_tiles*warps) * (tokens // token_tile),
+                                 NV_IMMA_Q8_0_SPLITK.value if q8_0 else None)}
 
-def _imma_splitk(steps:int, blocks:int) -> int:
+def _imma_splitk(steps:int, blocks:int, knob:int|None=None) -> int:
   # T4.131: NV_IMMA_SPLITK's rule for a kernel of `blocks` (output tiles x token blocks) each walking `steps` stage steps. 0 = auto:
   # below two waves of the 3090's resident blocks (82 SMs x NV_IMMA_MINBLOCKS, or ptxas's 2 blocks per SM at the defaults) take
   # the smallest divisor of the steps that reaches two waves, else the largest <= 8 (128 tokens at the defaults: 5120-out 160
   # blocks -> 4, 10240-out 320 -> 2, 17408-out 544 -> 1); n = n wherever it divides the steps (1 = off)
-  if (knob := NV_IMMA_SPLITK.value) != 0: return knob if knob > 1 and steps % knob == 0 else 1
+  if (knob := NV_IMMA_SPLITK.value if knob is None else knob) != 0: return knob if knob > 1 and steps % knob == 0 else 1
   if blocks >= (target := 2 * 82 * (NV_IMMA_MINBLOCKS.value or 2)): return 1
   candidates = [k for k in range(1, 9) if steps % k == 0]
   return next((k for k in candidates if blocks * k >= target), candidates[-1])
 
-def nv_wmma_linear(layer:Linear, x:Tensor, token_tile:int=0, output_tiles:int=0) -> Tensor|None:
+def nv_wmma_linear(layer:Linear, x:Tensor, token_tile:int=0, output_tiles:int=0, pad_rows:bool=False) -> Tensor|None:
   """WMMA gemm for every format in WMMA_FORMATS at prefill (tokens > 4, multiple of 16 -- or symbolic, padded to
   `x.max_shape` the way amd.py's q8_linear pads for a symbolic chunk size). Returns None when it doesn't cover this
   call (unsupported format, an out_features/in_features that isn't tile/block-aligned, tokens<=4, or an arch below
   sm_80) so Linear.__call__ (amd.py) falls back to the generic dequant+matmul path or nv_quant.py's decode gemv.
   token_tile / output_tiles (Q4.5b, the fp16 kernel only): a caller's own tile for a low-N, high-K shape (the HC mixer's down
   projection: 256 outputs over 8192 inputs is 16 one-warp blocks at the default 64 x 32 tile); 0, or a value that does not divide
-  the call, = the default rule."""
+  the call, = the default rule. Q4.6b: token_tile also reaches a Q8_0 IMMA call (_imma_geometry). pad_rows: a Q8_0 IMMA call only (else
+  None) -- out_features rounded up to a multiple of 8, the extra outputs repeating the last weight row (_linear_imma_nv's rows); the
+  result is (..., that width) and the caller slices."""
   fmt = WMMA_FORMATS.get(layer.ggml_type) if layer.ggml_type is not None else None
   if not NV_WMMA.value or fmt is None: return None
   out_features, in_features = layer.out_features, layer.in_features
+  if pad_rows: out_features = -(-out_features // WMMA_N) * WMMA_N
   if out_features % WMMA_N != 0 or in_features % fmt[1] != 0: return None
   numel = x.numel()
   symbolic = not isinstance(numel, int)
@@ -737,10 +771,12 @@ def nv_wmma_linear(layer:Linear, x:Tensor, token_tile:int=0, output_tiles:int=0)
   if tokens <= 4 or tokens % WMMA_M != 0: return None  # tokens<=4: nv_quant.py's decode gemv covers it
   if not _nv_wmma_ok(x.device): return None
   x_pad = x.pad_to(x.max_shape) if symbolic else x  # concrete shape from here on
-  if (imma := _imma_geometry(layer, cast(int, tokens))) is not None:
+  imma = _imma_geometry(layer, cast(int, tokens), token_tile, out_features)
+  if pad_rows and (imma is None or layer.ggml_type != Q8_0 or layer.bias is not None): return None
+  if imma is not None:
     # T4.126: q8 activations (shared across the Linears reading one x, nv_quant's T4.123a cache) x the aligned weight view;
     # T4.128: Q4_1/Q5_K also take the quantizer's group sums
-    acts = q8_quantize(x_pad, cast(int, tokens), in_features, sums=layer.ggml_type != Q4_0)
+    acts = q8_quantize(x_pad, cast(int, tokens), in_features, sums=layer.ggml_type not in IMMA_NO_SUMS)
     # T4.131: split-K writes (splitk, tokens, out) fp32 partials, summed here by the generic reduce (its order: p0 + p1 + ... as the
     # reduce loop runs them, from a zero accumulator -- a different fp32 order than the one-pass kernel's serial accumulation, so
     # not bit-identical to it; each partial is bit-exact for its own groups)
@@ -755,8 +791,9 @@ def nv_wmma_linear(layer:Linear, x:Tensor, token_tile:int=0, output_tiles:int=0)
     else: tk, bound_toks = None, ()
     all_srcs = (out, cast(Tensor, _imma_weight(layer)).uop.buf_uop, *(a.uop for a in acts), *bound_toks)
     params = tuple(UOp.placeholder_like(src, slot=i) for i, src in enumerate(all_srcs))
+    rows = layer.out_features if out_features != layer.out_features else 0  # Q4.6b pad_rows: clamp the weight rows
     kernel = _linear_imma_nv(*params, ggml_type=layer.ggml_type, out_features=out_features, in_features=in_features,
-                             toks=tk, **imma).call(*all_srcs)
+                             toks=tk, rows=rows, **imma).call(*all_srcs)
     result = Tensor(out.after(kernel))
     partials = result if imma["splitk"] > 1 else result.reshape(1, tokens, out_features)  # T4.141: (C, tokens, out) for split_k_partials
     if imma["splitk"] > 1: result = result.sum(0)
