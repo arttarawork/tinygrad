@@ -14,6 +14,7 @@ from tinygrad import Tensor, UOp
 from tinygrad.dtype import AddrSpace, dtypes
 from tinygrad.helpers import ContextVar
 from tinygrad.uop.ops import AxisType, KernelInfo, Ops
+from tinygrad.renderer import Estimates
 from tinygrad.llm.kernels.amd import (
   Linear, Q4_K, Q5_K, Q6_K, IQ4_XS, Q8_0, Q4_0, Q4_1, IQ4_NL, Q3_K, IQ3_XXS, IQ3_S, GGML_BLOCK_SIZE, Q8_GROUP_SIZE, Q4_WORDS, Q5_WORDS,
   Q6_BYTES, IQ4_WORDS, _half, _q5_scales, _iq4_scales, IQ_GRID_SIZES, kernel_var)
@@ -39,6 +40,9 @@ NV_NORM_WORDS = ContextVar("NV_NORM_WORDS", 1)
 # T4.146: warps per block of the decode-width (tokens <= 4) ffn_act_q8 on _q8_lane_words' layout, or 0 = T4.127a's one-warp-per-group kernel
 # (A/B) -- bit-identical outputs. Read in ffn_act_q8 (uncached) and passed into the cache key, like NV_Q8_WARPS
 NV_ACT_DECODE_WARPS = ContextVar("NV_ACT_DECODE_WARPS", 2)
+# Q4.5a: warps per block of the expert-grouped prefill gemm (_grouped_linear), each R = NV_GEMV_ROWS rows of the same expert. Read in
+# nv_expert_grouped_linear (uncached) and passed into the cache key, like NV_GEMV_ROWS
+NV_EXPERT_WARPS = ContextVar("NV_EXPERT_WARPS", 4)
 
 def nv_quant_supported(device:str|tuple[str, ...]|None) -> bool:
   if isinstance(device, tuple): device = device[0]
@@ -127,6 +131,45 @@ def _decode_linear(out:UOp, xq:UOp, xd:UOp, out_features:int, group_count:int, g
     totals = tuple(warp_reduce(value(tok, row, xwords, xs), full_wave=True) for row in rows)
     stores += [out[tok, row, chunk.valid(lane.eq(0))].store(total.cast(out.dtype)) for row, total in zip(rows, totals)]
   return UOp.group(*stores).end(token_output_chunk, lane).sink(arg=KernelInfo(name=name, opts_to_apply=()))
+
+def _grouped_linear(out:UOp, raw:UOp, xq:UOp, xd:UOp, out_features:int, group_count:int, group_dot, name:str, rows_per_warp:int, order:UOp,
+                    start:UOp, act_div:int, experts:int, warps:int) -> UOp:
+  """Q4.5a: the MoE expert gemm of a prefill chunk, grouped by expert. order (S,) int32 = the (token, k) pair slots sorted by expert, start
+  (experts+1,) int32 = where each expert's run begins in order (expert_order). A block = `warps` warps x R rows of ONE expert (and one
+  32-group chunk of the input); its weight words are loaded once, outside the data-dependent loop over that expert's pairs, so a chunk
+  reads each expert's weights once instead of once per (token, expert) pair. Pair s dots activation row s // act_div into out[s, row, chunk]
+  (_decode_linear's (S, out, C) split-K layout); slots of no expert (the padding) are never written. Lanes are the WARP range (threadIdx.x)
+  and every lane of a block runs the same trip count, so the shuffles stay converged."""
+  S = cast(int, out.shape[0])
+  R = rows_per_warp if out_features % (rows_per_warp*warps) == 0 else 1
+  if out_features % (R*warps): warps = 1
+  row_blocks, chunks = out_features // (R*warps), (group_count+31)//32
+  # three grid ranges, not one flattened: the loop below reads its trip count through `expert`, and range splitting/merging (codegen
+  # simplify) cannot rewrite a range that another range's end depends on
+  expert, row_block, chunk = UOp.range(experts, 0, AxisType.GLOBAL), UOp.range(row_blocks, 1), UOp.range(chunks, 2)
+  warp, lane = UOp.range(warps, 3, AxisType.LOCAL), UOp.range(32, -1, AxisType.WARP)
+  group = lane + chunk*32
+  safe_group = group if group_count % 32 == 0 else group.minimum(group_count-1)
+  begin, end = start[expert].maximum(0).minimum(S), start[expert+1].minimum(S)
+  i = UOp.range(end - begin, 4)  # this expert's pairs: a trip count read from memory, the same in every lane
+  slot = order[(begin + i).minimum(S-1)].maximum(0).minimum(S-1)
+  tok = slot // act_div
+  xwords, xs = _nv_load(xq[tok, safe_group, 0], 8), xd[tok, safe_group]
+  stores = []
+  for r in range(R):
+    row = (row_block*warps + warp)*R + r
+    dot = group_dot(tok, expert*out_features + row, safe_group, xwords, xs)
+    if group_count % 32: dot = (group < group_count).where(dot, UOp.const(0, dtypes.float32))
+    stores.append(out[slot, row, chunk.valid(lane.eq(0))].store(warp_reduce(dot, full_wave=True).cast(out.dtype)))
+  sink = UOp.group(*stores).end(i).end(expert, row_block, chunk, warp, lane)
+  # the weight words are loaded before the loop: gate them on the expert having pairs, so an expert no token chose costs no DRAM traffic
+  # (a 32-token chunk leaves ~1/3 of 256 experts unused)
+  sink = sink.substitute({u: u.replace(src=(u.src[0], u.src[1].valid(end > begin), *u.src[2:])) for u in sink.toposort()
+                          if u.op is Ops.INDEX and u.src[0] is raw})
+  # the loop's trip count is a load, so there is no symbolic estimate: count every expert's weights once and every slot's activation row
+  in_features = group_count * Q8_GROUP_SIZE
+  est = Estimates(ops=2*S*out_features*in_features, mem=raw.max_numel()*raw.dtype.itemsize + out.max_numel()*4 + S*in_features*5//4)
+  return sink.sink(arg=KernelInfo(name=name, opts_to_apply=(), estimates=est))
 
 def _q8_lane_words(q:UOp, scale:UOp, sums:UOp|None, tokens:int, groups:int, warps:int, value:Callable[[UOp, UOp, UOp], UOp]) -> UOp:
   """q8 words/scales (and sums) of a (tokens, groups*32) activation whose element e of (token, group) is value(tok, grp, e) (fp32).
@@ -588,7 +631,8 @@ def ffn_act_q8(gate_partials:Tensor, up_partials:Tensor, tokens:int, hidden_dim:
 
 @functools.cache
 def _quant_decode_kernel(out:UOp, raw:UOp, xq:UOp, xd:UOp, grid:UOp|None=None, *, out_features:int, in_features:int, ggml_type:int,
-                          rows_per_warp:int=1, sel:UOp|None=None, act_div:int=1, experts:int=0) -> UOp:
+                          rows_per_warp:int=1, sel:UOp|None=None, act_div:int=1, experts:int=0, order:UOp|None=None, start:UOp|None=None,
+                          warps:int=1) -> UOp:
   # grid: the IQ3 codebook (nv.py iq_grid) as a 5th kernel input for IQ3_XXS/IQ3_S (T4.98k), None for every other format
   group_count = in_features // Q8_GROUP_SIZE
   def group_dot(token:UOp, output:UOp, group:UOp, xwords:UOp, xs:UOp) -> UOp:
@@ -780,6 +824,10 @@ def _quant_decode_kernel(out:UOp, raw:UOp, xq:UOp, xd:UOp, grid:UOp|None=None, *
   names = {Q4_K: "linear_q4_k_nv", Q5_K: "linear_q5_k_nv", IQ4_XS: "linear_iq4_xs_nv", Q6_K: "linear_q6_nv",
            Q8_0: "linear_q8_0_nv", Q4_0: "linear_q4_0_nv", Q4_1: "linear_q4_1_nv", IQ4_NL: "linear_iq4_nl_nv",
            Q3_K: "linear_q3_k_nv", IQ3_XXS: "linear_iq3_xxs_nv", IQ3_S: "linear_iq3_s_nv"}
+  if order is not None:
+    assert start is not None
+    return _grouped_linear(out, raw, xq, xd, out_features, group_count, group_dot, names[ggml_type] + "_grp", rows_per_warp, order, start,
+                           act_div, experts, warps)
   if sel is None: return _decode_linear(out, xq, xd, out_features, group_count, group_dot, names[ggml_type], rows_per_warp=rows_per_warp)
   return _decode_linear(out, xq, xd, out_features, group_count, group_dot, names[ggml_type] + "_exp", rows_per_warp=rows_per_warp, sel=sel,
                         act_div=act_div, experts=experts)
@@ -801,6 +849,36 @@ def nv_expert_linear(probe:Linear, experts:int, sel:Tensor, xq:Tensor, xd:Tensor
   params = tuple(UOp.placeholder_like(src, slot=i) for i, src in enumerate(srcs))
   kernel = _expert_decode_kernel(*params, out_features=O, in_features=I, ggml_type=probe.ggml_type, rows_per_warp=NV_GEMV_ROWS.value,
                                  act_div=act_div, experts=experts).call(*srcs)
+  return Tensor(out.after(kernel))
+
+def _grouped_expert_kernel(out:UOp, raw:UOp, xq:UOp, xd:UOp, order:UOp, start:UOp, *, out_features:int, in_features:int, ggml_type:int,
+                           rows_per_warp:int, act_div:int, experts:int, warps:int) -> UOp:
+  return _quant_decode_kernel(out, raw, xq, xd, out_features=out_features, in_features=in_features, ggml_type=ggml_type,
+                              rows_per_warp=rows_per_warp, act_div=act_div, experts=experts, order=order, start=start, warps=warps)
+
+def expert_order(sel:Tensor, experts:int) -> tuple[Tensor, Tensor]:
+  """Q4.5a: the counting sort _grouped_linear reads. sel (S,) int32 = each (token, k) pair's expert, `experts` for a padding slot (sorts
+  last, in no expert's run). Returns order (S,) int32 = the pair slots sorted by (expert, slot) and start (experts+1,) int32 = where expert
+  e's run begins in order (start[experts] = the real pairs). Three small generic reduces (S x S compares, S <= 1024 at a 128 chunk)."""
+  S = cast(int, sel.shape[0])
+  idx = Tensor.arange(S, dtype=dtypes.int32)  # device-free constants, like pairwise_topk's
+  key = sel * S + idx  # unique, ordered by (expert, slot)
+  pos = (key.reshape(1, S) < key.reshape(S, 1)).sum(1, dtype=dtypes.int32).contiguous()  # slot s's place in the sorted order
+  order = (pos.reshape(1, S) == idx.reshape(S, 1)).where(idx.reshape(1, S), 0).sum(1, dtype=dtypes.int32)
+  start = (sel.reshape(1, S) < Tensor.arange(experts+1, dtype=dtypes.int32).reshape(experts+1, 1)).sum(1, dtype=dtypes.int32)
+  return order.contiguous(), start.contiguous()
+
+def nv_expert_grouped_linear(probe:Linear, experts:int, order:Tensor, start:Tensor, xq:Tensor, xd:Tensor, act_div:int) -> Tensor:
+  """Q4.5a: nv_expert_linear for a prefill chunk -- the same (S, out, C) split-K partials for every pair slot in `order` (expert_order), from
+  an expert-grouped kernel that reads each routed expert's weights once per chunk. Slots in no expert's run are left unwritten."""
+  assert probe.ggml_type in NV_QUANT_TYPES and probe.ggml_type not in IQ_GRID_SIZES, probe.ggml_type
+  weight = cast(Tensor, probe.packed_u16) if probe.ggml_type in (Q4_0, IQ4_NL, Q6_K) else probe.weight
+  S, O, I = cast(int, order.shape[0]), probe.out_features, probe.in_features
+  out = Tensor.empty(S, O, (I+1023)//1024, dtype=dtypes.float32, device=xq.device).uop
+  srcs = (out, weight.uop.buf_uop, xq.uop, xd.uop, order.uop, start.uop)
+  params = tuple(UOp.placeholder_like(src, slot=i) for i, src in enumerate(srcs))
+  kernel = _grouped_expert_kernel(*params, out_features=O, in_features=I, ggml_type=probe.ggml_type, rows_per_warp=NV_GEMV_ROWS.value,
+                                  act_div=act_div, experts=experts, warps=max(NV_EXPERT_WARPS.value, 1)).call(*srcs)
   return Tensor(out.after(kernel))
 
 def nv_q8_linear(layer:Linear, x:Tensor) -> Tensor|None:

@@ -711,6 +711,8 @@ class PLEConfig:
 NV_SMALL_T = 4
 # Q4.4c: qwen4exp's routed experts of a decode step as sel-indexed NV q8 gemvs (FFNBlock._nv_experts); 0 = the generic gather + matmul
 NV_EXPERT_GEMV = ContextVar("NV_EXPERT_GEMV", 1)
+# Q4.5a: qwen4exp's routed experts of a PREFILL chunk as expert-grouped NV q8 gemms (FFNBlock._nv_experts_prefill); 0 = the generic graph
+NV_EXPERT_PREFILL = ContextVar("NV_EXPERT_PREFILL", 1)
 NV_SHEXP_ACT = ContextVar("NV_SHEXP_ACT", 1)  # Q4.4c: the shared expert's SiLU(gate)*up + q8 as one ffn_act_q8 at NV decode steps; 0 = generic
 
 # T4.141: the same fused kernels at a PREFILL chunk's padded width (nv_prefill_tokens): every norm site (attention q/k/v, the head,
@@ -899,10 +901,12 @@ class FFNBlock:
     """Q4.4c: the routed experts of a decode step (concrete T <= NV_SMALL_T) on the card as three sel-indexed q8 gemvs (nv_quant's
     nv_expert_linear) and one ffn_act_q8 between them, instead of three generic gather + dequant + matmul kernels and the activation:
     x's q8 activations are the shared experts' (the same q8_quantize), SiLU(gate)*up's come out of ffn_act_q8. (B, T, k, D) or None
-    (the generic path: experts not prepared by ExpertWeights.prepare_nv, another device, prefill, NV_EXPERT_GEMV=0)."""
+    (the generic path: experts not prepared by ExpertWeights.prepare_nv, another device, NV_EXPERT_GEMV=0).
+    Q4.5a: a prefill chunk (symbolic or concrete T > NV_SMALL_T, batch 1) takes _nv_experts_prefill unless NV_EXPERT_PREFILL=0."""
     T, ws = x.shape[1], (self.ffn_gate_exps, self.ffn_up_exps, self.ffn_down_exps)
-    if not (NV_EXPERT_GEMV.value and isinstance(T, int) and T <= NV_SMALL_T and all(w.nv_probe is not None for w in ws)
-            and self.ffn_gate_exps.weight.device == x.device and nv_quant_supported(x.device)): return None
+    if not (all(w.nv_probe is not None for w in ws) and self.ffn_gate_exps.weight.device == x.device and nv_quant_supported(x.device)): return None
+    if not (isinstance(T, int) and T <= NV_SMALL_T): return self._nv_experts_prefill(x, sel) if NV_EXPERT_PREFILL.value and x.shape[0] == 1 else None
+    if not NV_EXPERT_GEMV.value: return None
     gp, up, dp = (cast(Linear, w.nv_probe) for w in ws)
     B, k, D = cast(int, x.shape[0]), self.config.num_experts_per_tok, cast(int, x.shape[-1])
     slots = sel.reshape(B * T * k)
@@ -910,6 +914,21 @@ class FFNBlock:
     E = self.config.num_experts
     q, scale = ffn_act_q8(nv_expert_linear(gp, E, slots, xq, xd, k), nv_expert_linear(up, E, slots, xq, xd, k), B * T * k, gp.out_features)
     return nv_expert_linear(dp, E, slots, q, scale, 1).sum(-1).reshape(B, T, k, dp.out_features)
+
+  def _nv_experts_prefill(self, x:Tensor, sel:Tensor) -> Tensor:
+    """Q4.5a: the routed experts of a prefill chunk (1, T, D), T symbolic (the jit's bound `toks`) or concrete, at the chunk's padded width
+    Tm (T's bound): the (token, k) pairs sorted by expert (expert_order: padded tokens get expert E, in no run), then the decode path's three
+    q8 gemms + ffn_act_q8 as expert-grouped kernels that read each routed expert's weights once per chunk (nv_expert_grouped_linear) --
+    the decode step's q8 numerics, so prefill and decode agree up to near-ties. Returns (1, T, k, D) fp32, like the decode branch."""
+    from tinygrad.llm.kernels.nv_quant import expert_order, nv_expert_grouped_linear
+    T, Tm, k, D, E = x.shape[1], cast(int, x.max_shape[1]), self.config.num_experts_per_tok, cast(int, x.shape[-1]), self.config.num_experts
+    gp, up, dp = (cast(Linear, w.nv_probe) for w in (self.ffn_gate_exps, self.ffn_up_exps, self.ffn_down_exps))
+    order, start = expert_order(sel.reshape(T, k).cast(dtypes.int32).pad_to(Tm, k, value=E).reshape(Tm * k), E)
+    xq, xd = q8_quantize(x.pad_to(x.max_shape), Tm, D)
+    q, scale = ffn_act_q8(nv_expert_grouped_linear(gp, E, order, start, xq, xd, k), nv_expert_grouped_linear(up, E, order, start, xq, xd, k),
+                          Tm * k, gp.out_features)
+    out = nv_expert_grouped_linear(dp, E, order, start, q, scale, 1).sum(-1).reshape(1, Tm, k, dp.out_features)
+    return out.shrink(((0, 1), (0, T), (0, k), (0, dp.out_features))) if isinstance(T, UOp) else out
 
   def _ffn_output(self, x:Tensor, attn_out:Tensor) -> Tensor:
     """x + attn_out -> ffn_norm -> _feed_forward -- the shared extraction point every __call__/_run uses (T4.123e,
