@@ -51,6 +51,10 @@ NV_EXPERT_SUBWARP = ContextVar("NV_EXPERT_SUBWARP", 1)
 # Q4.6b: expert_order as one NV kernel (one block: the slots' experts staged in shared memory, each thread counts its slots' places and its
 # experts' run starts) instead of three generic S x S reduces (~375 us per 128-token chunk and block on the card); 0 = the generic graph
 NV_EXPERT_ORDER = ContextVar("NV_EXPERT_ORDER", 1)
+# Q4.8b: the routed-expert kernels (prefill _grp, decode _exp) decode IQ4_XS / IQ4_NL nibbles with _iq4_lut8 (llama.cpp's table prmt) instead
+# of _iq4_bytes: the same int8 words, so bit-identical outputs; 0 = _iq4_bytes. Read in nv_expert_linear / nv_expert_grouped_linear (uncached)
+NV_EXPERT_IQ4_LUT = ContextVar("NV_EXPERT_IQ4_LUT", 1)
+def _iq4_lut_knob(ggml_type:int) -> int: return int(bool(NV_EXPERT_IQ4_LUT.value)) if ggml_type in (IQ4_XS, IQ4_NL) else 0
 
 def nv_quant_supported(device:str|tuple[str, ...]|None) -> bool:
   if isinstance(device, tuple): device = device[0]
@@ -84,6 +88,29 @@ def _nv_load(ptr:UOp, lanes:int|None=None) -> UOp:
   buf, coords = ptr.src[0], ptr.src[1:]
   idx = sum((coord*math.prod(buf.shape[i+1:]) for i,coord in enumerate(coords)), UOp.const(0))
   return UOp(Ops.SHRINK, src=(buf.flatten(), idx, UOp.const(lanes))).load(dtype=ptr.dtype)
+
+def _nv_prmt(x:UOp, y:UOp, selectors:UOp) -> UOp:
+  # Q4.8b: CUDA's own __byte_perm(x, y, s) convention -- output byte n = byte s_n of the 8-byte (x low, y high), s_n = nibble n of s's low
+  # 16 bits. Every caller keeps s_n <= 7 (bit 3 is prmt's sign-replicate mode), so the intrinsic and an emulator agree on every input.
+  # Ops.CUSTOM, not CUSTOMI: each result is a named variable placed where its sources are ready -- before the grouped gemm's per-expert
+  # loop for weight words -- instead of an expression inlined (and repeated) at every use inside it
+  return UOp(Ops.CUSTOM, src=(x.cast(dtypes.uint32), y.cast(dtypes.uint32), selectors.cast(dtypes.uint32)),
+             arg=("__byte_perm({}, {}, {})", dtypes.uint32))
+
+_KV = tuple(v & 0xff for v in (-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113))  # ggml kvalues_iq4nl, as bytes
+_KV_WORDS = tuple(sum(_KV[4*w + i] << (8*i) for i in range(4)) for w in range(4))
+
+def _iq4_lut8(q4:UOp) -> tuple[UOp, UOp]:
+  """Q4.8b (NV_EXPERT_IQ4_LUT): the kvalues_iq4nl values of a packed IQ4 word's 8 nibbles as two dp4a words -- (low nibbles of bytes 0-3,
+  high nibbles of bytes 0-3) = what _iq4_bytes(q4, 0) and _iq4_bytes(q4, 4) return, bit for bit. llama.cpp's get_int_from_table_16: the
+  nibbles index the table directly (two 8-byte halves by the low 3 bits, the 4th bit picks the half), 8 prmt + 5 logic ops per 8 weights
+  instead of _iq4_bytes's per-byte -> per-nibble selector repacks (~27 ops per 4 weights; the grouped IQ4_XS prefill gemm was bound on
+  them). The selectors are masked to 3 bits, so prmt's sign mode never fires."""
+  q4 = q4.cast(dtypes.uint32)
+  lo3, half = q4 & 0x77777777, ((q4 >> 1) & 0x44444444) | 0x32103210  # nibble n: q & 7, and n%4 + 4*(bit 3 of q) = the half to take
+  kv = [UOp.const(w, dtypes.uint32) for w in _KV_WORDS]
+  tmp = [_nv_prmt(_nv_prmt(kv[0], kv[1], lo3 >> sh), _nv_prmt(kv[2], kv[3], lo3 >> sh), half >> sh) for sh in (0, 16)]
+  return _nv_prmt(tmp[0], tmp[1], UOp.const(0x6420, dtypes.uint32)), _nv_prmt(tmp[0], tmp[1], UOp.const(0x7531, dtypes.uint32))
 
 def _iq4_bytes(packed:UOp, shift:int) -> UOp:
   # verbatim amd.py's _iq4_bytes with _nv_byte_perm in place of _amd_byte_perm (T4.98c)
@@ -593,7 +620,7 @@ def add_rmsnorm_q8(residual:Tensor, weight:Tensor, eps:float, partials:Tensor|No
 
 @functools.cache
 def _ffn_act_q8_kernel(q:UOp, scale:UOp, gate:UOp, up:UOp, sums:UOp|None=None, *, tokens:int, hidden_dim:int, C:int, warps:int=0,
-                       kfirst:bool=False) -> UOp:
+                       kfirst:bool=False, merged:bool=False) -> UOp:
   """act = silu(sum_c gate[c]) * sum_c up[c], per element, then _q8_quantize_kernel's exact pack -- gate/up are
   nv_q8_linear's un-summed split-K partials (tokens, hidden_dim, C), summed in index order (matching the generic
   reduce this replaces); SiLU as Tensor.silu lowers it (x * sigmoid(x), tinygrad/mixin/elementwise.py).
@@ -601,16 +628,19 @@ def _ffn_act_q8_kernel(q:UOp, scale:UOp, gate:UOp, up:UOp, sums:UOp|None=None, *
   69632 one-warp blocks at 128 tokens, T4.128 step 6's latency trap), gate/up in the IMMA gemm's (C, tokens, hidden_dim) layout when
   kfirst, and the group sums (q8_quantize's sums=True) for a Q4_1/Q5_K ffn_down. The same formulas: q/scale/sums bit-identical to
   q8_quantize of the materialized activation.
+  Q4.8b merged (prefill, kfirst): gate and up are one (C, tokens, 2*hidden_dim) gemm output -- gate the first hidden_dim columns, up the
+  rest (FFNBlock's merged shared-expert gemm); the caller passes that buffer as both.
   T4.146: the decode step too (NV_ACT_DECODE_WARPS): the one-warp-per-group kernel below issued its whole quantize per group for 8
   useful lanes and loaded each element twice (once for the max, again -- 10 more partial loads per value -- by the 4 packing lanes),
   7.0 us per launch on the card (10-31 profile); the lane-word layout loads each lane's 4 values once (20 consecutive floats of gate and
   of up) and reduces the max over 8 lanes in 3 shuffles: 136 warps per token instead of 544 one-warp blocks."""
   groups = hidden_dim // Q8_GROUP_SIZE
   if warps:
-    g4, u4 = ((p.reshape(C, tokens, groups, 32) if kfirst else p.reshape(tokens, groups, 32, C)) for p in (gate, up))
+    assert kfirst or not merged, "the merged gate|up layout is the IMMA gemm's"
+    g4, u4 = ((p.reshape(C, tokens, groups * (2 if merged else 1), 32) if kfirst else p.reshape(tokens, groups, 32, C)) for p in (gate, up))
     def total(p:UOp, tok:UOp, grp:UOp, e:UOp) -> UOp:
       return sum(((p[c, tok, grp, e] if kfirst else p[tok, grp, e, c]).float() for c in range(C)), UOp.const(0, dtypes.float32))
-    def act(tok:UOp, grp:UOp, e:UOp) -> UOp: return total(g4, tok, grp, e).silu() * total(u4, tok, grp, e)
+    def act(tok:UOp, grp:UOp, e:UOp) -> UOp: return total(g4, tok, grp, e).silu() * total(u4, tok, grp + groups if merged else grp, e)
     return _q8_lane_words(q, scale, sums, tokens, groups, warps, act).sink(arg=KernelInfo(name="ffn_act_q8_nv", opts_to_apply=()))
   assert sums is None and not kfirst, "the decode layout has no sums/IMMA-layout variant"
   token_group, lane = UOp.range(tokens*groups, 0), UOp.range(32, 1, axis_type=AxisType.LOCAL)
@@ -627,13 +657,18 @@ def _ffn_act_q8_kernel(q:UOp, scale:UOp, gate:UOp, up:UOp, sums:UOp|None=None, *
             scale[token, group.valid(lane.eq(0))].store(group_scale))
   return UOp.group(*stores).end(token_group, lane).sink(arg=KernelInfo(name="ffn_act_q8_nv", opts_to_apply=()))
 
-def ffn_act_q8(gate_partials:Tensor, up_partials:Tensor, tokens:int, hidden_dim:int, sums:bool=False) -> tuple[Tensor, ...]:
+def ffn_act_q8(gate_partials:Tensor, up_partials:Tensor, tokens:int, hidden_dim:int, sums:bool=False, merged:bool=False) -> tuple[Tensor, ...]:
   """Thin wrapper (T4.127a) around _ffn_act_q8_kernel -- see FFNBlock._feed_forward's NV decode branch (model.py).
   Returns (q, scale) in the same (tokens, groups, 8) uint32 / (tokens, groups) float32 shape q8_quantize/
   add_rmsnorm_q8 produce, ready for register_fused_q8. T4.141: tokens > 4 = a prefill chunk at its padded width (_feed_forward's
-  prefill branch): gate/up partials may be in the IMMA gemm's (C, tokens, hidden_dim) layout, and sums=True returns (q, scale, sums)."""
-  kfirst = gate_partials.shape[1:] == (tokens, hidden_dim)  # T4.141: the two partials layouts, told apart as in add_rmsnorm_q8
-  assert kfirst != (gate_partials.shape[:2] == (tokens, hidden_dim)) and gate_partials.shape == up_partials.shape, f"{gate_partials.shape=}"
+  prefill branch): gate/up partials may be in the IMMA gemm's (C, tokens, hidden_dim) layout, and sums=True returns (q, scale, sums).
+  Q4.8b merged: one (C, tokens, 2*hidden_dim) IMMA output holding gate then up, passed as both arguments."""
+  if merged:
+    kfirst = gate_partials.shape[1:] == (tokens, 2*hidden_dim)
+    assert kfirst and gate_partials is up_partials, f"{gate_partials.shape=}"
+  else:
+    kfirst = gate_partials.shape[1:] == (tokens, hidden_dim)  # T4.141: the two partials layouts, told apart as in add_rmsnorm_q8
+    assert kfirst != (gate_partials.shape[:2] == (tokens, hidden_dim)) and gate_partials.shape == up_partials.shape, f"{gate_partials.shape=}"
   C = cast(int, gate_partials.shape[0 if kfirst else -1])
   groups = hidden_dim // Q8_GROUP_SIZE
   dev = gate_partials.device
@@ -642,14 +677,20 @@ def ffn_act_q8(gate_partials:Tensor, up_partials:Tensor, tokens:int, hidden_dim:
   extra = [Tensor.empty(tokens, groups, dtype=dtypes.float32, device=dev)] if sums else []
   # T4.141: NV_Q8_WARPS read here (uncached), as q8_quantize does; warps 0 = the decode kernel. T4.146: NV_ACT_DECODE_WARPS at decode width
   warps = max(NV_Q8_WARPS.value, 1) if tokens > 4 else max(NV_ACT_DECODE_WARPS.value, 0)
-  fxn = functools.partial(_ffn_act_q8_kernel, tokens=tokens, hidden_dim=hidden_dim, C=C, warps=warps, kfirst=kfirst)
+  fxn = functools.partial(_ffn_act_q8_kernel, tokens=tokens, hidden_dim=hidden_dim, C=C, warps=warps, kfirst=kfirst,
+                          **({"merged": True} if merged else {}))
   outs = Tensor.custom_kernel(q, scale, gate_partials, up_partials, *extra, fxn=fxn)
   return tuple(outs[:2] + outs[4:])
 
-def _make_group_dot(raw:UOp, grid:UOp|None, ggml_type:int, in_features:int) -> Callable[..., UOp]:
+def _make_group_dot(raw:UOp, grid:UOp|None, ggml_type:int, in_features:int, iq4_lut:int=0) -> Callable[..., UOp]:
   """Q4.8a: _quant_decode_kernel's per-format group_dot(token, output row, group, xwords, xs) -> fp32, moved out unchanged so the qwen4exp
-  fused mixer kernel (nv_hc._hc_up_mix_kernel) dots the same rows with the same ops"""
+  fused mixer kernel (nv_hc._hc_up_mix_kernel) dots the same rows with the same ops.
+  Q4.8b iq4_lut: IQ4_XS / IQ4_NL words through _iq4_lut8 (the same int8 words, so the same bits; 0 = _iq4_bytes)"""
   group_count = in_features // Q8_GROUP_SIZE
+  def iq4_words(packed:list[UOp]) -> list[UOp]:  # the 8 dp4a words of a 32-group from its 4 packed words: low nibbles, then high
+    if not iq4_lut: return [_iq4_bytes(packed[w % 4], 4*(w//4)) for w in range(8)]
+    pairs = [_iq4_lut8(p) for p in packed]
+    return [lo for lo, _ in pairs] + [hi for _, hi in pairs]
   def group_dot(token:UOp, output:UOp, group:UOp, xwords:UOp, xs:UOp) -> UOp:
     # T4.125d: xwords (the activation words) and xs (its scale) are hoisted into _decode_linear and passed in --
     # loaded once per lane, shared across the R rows one warp now produces, instead of reloaded here per row.
@@ -672,8 +713,8 @@ def _make_group_dot(raw:UOp, grid:UOp|None, ggml_type:int, in_features:int) -> C
         # _iq4_bytes (IQ4_XS's LUT trick below) turns a raw packed byte-word straight into a dp4a-ready word of
         # signed LUT values, so no separate nibble-unpack step is needed here (T4.98i)
         dot = UOp.const(0, dtypes.int32)
-        for word_idx in range(8):
-          dot = _nv_dp4a(_iq4_bytes(words[word_idx % 4], 4*(word_idx//4)), xwords[word_idx], dot)
+        for word_idx, word in enumerate(iq4_words(words)):
+          dot = _nv_dp4a(word, xwords[word_idx], dot)
         return dot.float() * xs * d
       # Q4_0 (gguf.py ggml_type==2, value = d*(q-8)): q_to_uint8(.,4)'s order is elements 0-15 = low nibbles of
       # qs[0:16], elements 16-31 = high nibbles of the SAME qs[0:16] -- the -8 offset folds into a dp4a-of-ones
@@ -726,9 +767,8 @@ def _make_group_dot(raw:UOp, grid:UOp|None, ggml_type:int, in_features:int) -> C
     if ggml_type == IQ4_XS:
       base = (output * in_features//GGML_BLOCK_SIZE + block) * IQ4_WORDS
       dot = UOp.const(0, dtypes.int32)
-      for word_idx in range(8):
-        packed = _nv_load(raw[base + 2 + subgroup*4 + word_idx%4])
-        dot = _nv_dp4a(_iq4_bytes(packed, 4*(word_idx//4)), xwords[word_idx], dot)
+      for word_idx, word in enumerate(iq4_words([_nv_load(raw[base + 2 + subgroup*4 + w]) for w in range(4)])):
+        dot = _nv_dp4a(word, xwords[word_idx], dot)
       d, scale = _iq4_scales(raw, base, subgroup)
       return dot.float() * xs * d * scale
     if ggml_type == Q3_K:
@@ -842,10 +882,10 @@ def _make_group_dot(raw:UOp, grid:UOp|None, ggml_type:int, in_features:int) -> C
 @functools.cache
 def _quant_decode_kernel(out:UOp, raw:UOp, xq:UOp, xd:UOp, grid:UOp|None=None, *, out_features:int, in_features:int, ggml_type:int,
                           rows_per_warp:int=1, sel:UOp|None=None, act_div:int=1, experts:int=0, order:UOp|None=None, start:UOp|None=None,
-                          warps:int=1, subwarp:int=0) -> UOp:
+                          warps:int=1, subwarp:int=0, iq4_lut:int=0) -> UOp:
   # grid: the IQ3 codebook (nv.py iq_grid) as a 5th kernel input for IQ3_XXS/IQ3_S (T4.98k), None for every other format
   group_count = in_features // Q8_GROUP_SIZE
-  group_dot = _make_group_dot(raw, grid, ggml_type, in_features)
+  group_dot = _make_group_dot(raw, grid, ggml_type, in_features, iq4_lut)
   names = {Q4_K: "linear_q4_k_nv", Q5_K: "linear_q5_k_nv", IQ4_XS: "linear_iq4_xs_nv", Q6_K: "linear_q6_nv",
            Q8_0: "linear_q8_0_nv", Q4_0: "linear_q4_0_nv", Q4_1: "linear_q4_1_nv", IQ4_NL: "linear_iq4_nl_nv",
            Q3_K: "linear_q3_k_nv", IQ3_XXS: "linear_iq3_xxs_nv", IQ3_S: "linear_iq3_s_nv"}
@@ -858,9 +898,9 @@ def _quant_decode_kernel(out:UOp, raw:UOp, xq:UOp, xd:UOp, grid:UOp|None=None, *
                         act_div=act_div, experts=experts)
 
 def _expert_decode_kernel(out:UOp, raw:UOp, xq:UOp, xd:UOp, sel:UOp, *, out_features:int, in_features:int, ggml_type:int, rows_per_warp:int,
-                          act_div:int, experts:int) -> UOp:
+                          act_div:int, experts:int, iq4_lut:int=0) -> UOp:
   return _quant_decode_kernel(out, raw, xq, xd, out_features=out_features, in_features=in_features, ggml_type=ggml_type,
-                              rows_per_warp=rows_per_warp, sel=sel, act_div=act_div, experts=experts)
+                              rows_per_warp=rows_per_warp, sel=sel, act_div=act_div, experts=experts, iq4_lut=iq4_lut)
 
 def nv_expert_linear(probe:Linear, experts:int, sel:Tensor, xq:Tensor, xd:Tensor, act_div:int) -> Tensor:
   """Q4.4c: the MoE expert gemv -- slot s = sel[s] of a (E, out, in) ggml expert tensor (probe: a Linear whose set_quantized ran on it, so
@@ -875,14 +915,14 @@ def nv_expert_linear(probe:Linear, experts:int, sel:Tensor, xq:Tensor, xd:Tensor
   srcs = (out, weight.uop.buf_uop, xq.uop, xd.uop, sel.uop)
   params = tuple(UOp.placeholder_like(src, slot=i) for i, src in enumerate(srcs))
   kernel = _expert_decode_kernel(*params, out_features=O, in_features=I, ggml_type=probe.ggml_type, rows_per_warp=NV_GEMV_ROWS.value,
-                                 act_div=act_div, experts=experts).call(*srcs)
+                                 act_div=act_div, experts=experts, iq4_lut=_iq4_lut_knob(probe.ggml_type)).call(*srcs)
   return Tensor(out.after(kernel))
 
 def _grouped_expert_kernel(out:UOp, raw:UOp, xq:UOp, xd:UOp, order:UOp, start:UOp, *, out_features:int, in_features:int, ggml_type:int,
-                           rows_per_warp:int, act_div:int, experts:int, warps:int, subwarp:int=0) -> UOp:
+                           rows_per_warp:int, act_div:int, experts:int, warps:int, subwarp:int=0, iq4_lut:int=0) -> UOp:
   return _quant_decode_kernel(out, raw, xq, xd, out_features=out_features, in_features=in_features, ggml_type=ggml_type,
                               rows_per_warp=rows_per_warp, act_div=act_div, experts=experts, order=order, start=start, warps=warps,
-                              subwarp=subwarp)
+                              subwarp=subwarp, iq4_lut=iq4_lut)
 
 def expert_order(sel:Tensor, experts:int) -> tuple[Tensor, Tensor]:
   """Q4.5a: the counting sort _grouped_linear reads. sel (S,) int32 = each (token, k) pair's expert, `experts` for a padding slot (sorts
@@ -944,7 +984,7 @@ def nv_expert_grouped_linear(probe:Linear, experts:int, order:Tensor, start:Tens
   params = tuple(UOp.placeholder_like(src, slot=i) for i, src in enumerate(srcs))
   kernel = _grouped_expert_kernel(*params, out_features=O, in_features=I, ggml_type=probe.ggml_type, rows_per_warp=NV_GEMV_ROWS.value,
                                   act_div=act_div, experts=experts, warps=max(NV_EXPERT_WARPS.value, 1),
-                                  subwarp=int(bool(NV_EXPERT_SUBWARP.value))).call(*srcs)
+                                  subwarp=int(bool(NV_EXPERT_SUBWARP.value)), iq4_lut=_iq4_lut_knob(probe.ggml_type)).call(*srcs)
   return Tensor(out.after(kernel))
 
 def nv_q8_linear(layer:Linear, x:Tensor) -> Tensor|None:
