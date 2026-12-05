@@ -682,7 +682,7 @@ def _wmma_kernel(out:UOp, raw:UOp, x:UOp, grid:UOp|None=None, *, out_features:in
   # this functools.cache key -- never read the ContextVar in here, a cache hit would then serve a stale tile for a later call
   # with a different knob value, and no local default here means a caller can never silently mis-tile a different `tokens`.
   dequant4, _, name = WMMA_FORMATS[ggml_type] if ggml_type != F16_DENSE else (_f16_dense4, Q8_GROUP_SIZE, "linear_f16_wmma_nv")
-  if ggml_type in IQ_GRID_SIZES: dequant4 = functools.partial(dequant4, grid=grid)
+  if ggml_type in IQ_GRID_SIZES: dequant4 = functools.partial(dequant4, grid=grid)  # type: ignore[call-arg]
   # output_tiles (Q4.5b): 8-output n-tiles per warp, 0 = _output_tiles_for's rule (every pre-Q4.5b caller)
   layout = _wmma_layout_nv(out, out_features, token_tile, output_tiles or _output_tiles_for(out_features))
   return _quant_linear_wmma_nv(out, raw, x, out_features, in_features, layout, dequant4, name)
@@ -768,7 +768,7 @@ def nv_wmma_linear(layer:Linear, x:Tensor, token_tile:int=0, output_tiles:int=0)
     return result if layer.bias is None else result + layer.bias
   raw = (layer.packed_bytes if layer.packed_bytes is not None else layer.weight).uop.buf_uop  # always the byte view, see _byte
   grids = (iq_grid(layer.ggml_type, cast(str, x.device)).uop,) if layer.ggml_type in IQ_GRID_SIZES else ()  # T4.98k: IQ3 codebook input
-  result = _wmma_call(raw, x, cast(int, tokens), out_features, in_features, layer.ggml_type, grids, token_tile, output_tiles)
+  result = _wmma_call(raw, x, cast(int, tokens), out_features, in_features, cast(int, layer.ggml_type), grids, token_tile, output_tiles)
   return result if layer.bias is None else result + layer.bias
 
 def _wmma_call(raw:UOp, x:Tensor, tokens:int, out_features:int, in_features:int, ggml_type:int, grids:tuple[UOp, ...], token_tile:int,
@@ -796,4 +796,4 @@ def nv_wmma_f16(weight:Tensor|None, x:Tensor) -> Tensor|None:
   numel = x.numel()
   tokens = x.max_shape[-2] if not isinstance(numel, int) else numel // in_features
   if out_features % WMMA_N or in_features % Q8_GROUP_SIZE or tokens <= 4 or tokens % WMMA_M: return None
-  return _wmma_call(weight.uop.buf_uop, x, cast(int, tokens), out_features, in_features, F16_DENSE, (), 0, 0)
+  return _wmma_call(weight.uop.buf_uop, x, tokens, out_features, in_features, F16_DENSE, (), 0, 0)

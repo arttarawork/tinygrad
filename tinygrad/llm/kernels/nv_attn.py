@@ -920,12 +920,12 @@ def _prefill_gqa_kernel(out:UOp, stats:UOp, q:UOp, cache_kv:UOp, *extra:UOp, val
   scores, oks = [], []
   if pm is not None:
     assert (32 * pool) % KT == 0
-    words = [pm[rows[r], key0 // (32 * pool)].load() for r in range(2)]
+    pm_words = [pm[rows[r], key0 // (32 * pool)].load() for r in range(2)]
   for j in range(NT):
     for i in range(4):
       key, row = key0 + j * WMMA_N + 2 * t + (i % 2), rows[i // 2]
       ok = (key < valid_kv_len) & (key <= q_start + row)
-      if pm is not None: ok = ok & pool_bit(pm, row, key, pool, words[i // 2])
+      if pm is not None: ok = ok & pool_bit(pm, row, key, pool, pm_words[i // 2])
       oks.append(ok)
       # T4.148: int8 S + (0 | SENTINEL), not a select: as ok.where(S, ...) nvcc sank each score's 8-block epilogue under a branch on
       # its mask, which kept all 32 mma results live across the branches (spills). The same values: S + SENTINEL rounds to SENTINEL

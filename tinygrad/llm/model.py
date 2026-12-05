@@ -922,7 +922,7 @@ class FFNBlock:
     q8 gemms + ffn_act_q8 as expert-grouped kernels that read each routed expert's weights once per chunk (nv_expert_grouped_linear) --
     the decode step's q8 numerics, so prefill and decode agree up to near-ties. Returns (1, T, k, D) fp32, like the decode branch."""
     from tinygrad.llm.kernels.nv_quant import expert_order, nv_expert_grouped_linear
-    T, Tm, k, D, E = x.shape[1], cast(int, x.max_shape[1]), self.config.num_experts_per_tok, cast(int, x.shape[-1]), self.config.num_experts
+    T, Tm, k, D, E = x.shape[1], x.max_shape[1], self.config.num_experts_per_tok, cast(int, x.shape[-1]), self.config.num_experts
     gp, up, dp = (cast(Linear, w.nv_probe) for w in (self.ffn_gate_exps, self.ffn_up_exps, self.ffn_down_exps))
     order, start = expert_order(sel.reshape(T, k).cast(dtypes.int32).pad_to(Tm, k, value=E).reshape(Tm * k), E)
     xq, xd = q8_quantize(x.pad_to(x.max_shape), Tm, D)
