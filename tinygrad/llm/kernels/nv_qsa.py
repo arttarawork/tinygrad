@@ -247,3 +247,149 @@ def qsa_bitmap(q:Tensor, k_pool:Tensor, start_pos:int|UOp, pool:int, n_top:int, 
   words = Tensor.custom_kernel(Tensor.empty(Tm, n_keys // (32 * pool), dtype=dtypes.uint32, device=dev), bits, *binds,
                                fxn=functools.partial(_qsa_bitmap_kernel, start_pos=sp, pool=pool, n_top=n_top, rows=rows, end=end))[0]
   return words[:T] if isinstance(T, UOp) else words
+# ******** Q4.6a: attention over the gathered rows of a decode / VERIFY step ********
+# The generic gather form (model.py HCTransformerBlock._sparse_attention) ran 8 kernels per attention layer (k/v scale gathers, k/v
+# gather + dequant, scores, max, sum, weighted V with the gate) and a q8_quantize for attn_output: ~0.4 ms per layer on the card
+# (round 5 profile). qsa_attn_nv reads the selected cache rows in place (cells/valid from qsa_pick_nv) as split-KV partials in
+# attn_finish_nv's layout, so the merge, the output gate and attn_output's q8 are attn_finish_nv's one launch (model.py registers the
+# merge as the dense decode path does): 2 launches per layer.
+NV_QSA_ATTN = ContextVar("NV_QSA_ATTN", 1)   # 0 = the generic gathered attention (A/B); read in model.py
+NV_QSA_ATTN_KEYS = ContextVar("NV_QSA_ATTN_KEYS", 64)  # gathered rows per warp (one partial slot each); card knob, a multiple of 4
+ATTN_WARPS, ATTN_GROUP = 4, 4  # warps per block (each its own slot), rows per loop step (one softmax rescale per step)
+
+@functools.cache
+def _qsa_attn_kernel(out:UOp, stats:UOp, q:UOp, cache_kv:UOp, scale:UOp, cells:UOp, valid:UOp, *, keys:int) -> UOp:
+  """out (B, H*T, slots, D) / stats (B, H*T, slots, 2) fp32 = per (kv head, token, slot) one warp's flash partial (acc, max, sum) over
+  gathered rows slot*keys .. slot*keys+keys-1 of cells[t] (the rows valid[t] marks; rows past S or unmarked weigh 0) for the G query heads
+  of that kv head, rows head*T + t (nv_attn._decode_mma_kernel's layout, what attn_finish_nv merges). nv_attn._decode_partial_kernel's
+  arithmetic (q / sqrt(D), exp2 with log2 e, one rescale per ATTN_GROUP rows) with a finite "no row yet" max (a slot of only invalid
+  rows keeps max SENTINEL, sum 0, acc 0 -- weight exactly 0 in the merge). q (B, H, T, D) fp32; the cache as stored (nv_attn.kv_value).
+  Lane = the AxisType.WARP range (threadIdx.x, unsplit: the shuffles pair hardware lanes), warps the LOCAL range."""
+  from tinygrad.llm.kernels.nv_attn import kv_value, LOG2E, SENTINEL, _reg as _freg
+  from tinygrad.llm.kernels.nv import warp_reduce
+  _, B, H_KV, N, _ = cast(tuple[int, int, int, int, int], cache_kv.shape)
+  _, H, T, D = cast(tuple[int, int, int, int], q.shape)
+  S, slots = cast(int, cells.shape[1]), cast(int, out.shape[2])
+  G, PER = H // H_KV, D // WARP_SIZE
+  assert keys % ATTN_GROUP == 0 and slots % ATTN_WARPS == 0 and slots * keys >= S and PER * WARP_SIZE == D
+  bht, blk = UOp.range(B * H_KV * T, 0, AxisType.GLOBAL), UOp.range(slots // ATTN_WARPS, 1, AxisType.GLOBAL)
+  warp, lane = UOp.range(ATTN_WARPS, 2, AxisType.LOCAL), UOp.range(WARP_SIZE, -1, AxisType.WARP)
+  b, kv_head, t = bht // (H_KV * T), (bht // T) % H_KV, bht % T
+  slot = blk * ATTN_WARPS + warp
+  dims = tuple(lane * PER + j for j in range(PER))
+  q_heads = tuple(kv_head * G + g for g in range(G))
+  qs = tuple(tuple(q[b, qh, t, d].load().float() * (1 / math.sqrt(D)) for d in dims) for qh in q_heads)
+  acc, row_max, row_sum = _freg((G, PER), 0, 0, blk, warp), _freg((G,), 1, SENTINEL, blk, warp), _freg((G,), 2, 0, blk, warp)
+  step = UOp.range(keys // ATTN_GROUP, 100, AxisType.REDUCE)
+  ss = tuple(slot * keys + step * ATTN_GROUP + i for i in range(ATTN_GROUP))
+  # no gated loads: a slot past S reads slot S-1, an unmarked row (qsa_pick_nv: row 0) is read and weighs exactly 0 (the cache is finite)
+  oks = tuple((s < S) & valid[t, s.minimum(S - 1)].load() for s in ss)
+  rows = tuple(cells[t, s.minimum(S - 1)].load().maximum(0).minimum(N - 1) for s in ss)  # clamped: a provable bound
+  kvals, vvals = (tuple(tuple(kv_value(cache_kv, scale, kv, b, kv_head, r, d) for d in dims) for r in rows) for kv in range(2))
+  updates:list[UOp] = []
+  for g in range(G):
+    scores = tuple(warp_reduce(sum((qv * k for qv, k in zip(qs[g], kk)), UOp.const(0, dtypes.float)), full_wave=True) for kk in kvals)
+    prev_acc, prev_max, prev_sum = acc.after(step)[g], row_max.after(step)[g], row_sum.after(step)[g]
+    new_max = functools.reduce(lambda a, vs: a.maximum(vs[0].where(vs[1], UOp.const(-math.inf, dtypes.float))), zip(oks, scores), prev_max)
+    alpha = ((prev_max - new_max) * LOG2E).exp2()
+    betas = tuple(ok.where(((sc - new_max) * LOG2E).exp2(), UOp.const(0, dtypes.float)) for ok, sc in zip(oks, scores))
+    updates += [acc[g].store(prev_acc * alpha + sum((UOp.stack(*v) * be for v, be in zip(vvals, betas)), acc[g].const_like(0))),
+                row_sum[g].store(prev_sum * alpha + sum(betas, UOp.const(0, dtypes.float))), row_max[g].store(new_max)]
+  update = UOp.group(*updates).end(step)
+  acc, row_max, row_sum = acc.after(update), row_max.after(update), row_sum.after(update)
+  # stats: every lane stores the same bits (the butterfly ends equal in all lanes), so no lane gate (it would be dropped, see qsa_pick_nv)
+  stores = [out[b, qh * T + t, slot, d].store(acc[g, j]) for g, qh in enumerate(q_heads) for j, d in enumerate(dims)] + \
+    [stats[b, qh * T + t, slot, i].store(x[g]) for g, qh in enumerate(q_heads) for i, x in enumerate((row_max, row_sum))]
+  return UOp.group(*stores).end(lane, warp, blk, bht).sink(arg=KernelInfo(name="qsa_attn_nv", opts_to_apply=()))
+
+def qsa_attn_partials(q:Tensor, cache_kv:Tensor, cache_kv_scale:Tensor, cells:Tensor, valid:Tensor) -> tuple[Tensor, Tensor, int]:
+  """q (B, H, T, D) fp32, the cache after this step's store, cells/valid (T, S) from qsa_select -> (partial, stats, valid_len): the
+  partials and the valid length nv_attn._merge_partials / attn_finish_nv read (every slot live)"""
+  from tinygrad.llm.kernels.nv_attn import BLOCK_N
+  B, H, _, D = cast(tuple[int, int, int, int], q.shape)
+  T, S = cast(tuple[int, int], cells.shape)
+  keys = max(NV_QSA_ATTN_KEYS.value // ATTN_GROUP, 1) * ATTN_GROUP
+  slots = -(-S // (keys * ATTN_WARPS)) * ATTN_WARPS
+  partial = Tensor.empty(B, H * T, slots, D, dtype=dtypes.float32, device=q.device)
+  stats = Tensor.empty(B, H * T, slots, 2, dtype=dtypes.float32, device=q.device)
+  partial, stats = Tensor.custom_kernel(partial, stats, q, cache_kv, cache_kv_scale, cells, valid,
+                                        fxn=functools.partial(_qsa_attn_kernel, keys=keys))[:2]
+  return partial, stats, slots * BLOCK_N
+
+# ******** Q4.6a: the indexer's decode-step glue as one kernel ********
+# qsa.py's _write_and_query ran 5 generic launches per attention layer after the two projections (q norm sums, the pool window mean, q
+# norm + rope, k norm sums, k norm + rope + the k_pool store). qsa_prep_nv is all of it: one block per token, one warp per indexer head.
+# NV_QSA_PROJ: the two BF16 projections (generic fp32 reduces, ~57 us each on the card) become ONE fp16 gemv over the concatenated
+# [q_proj; k_proj] fp16 weight, reading the fp16 copy of x the attention mixer kernel already wrote (nv_hc fp16_copy) -- prefill's
+# precision (nv_wmma_f16 on the same fp16 weights) -- and qsa_prep_nv stores the raw keys itself.
+NV_QSA_PREP = ContextVar("NV_QSA_PREP", 1)  # 0 = the generic graph (A/B); read in qsa.py's _write_and_query
+NV_QSA_PROJ = ContextVar("NV_QSA_PROJ", 1)  # 0 = the BF16 projections as generic reduces (A/B); read in qsa.py and model.py
+
+def qsa_prep_ok(head_dim:int, rope_half:int) -> bool:
+  """lane l owns dims l, l+32, ...: a rope pair (i, i+rope_half) sits in one lane when rope_half is whole lane strides"""
+  return head_dim % WARP_SIZE == 0 and 0 < rope_half and rope_half % WARP_SIZE == 0 and 2 * rope_half <= head_dim
+
+@functools.cache
+def _qsa_prep_kernel(q_out:UOp, k_pool:UOp, k_raw:UOp, proj:UOp, q_norm:UOp, k_norm:UOp, inv_freq:UOp, *bound:UOp, start_pos:int|UOp,
+                     rope_delta:int|UOp, pool:int, eps_q:float, eps_k:float, store_k:bool) -> UOp:
+  """q_out (T, H, Dk) fp32 = rope(rmsnorm(q) * q_norm) at position start_pos+t+rope_delta; k_pool row start_pos+t <-
+  rope(rmsnorm(mean(k_raw rows start_pos+t .. +pool-1)) * k_norm) at position start_pos+t-(pool-1)+rope_delta: qsa.py's _write_and_query
+  after the k_raw store, op for op (nn.RMSNorm's x * (mean(x^2) + eps).rsqrt() * weight, _rope's float(pos) * inv_freq, x1*cos - x2*sin /
+  x2*cos + x1*sin; the window mean summed in row order from 0) except the RMS sum of squares (lane partials + butterfly).
+  proj (T, H*Dk) = q_proj's output; store_k: proj (T, H*Dk + Dk) = [q | k] and this kernel stores the run's raw keys (k_raw row
+  start_pos+pool-1+t), its window reading this run's rows from proj (another block writes them) and the older rows from k_raw.
+  Block = token, warp = head; every warp also computes the token's pooled key and raw key, whose stores do not depend on the warp (issued
+  from warp 0 by the lowering, attn_prep_nv's idiom). Lane = the AxisType.WARP range (unsplit: the butterfly pairs hardware lanes)."""
+  from tinygrad.llm.kernels.nv_attn_prep import _butterfly
+  T, H, Dk = cast(tuple[int, int, int], q_out.shape)
+  rows, raw_rows, R, PER = cast(int, k_pool.shape[0]), cast(int, k_raw.shape[0]), cast(int, inv_freq.shape[0]), Dk // WARP_SIZE
+  t = UOp.range(T, 0, AxisType.GLOBAL)
+  warp, lane = UOp.range(H, 1, AxisType.LOCAL), UOp.range(WARP_SIZE, -1, AxisType.WARP)
+  dims = [lane + WARP_SIZE * j for j in range(PER)]
+  def rms_norm(xs:list[UOp], weight:UOp, eps:float) -> list[UOp]:
+    ss = _butterfly(sum((x * x for x in xs), UOp.const(0, dtypes.float32)), lane, (16, 8, 4, 2, 1))
+    inv = ((ss * (1 / Dk)) + eps).sqrt().reciprocal()
+    return [x * inv * weight[d].load() for x, d in zip(xs, dims)]
+  def rope(xs:list[UOp], p:UOp) -> list[UOp]:
+    pf, out = p.cast(dtypes.int32).cast(dtypes.float32), list(xs)
+    for j in range(R // WARP_SIZE):  # x1 = dims j < R/32 strides, x2 = their partners R/32 strides on, the rest pass through
+      ang = pf * inv_freq[lane + WARP_SIZE * j].load()
+      cos, sin, jj = ang.cos(), ang.sin(), j + R // WARP_SIZE
+      out[j], out[jj] = xs[j] * cos - xs[jj] * sin, xs[jj] * cos + xs[j] * sin
+    return out
+  q = rope(rms_norm([proj[t, warp * Dk + d].load().float() for d in dims], q_norm, eps_q), start_pos + t + rope_delta)
+  base = start_pos + t
+  def raw(k:int, d:UOp) -> UOp:  # window row start_pos+t+k = run token t+k-(pool-1)'s raw key when that is >= 0
+    old = k_raw[(base + k).minimum(raw_rows - 1), d].load().float()
+    if not store_k: return old
+    tp = t + (k - (pool - 1))
+    return (tp >= 0).where(proj[tp.maximum(0).minimum(T - 1), H * Dk + d].load().float(), old)
+  win = [sum((raw(k, d) for k in range(pool)), UOp.const(0, dtypes.float32)) * (1 / pool) for d in dims]
+  k = rope(rms_norm(win, k_norm, eps_k), base - (pool - 1) + rope_delta)
+  stores = [q_out[t, warp, d].store(x) for x, d in zip(q, dims)] + \
+    [k_pool[base.minimum(rows - 1), d].store(x.cast(k_pool.dtype)) for x, d in zip(k, dims)]
+  if store_k:
+    stores += [k_raw[(base + pool - 1).minimum(raw_rows - 1), d].store(proj[t, H * Dk + d].load().cast(k_raw.dtype)) for d in dims]
+  return UOp.group(*stores).end(lane, warp, t).sink(arg=KernelInfo(name="qsa_prep_nv", opts_to_apply=()))
+
+def qsa_prep(proj:Tensor, k_raw:Tensor, k_pool:Tensor, q_norm:Tensor, k_norm:Tensor, inv_freq:Tensor, start_pos:int|UOp, rope_delta:int|UOp,
+             n_heads:int, pool:int, eps:tuple[float, float], store_k:bool=False) -> tuple[Tensor, Tensor]:
+  """proj (T, H*Dk) = q_proj's output and k_raw after this step's raw-key store, or (store_k) proj (T, H*Dk + Dk) = [q | k] and k_raw
+  before it; q_norm/k_norm/inv_freq fp32 load-time copies (QSAIndexer.prepare_nv) -> (q (T, H, Dk) fp32, k_pool after the in-place
+  store); with store_k the k_raw store rides in the same launch (k_raw is an output: the next step's reads see it)"""
+  T, Dk = cast(int, proj.shape[0]), cast(int, k_pool.shape[1])
+  q_out = Tensor.empty(T, n_heads, Dk, dtype=dtypes.float32, device=proj.device)
+  binds = [Tensor(u) for u in dict.fromkeys(u for x in (start_pos, rope_delta) if isinstance(x, UOp) for u in x.toposort() if u.is_bound_var)]
+  fxn = functools.partial(_qsa_prep_kernel, start_pos=_unbind(start_pos), rope_delta=_unbind(rope_delta), pool=pool, eps_q=eps[0], eps_k=eps[1],
+                          store_k=store_k)
+  q, kp = Tensor.custom_kernel(q_out, k_pool, k_raw, proj, q_norm, k_norm, inv_freq, *binds, fxn=fxn)[:2]
+  return q, kp
+
+def qsa_proj(x16:Tensor, weight:Tensor) -> Tensor:
+  """(T, H*Dk + Dk) fp32 = x16 (B=1, T, dim) fp16 @ weight.T, weight the (H*Dk + Dk, dim) fp16 [q_proj; k_proj] (QSAIndexer.prepare_nv):
+  nv_dense's f16 gemv kernel, nv_f16_gemv's numerics with an fp32 output"""
+  from tinygrad.llm.kernels.nv_dense import _nv_f16_gemv_kernel, _gemv_tile
+  tokens, (out_f, in_f) = cast(int, x16.shape[0]) * cast(int, x16.shape[1]), cast(tuple[int, int], weight.shape)
+  out = Tensor.empty(tokens, out_f, dtype=dtypes.float32, device=x16.device)
+  fxn = functools.partial(_nv_f16_gemv_kernel, in_features=in_f, out_features=out_f, tokens=tokens, **_gemv_tile(tokens, out_f))
+  return Tensor.custom_kernel(out, weight.reshape(-1), x16.reshape(tokens, in_f), fxn=fxn)[0]

@@ -267,6 +267,18 @@ class TestQwen4Core(unittest.TestCase):
       m2, i2 = np_hc_mix(h, *W["hc_ffn"], True)
       np.testing.assert_allclose(got, np_hc_combine(h, 3 * m2, i2), rtol=2e-4, atol=2e-4)
 
+  def test_ffn_stream_fold_matches(self):
+    """Q4.6a: _feed_forward(x, streams) (the routed sum, shared expert and combine's stream axis in one reduce: NV_HC_FFN_FOLD) == the
+    plain expert sum broadcast by hc_combine"""
+    model = self.load()
+    blk = next(b for b in model.blk if hasattr(b, "ffn_gate_exps"))
+    rng = np.random.default_rng(5)
+    h = Tensor(rng.normal(0, 1, (1, 2, HC * DIM)).astype(np.float32))
+    m = Tensor(rng.normal(0, 1, (1, 2, DIM)).astype(np.float32))
+    inj = Tensor(rng.normal(0, 1, (1, 2, HC)).astype(np.float32))
+    np.testing.assert_allclose(hc_combine(h, blk._feed_forward(m, HC), inj).numpy(), hc_combine(h, blk._feed_forward(m), inj).numpy(),
+                               rtol=1e-5, atol=1e-6)
+
   def test_ple_injection_oracle_chunked(self):
     """build_ple over 11 positions in chunks of 4/4/3 (the conv history carries) == the whole sequence from zero history"""
     model = self.load()
