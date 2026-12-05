@@ -524,7 +524,7 @@ class TestQSAPrep(unittest.TestCase):
   """Q4.6a: QSAIndexer._write_and_query at decode/VERIFY runs -- qsa_prep_nv (NV_QSA_PREP) and the fused fp16 [q; k] projection that also
   stores the raw keys (NV_QSA_PROJ) -- on the PYTHON emulator against the generic graph, two consecutive runs (the second reads the
   first's raw keys). Weights and x are fp16-representable, so the fp16 gemv sees the same values the generic fp32 reduce does."""
-  def _run(self, mode:str):
+  def _run(self, mode:str, compact:int=1):
     from unittest.mock import patch
     from tinygrad import Context
     from tinygrad.llm.qsa import QSAIndexer
@@ -539,15 +539,15 @@ class TestQSAPrep(unittest.TestCase):
     ix.q_proj.weight, ix.k_proj.weight = f16v(128, 128), f16v(64, 128)
     ix.q_norm.weight = Tensor(rng.uniform(0.5, 1.5, 64).astype(np.float32), device=dev).realize()
     ix.k_norm.weight = Tensor(rng.uniform(0.5, 1.5, 64).astype(np.float32), device=dev).realize()
-    ix.init_state(64, dev, max_chunk=8)
-    ix.k_raw, ix.k_pool = f16v(*ix.k_raw.shape, s=1.0), f16v(*ix.k_pool.shape, s=1.0)
+    with Context(QSA_STATE_COMPACT=compact): ix.init_state(64, dev, max_chunk=8)
+    ix.k_raw, ix.k_pool = f16v(*ix.k_raw.shape, s=1.0), f16v(*ix.k_pool.shape, s=1.0).cast(ix.k_pool.dtype).contiguous().realize()
     if mode != "generic": ix.prepare_nv()
     pos = Tensor.arange(80, dtype=dtypes.int32).clone(dev).realize()
     outs = []
     with patch.object(nv_attn_prep, "_shfl", _emulated_shfl(2)), patch.object(nv_qsa, "_qsa_prep_kernel", nv_qsa._qsa_prep_kernel.__wrapped__), \
          patch.object(nv_dense, "warp_reduce", _emulated_warp_reduce), \
          patch.object(nv_dense, "_nv_f16_gemv_kernel", nv_dense._nv_f16_gemv_kernel.__wrapped__), Context(NV_QSA_PROJ=int(mode == "proj")):
-      for T, start in ((1, 9), (3, 10)):
+      for T, start in ((1, 9), (3, 10), (3, 13), (1, 16)):  # Q4.8c: a pool completed mid-run, the 16-row compact ring wrapped
         x = f16v(1, T, 128, s=1.0)
         if mode == "proj": register_fp16_copy(x, x.half().contiguous())
         k_pool, q, _ = ix._write_and_query(x, start, pos, 0, nv=mode != "generic")
@@ -556,26 +556,29 @@ class TestQSAPrep(unittest.TestCase):
         self.assertEqual(mode == "proj", "linear_f16_gemv_nv" in names)
         Tensor.realize(q, k_pool)  # the stores land in ix.k_raw / ix.k_pool's own buffers
         outs.append(q.numpy())
-    return outs, ix.k_raw.numpy()[:16], ix.k_pool.numpy()[:16]
+    return outs, ix.k_raw.numpy()[:16], ix.k_pool.float().numpy()[:16]
 
   def test_matches_generic(self):
-    gq, graw, gpool = self._run("generic")
-    for mode in ("prep", "proj"):
-      with self.subTest(mode=mode):
-        q, raw, pool = self._run(mode)
-        for a, b in zip(q, gq): np.testing.assert_allclose(a, b, rtol=1e-4, atol=1e-5)
-        np.testing.assert_allclose(raw, graw, rtol=1e-5, atol=1e-6)
-        np.testing.assert_allclose(pool, gpool, rtol=1e-4, atol=1e-5)
+    for compact in (0, 1):
+      gq, graw, gpool = self._run("generic", compact)
+      for mode in ("prep", "proj"):
+        with self.subTest(mode=mode, compact=compact):
+          q, raw, pool = self._run(mode, compact)
+          for a, b in zip(q, gq): np.testing.assert_allclose(a, b, rtol=1e-4, atol=1e-5)
+          np.testing.assert_allclose(raw, graw, rtol=1e-5, atol=1e-6)
+          np.testing.assert_allclose(pool, gpool, rtol=1e-3 if compact else 1e-4, atol=1e-3 if compact else 1e-5)
 
   def test_every_parameter_bound_and_renders(self):
     from test.unit.test_llm_nv_scan import _render_cuda
     from tinygrad.llm.kernels import nv_qsa
     f32 = dtypes.float32
-    for store_k in (False, True):
-      with self.subTest(store_k=store_k):
-        sink = nv_qsa._qsa_prep_kernel(_ph((3, 4, 128), f32, 0), _ph((66048, 128), f32, 1), _ph((66051, 128), f32, 2),
+    for store_k, compact in ((False, False), (True, False), (False, True), (True, True)):
+      with self.subTest(store_k=store_k, compact=compact):
+        kp, kr = (_ph((16512, 128), dtypes.float16, 1), _ph((1024, 128), f32, 2)) if compact else \
+          (_ph((66048, 128), f32, 1), _ph((66051, 128), f32, 2))
+        sink = nv_qsa._qsa_prep_kernel(_ph((3, 4, 128), f32, 0), kp, kr,
                                        _ph((3, 640 if store_k else 512), f32, 3), _ph((128,), f32, 4), _ph((128,), f32, 5), _ph((32,), f32, 6),
-                                       start_pos=5, rope_delta=0, pool=4, eps_q=1e-6, eps_k=1e-6, store_k=store_k)
+                                       start_pos=5, rope_delta=0, pool=4, eps_q=1e-6, eps_k=1e-6, store_k=store_k, compact=compact)
         self.assertEqual(_bound_globals(sink), tuple(range(7)))
         src = _render_cuda(sink)
         self.assertIn("__shfl_sync", src)  # the butterfly: nv_attn._shfl from lane ^ off

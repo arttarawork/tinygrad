@@ -3212,19 +3212,30 @@ class Transformer:
     # 60k), which does not fit beside a 262144-token KV cache on the 3090 and turned every snapshot into an allocator OOM flush
     # (41 s on the wire). Per block the temporary is one slice (~25 MB) and always fits; the extra realizes cost milliseconds.
     for bs in blocks: Tensor.realize(*bs.values())
-    if (mtp := [snap[key] for key in ("mtp_cache_kv", "mtp_cache_kv_scale", "mtp_idx_k_raw", "mtp_idx_k_pool") if key in snap]): Tensor.realize(*mtp)
+    if (mtp := [v for key, v in snap.items() if key.startswith("mtp_")]): Tensor.realize(*mtp)
     return snap
 
   def _snapshot_gdn_step(self) -> tuple[Tensor, ...]:
     """AG.12: copy every GDN block's conv/recurrent state into the captured ("snapshot_gdn",) reusable output pool. Q4.1a: then the PLE
-    conv history, last."""
+    conv history. Q4.8c: then every compact QSA indexer's raw ring (it moves on during the reply, unlike the append-only rows)."""
     return tuple(x for b in self.blk if isinstance(b, GatedDeltaNetBlock) for x in (b.conv_state.clone(), b.recurrent_state.clone())) + \
-      ((self.ple.conv_state.clone(),) if self.ple is not None else ())
+      ((self.ple.conv_state.clone(),) if self.ple is not None else ()) + tuple(ix.k_raw.clone() for ix in self._ring_indexers())
+
+  def _ring_indexers(self) -> list[QSAIndexer]:
+    """Q4.8c: the trunk's QSA indexers with the compact layout (QSA_STATE_COMPACT=1), in block order"""
+    return [b.indexer for b in self.blk if isinstance(b, HCTransformerBlock) and hasattr(b, "indexer") and b.indexer.compact]
+
+  def _mtp_indexer(self) -> QSAIndexer|None:
+    """Q4.8c: the MTP block's QSA indexer once its state exists (None for every other model)"""
+    blk = self.mtp_head.block if self.mtp_head is not None else None
+    return blk.indexer if isinstance(blk, HCTransformerBlock) and hasattr(blk, "indexer") and hasattr(blk.indexer, "k_raw") else None
 
   def release_staged_snapshot(self, staged:dict) -> None:
     """AG.12: drop staged GDN dict references and mark the reusable ("snapshot_gdn",) pool free (idempotent)."""
     if isinstance(gdn := staged.get("gdn"), dict): gdn.clear()
     staged.pop("ple_conv", None)
+    staged.pop("idx_rings", None)  # Q4.8c
+    staged.pop("mtp_idx_ring", None)
     if staged.pop("_pooled", False): self._gdn_stage_busy = False
 
   def snapshot_gdn(self) -> dict:
@@ -3243,16 +3254,24 @@ class Transformer:
         raise
       gdn_idxs = [i for i, b in enumerate(self.blk) if isinstance(b, GatedDeltaNetBlock)]
       gdn = {i: {"conv_state": vals[2*k], "recurrent_state": vals[2*k+1]} for k, i in enumerate(gdn_idxs)}
+      n = 2 * len(gdn_idxs) + (self.ple is not None)
       self._gdn_stage_busy = True
       return {"tokens": list(self._cached_tokens), "pos": pos, "rope_delta": self._rope_delta, "gdn": gdn, "_pooled": True} | \
-        ({"ple_conv": vals[-1]} if self.ple is not None else {})
+        ({"ple_conv": vals[n - 1]} if self.ple is not None else {}) | self._stage_rings(list(vals[n:]))
     gdn = {}
     for i, b in enumerate(self.blk):
       if isinstance(b, GatedDeltaNetBlock):
         gdn[i] = {"conv_state": b.conv_state.clone(), "recurrent_state": b.recurrent_state.clone()}
     if gdn: Tensor.realize(*(t for d in gdn.values() for t in d.values()))
     return {"tokens": list(self._cached_tokens), "pos": pos, "rope_delta": self._rope_delta, "gdn": gdn} | \
-      ({"ple_conv": self.ple.conv_state.clone().realize()} if self.ple is not None else {})
+      ({"ple_conv": self.ple.conv_state.clone().realize()} if self.ple is not None else {}) | \
+      self._stage_rings([ix.k_raw.clone().realize() for ix in self._ring_indexers()])
+
+  def _stage_rings(self, rings:list[Tensor]) -> dict:
+    """Q4.8c: snapshot_gdn's copies of the compact QSA indexers' raw rings (trunk ones from its graph; the MTP block's, ~0.5 MB, here)"""
+    out:dict = {"idx_rings": rings} if rings else {}
+    if (mix := self._mtp_indexer()) is not None and mix.compact: out["mtp_idx_ring"] = mix.k_raw.clone().realize()
+    return out
 
   def finish_snapshot(self, staged:dict) -> dict:
     """AG.7/AG.12: complete a staged snapshot_gdn() after generation finishes -- move staged GDN states to STATE_CACHE_DEVICE
@@ -3262,6 +3281,7 @@ class Transformer:
     dev = STATE_CACHE_DEVICE or None
     pooled = bool(staged.get("_pooled"))
     gdn: dict[int, dict[str, Tensor]] = staged["gdn"]
+    rings = iter(staged.get("idx_rings", []))  # Q4.8c: the compact indexers' raw rings at the boundary, in _ring_indexers order
     blocks: list[dict] = []
     try:
       for i, b in enumerate(self.blk):
@@ -3273,7 +3293,8 @@ class Transformer:
         elif isinstance(b, TransformerBlock):
           bs = {"cache_kv": b.cache_kv[:, :, :, :pos, :].clone(dev)}
           if hasattr(b, "cache_kv_scale"): bs["cache_kv_scale"] = b.cache_kv_scale[:, :, :, :pos, :].clone(dev)
-          if hasattr(b, "indexer"): bs |= b.indexer.snapshot(pos, dev)  # Q4.3a: append-only like cache_kv, so copied after the reply too
+          if hasattr(b, "indexer"):  # Q4.3a: append-only like cache_kv, so copied after the reply too (Q4.8c: but the ring as staged)
+            bs |= b.indexer.snapshot(pos, dev, ring=next(rings) if b.indexer.compact else None)
         else: raise TypeError(f"finish_snapshot: unhandled block type {type(b).__name__}")
         Tensor.realize(*bs.values())
         blocks.append(bs)
@@ -3283,8 +3304,10 @@ class Transformer:
         snap["mtp_cache_kv"] = self.mtp_head.block.cache_kv[:, :, :, :pos, :].clone(dev)
         if hasattr(self.mtp_head.block, "cache_kv_scale"):
           snap["mtp_cache_kv_scale"] = self.mtp_head.block.cache_kv_scale[:, :, :, :pos, :].clone(dev)
-        if hasattr(self.mtp_head.block, "indexer"): snap |= {"mtp_"+k: v for k, v in self.mtp_head.block.indexer.snapshot(pos, dev).items()}
-        Tensor.realize(*(snap[k] for k in ("mtp_cache_kv", "mtp_cache_kv_scale", "mtp_idx_k_raw", "mtp_idx_k_pool") if k in snap))
+        # Q4.8c: a compact MTP indexer without a staged ring (its block was set up during the reply) is left out (drafts only, never output)
+        if (mix := self._mtp_indexer()) is not None and (not mix.compact or "mtp_idx_ring" in staged):
+          snap |= {"mtp_"+k: v for k, v in mix.snapshot(pos, dev, ring=staged.get("mtp_idx_ring")).items()}
+        Tensor.realize(*(v for k, v in snap.items() if k.startswith("mtp_")))
       return snap
     finally: self.release_staged_snapshot(staged)
 
@@ -3322,8 +3345,8 @@ class Transformer:
       assigns.append(mtp_block.cache_kv[:, :, :, :mk.shape[3], :].assign(mk.to(mtp_block.cache_kv.device)))
       if (mks := snap.get("mtp_cache_kv_scale")) is not None:  # T6.1 KV_INT8 / T4.100 KV_INT4
         assigns.append(mtp_block.cache_kv_scale[:, :, :, :mks.shape[3], :].assign(mks.to(mtp_block.cache_kv_scale.device)))
-    if "mtp_idx_k_raw" in snap and self.mtp_head is not None:  # Q4.2: the qwen4exp MTP block's own QSA indexer rows
-      assigns += cast(HCTransformerBlock, self.mtp_head.block).indexer.restore({k[4:]: snap[k] for k in ("mtp_idx_k_raw", "mtp_idx_k_pool")})
+    if "mtp_idx_k_pool" in snap and self.mtp_head is not None:  # Q4.2: the qwen4exp MTP block's own QSA indexer rows
+      assigns += cast(HCTransformerBlock, self.mtp_head.block).indexer.restore({k[4:]: v for k, v in snap.items() if k.startswith("mtp_idx_")})
     if self.ple is not None: assigns.append(self.ple.conv_state.assign(snap["ple_conv"].to(self.ple.conv_state.device)))  # Q4.1a
     if assigns: Tensor.realize(*assigns)
     self._cached_tokens = list(snap["tokens"])
@@ -4174,7 +4197,8 @@ def snapshot_nbytes_for(snap:dict, n_tokens:int) -> int:
       else: fixed += nb
   # MTP cache slice (T4.66l) and any other per-token entries at the top level
   for k, v in snap.items():
-    if k == "ple_conv" and isinstance(v, Tensor): fixed += math.prod(int(d) for d in v.shape) * v.dtype.itemsize  # Q4.3a: fixed-size history
+    if k in ("ple_conv", "mtp_idx_k_ring") and isinstance(v, Tensor):  # Q4.3a: fixed-size history; Q4.8c: the MTP indexer's raw ring
+      fixed += math.prod(int(d) for d in v.shape) * v.dtype.itemsize
     elif k != "blocks" and isinstance(v, Tensor): per_token += math.prod(int(d) for d in v.shape) * v.dtype.itemsize / pos
   return int(fixed + per_token * n_tokens)
 

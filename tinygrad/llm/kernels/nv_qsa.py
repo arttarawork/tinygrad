@@ -51,11 +51,11 @@ def _reg(n:int, slot:int, dtype, dep:UOp) -> UOp:
 
 @functools.cache
 def _qsa_score_kernel(bits:UOp, q:UOp, k_pool:UOp, *bound:UOp, start_pos:int|UOp, T:int, H:int, pool:int, tiles:int|UOp=0,
-                      end:int|UOp|None=None) -> UOp:
+                      end:int|UOp|None=None, compact:bool=False) -> UOp:
   """bits (T, NPpad) int32 out: the fp32 bit pattern of pool j's score for query t, j < (start_pos+T)//pool (the rest untouched);
   q (T*H*Dk,) fp32 = the indexer queries after norm + rope; k_pool (NP*pool, Dk): pool j's key in row j*pool+pool-1.
   Q4.6b (prefill): `tiles` > 0 = a second grid axis of token tiles of T queries each (bits row tile*T + t, q offset tile*T*H*Dk) and
-  `end` the chunk's end (start_pos + its live tokens) in place of start_pos + T"""
+  `end` the chunk's end (start_pos + its live tokens) in place of start_pos + T. Q4.8c compact: k_pool (NP, Dk), pool j's key in row j"""
   Dk = cast(int, k_pool.shape[1])
   n = (start_pos + T if end is None else end) // pool  # complete pools at the chunk's end
   blocks = (n + SCORE_THREADS - 1) // SCORE_THREADS
@@ -72,7 +72,7 @@ def _qsa_score_kernel(bits:UOp, q:UOp, k_pool:UOp, *bound:UOp, start_pos:int|UOp
     fills.append(qs[i].store(q[qi].load()) if nq % SCORE_THREADS == 0 else qs[i.valid(i < nq)].store(q[qi.valid(i < nq)].load()))
   qs = qs.after(UOp.group(*fills).barrier())
   j = blk * SCORE_THREADS + tid
-  row = (j * pool + (pool - 1)).valid(j < n)  # the last block's threads past n load nothing and store nothing
+  row = (j if compact else j * pool + (pool - 1)).valid(j < n)  # the last block's threads past n load nothing and store nothing
   acc = _reg(T * H, 1, dtypes.float32, blk)
   d = UOp.range(Dk, 100, AxisType.REDUCE)
   k = k_pool[row, d].load().float()
@@ -202,19 +202,19 @@ def _qsa_pick(cells:UOp, valid:UOp|None, bits:UOp, start_pos:int|UOp, pool:int, 
     rest += [cells[t, n_top * pool + i].store(ok.where(cell, 0).cast(dtypes.int32)), valid[t, n_top * pool + i].store(ok)]
   return UOp.group(*rest).end(lane, warp, t).sink(arg=KernelInfo(name="qsa_pick_nv", opts_to_apply=()))
 
-def qsa_select(q:Tensor, k_pool:Tensor, start_pos:int|UOp, pool:int, n_top:int) -> tuple[Tensor, Tensor]:
-  """q (T, H, Dk) fp32 indexer queries (normed, roped), k_pool (NP*pool, Dk) the pooled-key cache after this step's store. Returns
-  update_and_gather's (cells (T, n_top*pool + pool-1) int32, valid bool)."""
+def qsa_select(q:Tensor, k_pool:Tensor, start_pos:int|UOp, pool:int, n_top:int, compact:bool=False) -> tuple[Tensor, Tensor]:
+  """q (T, H, Dk) fp32 indexer queries (normed, roped), k_pool (NP*pool, Dk) the pooled-key cache after this step's store (compact,
+  Q4.8c: (NP, Dk)). Returns update_and_gather's (cells (T, n_top*pool + pool-1) int32, valid bool)."""
   T, H, Dk = cast(tuple[int, int, int], q.shape)
   # the score row padded to whole compaction steps: every pool index either kernel forms is below the width by vmin/vmax alone, so
   # CHECK_OOB never needs z3 for the symbolic loop counts (the loads/stores past the visible pools are gated off)
-  NP = cast(int, k_pool.shape[0]) // pool
+  NP = cast(int, k_pool.shape[0]) // (1 if compact else pool)
   NPpad = -(-NP // (SEL_THREADS * PER)) * SEL_THREADS * PER
   dev = q.device
   binds = [Tensor(u) for u in dict.fromkeys(u for u in start_pos.toposort() if u.is_bound_var)] if isinstance(start_pos, UOp) else []
   sp = _unbind(start_pos)
   bits = Tensor.custom_kernel(Tensor.empty(T, NPpad, dtype=dtypes.int32, device=dev), q.float().reshape(T * H * Dk), k_pool, *binds,
-                              fxn=functools.partial(_qsa_score_kernel, start_pos=sp, T=T, H=H, pool=pool))[0]
+                              fxn=functools.partial(_qsa_score_kernel, start_pos=sp, T=T, H=H, pool=pool, compact=compact))[0]
   S = n_top * pool + pool - 1
   cells, valid = Tensor.custom_kernel(Tensor.empty(T, S, dtype=dtypes.int32, device=dev), Tensor.empty(T, S, dtype=dtypes.bool, device=dev),
                                       bits, *binds, fxn=functools.partial(_qsa_pick_kernel, start_pos=sp, pool=pool, n_top=n_top))[:2]
@@ -225,14 +225,14 @@ SCORE_TILE = 8                                                   # Q4.6b: prefil
 
 def qsa_bitmap_ok(n_keys:int, pool:int) -> bool: return (n_keys // (32 * pool)) % (SEL_THREADS * PER // 32) == 0
 
-def qsa_bitmap(q:Tensor, k_pool:Tensor, start_pos:int|UOp, pool:int, n_top:int, n_keys:int) -> Tensor:
+def qsa_bitmap(q:Tensor, k_pool:Tensor, start_pos:int|UOp, pool:int, n_top:int, n_keys:int, compact:bool=False) -> Tensor:
   """Q4.6b: update_and_bitmap's (T, n_keys/(32*pool)) uint32 from two NV kernels for a prefill chunk (T concrete or a bound Variable):
   qsa_score_nv over token tiles of SCORE_TILE queries and the visible pools only, then qsa_bitmap_nv (qsa_pick_nv's exact select per row,
-  bitmap out). q (T, H, Dk) fp32 normed + roped, k_pool (NP*pool, Dk) after this chunk's store."""
+  bitmap out). q (T, H, Dk) fp32 normed + roped, k_pool (NP*pool, Dk) after this chunk's store (compact, Q4.8c: (NP, Dk))."""
   assert qsa_bitmap_ok(n_keys, pool)
   T, Tm = q.shape[0], q.max_shape[0]
   H, Dk = cast(tuple[int, int], q.shape[1:])
-  NP = cast(int, k_pool.shape[0]) // pool
+  NP = cast(int, k_pool.shape[0]) // (1 if compact else pool)
   NPpad = -(-NP // (SEL_THREADS * PER)) * SEL_THREADS * PER
   Tp = -(-Tm // SCORE_TILE) * SCORE_TILE
   dev = q.device
@@ -243,7 +243,8 @@ def qsa_bitmap(q:Tensor, k_pool:Tensor, start_pos:int|UOp, pool:int, n_top:int, 
   tiles = (rows + SCORE_TILE - 1) // SCORE_TILE
   qp = (q.pad_to(q.max_shape) if isinstance(T, UOp) else q).float().pad(((0, Tp - Tm), None, None)).reshape(Tp * H * Dk)
   bits = Tensor.custom_kernel(Tensor.empty(Tp, NPpad, dtype=dtypes.int32, device=dev), qp, k_pool, *binds,
-                              fxn=functools.partial(_qsa_score_kernel, start_pos=sp, T=SCORE_TILE, H=H, pool=pool, tiles=tiles, end=end))[0]
+                              fxn=functools.partial(_qsa_score_kernel, start_pos=sp, T=SCORE_TILE, H=H, pool=pool, tiles=tiles, end=end,
+                                                                compact=compact))[0]
   words = Tensor.custom_kernel(Tensor.empty(Tm, n_keys // (32 * pool), dtype=dtypes.uint32, device=dev), bits, *binds,
                                fxn=functools.partial(_qsa_bitmap_kernel, start_pos=sp, pool=pool, n_top=n_top, rows=rows, end=end))[0]
   return words[:T] if isinstance(T, UOp) else words
@@ -331,7 +332,7 @@ def qsa_prep_ok(head_dim:int, rope_half:int) -> bool:
 
 @functools.cache
 def _qsa_prep_kernel(q_out:UOp, k_pool:UOp, k_raw:UOp, proj:UOp, q_norm:UOp, k_norm:UOp, inv_freq:UOp, *bound:UOp, start_pos:int|UOp,
-                     rope_delta:int|UOp, pool:int, eps_q:float, eps_k:float, store_k:bool) -> UOp:
+                     rope_delta:int|UOp, pool:int, eps_q:float, eps_k:float, store_k:bool, compact:bool=False) -> UOp:
   """q_out (T, H, Dk) fp32 = rope(rmsnorm(q) * q_norm) at position start_pos+t+rope_delta; k_pool row start_pos+t <-
   rope(rmsnorm(mean(k_raw rows start_pos+t .. +pool-1)) * k_norm) at position start_pos+t-(pool-1)+rope_delta: qsa.py's _write_and_query
   after the k_raw store, op for op (nn.RMSNorm's x * (mean(x^2) + eps).rsqrt() * weight, _rope's float(pos) * inv_freq, x1*cos - x2*sin /
@@ -339,7 +340,8 @@ def _qsa_prep_kernel(q_out:UOp, k_pool:UOp, k_raw:UOp, proj:UOp, q_norm:UOp, k_n
   proj (T, H*Dk) = q_proj's output; store_k: proj (T, H*Dk + Dk) = [q | k] and this kernel stores the run's raw keys (k_raw row
   start_pos+pool-1+t), its window reading this run's rows from proj (another block writes them) and the older rows from k_raw.
   Block = token, warp = head; every warp also computes the token's pooled key and raw key, whose stores do not depend on the warp (issued
-  from warp 0 by the lowering, attn_prep_nv's idiom). Lane = the AxisType.WARP range (unsplit: the butterfly pairs hardware lanes)."""
+  from warp 0 by the lowering, attn_prep_nv's idiom). Lane = the AxisType.WARP range (unsplit: the butterfly pairs hardware lanes).
+  Q4.8c compact: k_raw is a ring (cell c at row c % rows, rows a power of two), k_pool row j = pool j, stored only by a token ending it."""
   from tinygrad.llm.kernels.nv_attn_prep import _butterfly
   T, H, Dk = cast(tuple[int, int, int], q_out.shape)
   rows, raw_rows, R, PER = cast(int, k_pool.shape[0]), cast(int, k_raw.shape[0]), cast(int, inv_freq.shape[0]), Dk // WARP_SIZE
@@ -360,20 +362,22 @@ def _qsa_prep_kernel(q_out:UOp, k_pool:UOp, k_raw:UOp, proj:UOp, q_norm:UOp, k_n
   q = rope(rms_norm([proj[t, warp * Dk + d].load().float() for d in dims], q_norm, eps_q), start_pos + t + rope_delta)
   base = start_pos + t
   def raw(k:int, d:UOp) -> UOp:  # window row start_pos+t+k = run token t+k-(pool-1)'s raw key when that is >= 0
-    old = k_raw[(base + k).minimum(raw_rows - 1), d].load().float()
+    old = k_raw[(base + k + (raw_rows - (pool - 1))) % raw_rows if compact else (base + k).minimum(raw_rows - 1), d].load().float()
     if not store_k: return old
     tp = t + (k - (pool - 1))
     return (tp >= 0).where(proj[tp.maximum(0).minimum(T - 1), H * Dk + d].load().float(), old)
   win = [sum((raw(k, d) for k in range(pool)), UOp.const(0, dtypes.float32)) * (1 / pool) for d in dims]
   k = rope(rms_norm(win, k_norm, eps_k), base - (pool - 1) + rope_delta)
   stores = [q_out[t, warp, d].store(x) for x, d in zip(q, dims)] + \
-    [k_pool[base.minimum(rows - 1), d].store(x.cast(k_pool.dtype)) for x, d in zip(k, dims)]
+    [k_pool[(base // pool).minimum(rows - 1).valid(((base + 1) % pool).eq(0)) if compact else base.minimum(rows - 1), d].store(x.cast(k_pool.dtype))
+     for x, d in zip(k, dims)]
   if store_k:
-    stores += [k_raw[(base + pool - 1).minimum(raw_rows - 1), d].store(proj[t, H * Dk + d].load().cast(k_raw.dtype)) for d in dims]
+    row = base % raw_rows if compact else (base + pool - 1).minimum(raw_rows - 1)
+    stores += [k_raw[row, d].store(proj[t, H * Dk + d].load().cast(k_raw.dtype)) for d in dims]
   return UOp.group(*stores).end(lane, warp, t).sink(arg=KernelInfo(name="qsa_prep_nv", opts_to_apply=()))
 
 def qsa_prep(proj:Tensor, k_raw:Tensor, k_pool:Tensor, q_norm:Tensor, k_norm:Tensor, inv_freq:Tensor, start_pos:int|UOp, rope_delta:int|UOp,
-             n_heads:int, pool:int, eps:tuple[float, float], store_k:bool=False) -> tuple[Tensor, Tensor]:
+             n_heads:int, pool:int, eps:tuple[float, float], store_k:bool=False, compact:bool=False) -> tuple[Tensor, Tensor]:
   """proj (T, H*Dk) = q_proj's output and k_raw after this step's raw-key store, or (store_k) proj (T, H*Dk + Dk) = [q | k] and k_raw
   before it; q_norm/k_norm/inv_freq fp32 load-time copies (QSAIndexer.prepare_nv) -> (q (T, H, Dk) fp32, k_pool after the in-place
   store); with store_k the k_raw store rides in the same launch (k_raw is an output: the next step's reads see it)"""
@@ -381,7 +385,7 @@ def qsa_prep(proj:Tensor, k_raw:Tensor, k_pool:Tensor, q_norm:Tensor, k_norm:Ten
   q_out = Tensor.empty(T, n_heads, Dk, dtype=dtypes.float32, device=proj.device)
   binds = [Tensor(u) for u in dict.fromkeys(u for x in (start_pos, rope_delta) if isinstance(x, UOp) for u in x.toposort() if u.is_bound_var)]
   fxn = functools.partial(_qsa_prep_kernel, start_pos=_unbind(start_pos), rope_delta=_unbind(rope_delta), pool=pool, eps_q=eps[0], eps_k=eps[1],
-                          store_k=store_k)
+                          store_k=store_k, compact=compact)
   q, kp = Tensor.custom_kernel(q_out, k_pool, k_raw, proj, q_norm, k_norm, inv_freq, *binds, fxn=fxn)[:2]
   return q, kp
 
