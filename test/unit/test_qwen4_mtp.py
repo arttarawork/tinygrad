@@ -2,6 +2,7 @@
 greedy speculative_generate == generate for k = 1..3 (dense and sparse QSA regime, real and forced-accept drafts), a numpy oracle of one
 draft step written from llama.cpp src/models/qwen4exp.cpp graph_mtp (:590-679), and the state after a partial accept == a plain run's."""
 import pathlib, tempfile, unittest
+from typing import cast
 import numpy as np
 import gguf
 import test.unit.test_qwen4_core as core  # sets KV_F32=1 before tinygrad.llm.model is imported
@@ -162,6 +163,106 @@ class TestQwen4MTP(unittest.TestCase):
     model = self.load()
     model.warmup(spec_k=2)
     self.assertEqual(take(model.speculative_generate(list(PROMPTS[2]), k=2), N_GEN), self.ref[tuple(PROMPTS[2])])
+
+LW = 8  # Q4.9a: prefill chunk = the wide lookup width
+
+class TestQwen4Lookup(unittest.TestCase):
+  """Q4.9a: SPEC_LOOKUP on the hc-stream model, both tiers, greedy == plain generate token for token, and after every partial accept the
+  live state (PLE conv history, GDN state, KV + QSA indexer rows) == a plain prefill of the committed tokens. The indexers get a 16-row raw
+  ring (max_chunk LW), so a 56-token run wraps it three times, and W = 8 crosses two pool boundaries per wide iteration."""
+  P = PROMPTS[2]
+  @classmethod
+  def setUpClass(cls):
+    cls.tmp = tempfile.TemporaryDirectory()
+    cls.path = pathlib.Path(cls.tmp.name) / "qwen4-tiny.gguf"
+    core.build_gguf(cls.path, np.random.default_rng(0))
+    cls.ctx = Context(GDN_CHUNK=LW, PREFILL_CHUNK=LW)
+    cls.ctx.__enter__()
+    cls.ref = take(cls.load(mtp=0).generate(list(cls.P)), N_GEN + LW)
+    cls.all = list(cls.P) + cls.ref
+  @classmethod
+  def tearDownClass(cls):
+    cls.ctx.__exit__(None, None, None)
+    cls.tmp.cleanup()
+  @classmethod
+  def load(cls, mtp:int=1) -> Transformer:
+    with Context(MTP=mtp): model = Transformer.from_gguf(cls.path, core.MAX_CTX)[0]
+    for b in model.blk + ([model.mtp_head.block] if model.mtp_head is not None else []):
+      if hasattr(b, "indexer"): b.indexer.init_state(core.MAX_CTX, b.attn_q.weight.device, max_chunk=LW)
+    assert all(b.indexer.k_raw.shape[0] == 16 for b in model.blk if hasattr(b, "indexer")), "expected the 16-row compact ring"
+    return model
+
+  def _source(self, n_ok:int):
+    def source(lk, toks, n):
+      true = self.all[len(toks):len(toks) + n]
+      return 0, true[:n_ok] + [(t + 1) % core.VOCAB for t in true[n_ok:]]
+    return source
+
+  def _run(self, n_ok:int, k:int=3, temperature:float=0.0, check_state:bool=False, model:Transformer|None=None, **ctx):
+    model = model or self.load()
+    model._lookup_source = self._source(n_ok)  # type: ignore[method-assign,assignment]
+    plain = self.load() if check_state else None
+    out, iters, checks = [], [], 0
+    with Context(SPEC_LOOKUP=1, **{"SPEC_LOOKUP_BACKOFF": 0, "SPEC_LOOKUP_CONFIRM": 0, **ctx}):
+      gen = model.speculative_generate(list(self.P), k=k, temperature=temperature)
+      for v in gen:
+        out.append(v)
+        if (si := getattr(model, "spec_iter", None)) is not None and (not iters or iters[-1] is not si):
+          iters.append(si)
+          if plain is not None and si[2] < si[1]:
+            plain._cached_tokens = []
+            plain.prefill_only(list(model._cached_tokens))
+            TestQwen4MTP._assert_same_state(cast(TestQwen4MTP, self), model, plain, len(model._cached_tokens))
+            checks += 1
+        if len(out) == N_GEN: break
+      gen.close()
+    return out, iters, checks
+
+  def test_wide_full_accepts(self):
+    out, iters, _ = self._run(LW - 1)
+    self.assertEqual(out, self.ref[:N_GEN])
+    wide = [si for si in iters if si[3:] == ("wide",)]
+    self.assertGreaterEqual(len(wide), 2, iters)
+    self.assertTrue(all(si[2] == LW - 1 for si in wide), iters)
+
+  def test_wide_partial_and_first_token_rejects(self):
+    # m = 0 (rejected at the first draft), m = 2 (REDO through VERIFY(3)), m = 5 (REDO through the prefill family); every one crosses a
+    # pool boundary inside the rejected tail at some iteration, and the raw ring wraps
+    for n_ok in (0, 2, 5):
+      out, iters, checks = self._run(n_ok, check_state=True)
+      self.assertEqual(out, self.ref[:N_GEN], f"{n_ok=}")
+      wide = [si for si in iters if si[3:] == ("wide",)]
+      self.assertGreaterEqual(len(wide), 3, f"{n_ok=} {iters}")
+      self.assertTrue(all(si[2] == n_ok for si in wide), f"{n_ok=} {iters}")
+      self.assertGreaterEqual(checks, 3, f"{n_ok=}")
+
+  def test_tier1_k2(self):
+    for n_ok in (0, 1, 2):
+      out, iters, checks = self._run(n_ok, k=2, check_state=n_ok == 1, SPEC_LOOKUP_W=1)
+      self.assertEqual(out, self.ref[:N_GEN], f"{n_ok=}")
+      self.assertGreaterEqual(len(iters), 6, f"{n_ok=}")
+      self.assertTrue(all(si[3:] == ("lookup",) and si[2] == n_ok for si in iters), f"{n_ok=} {iters}")
+      if n_ok == 1: self.assertGreaterEqual(checks, 3)
+
+  def test_sampled_runs(self):
+    Tensor.manual_seed(5)
+    for w in (1, 0):
+      out, iters, _ = self._run(3, temperature=1.0, SPEC_LOOKUP_W=w)
+      self.assertEqual(len(out), N_GEN)
+      self.assertTrue(all(0 <= v < core.VOCAB for v in out))
+      self.assertTrue(any(si[3:] == (("lookup",) if w == 1 else ("wide",)) for si in iters), iters)
+
+  def test_warmup_covers_a_lookup_request(self):
+    model = self.load()
+    with Context(SPEC_LOOKUP=1):
+      model.warmup(spec_k=2)
+      keys = set(model.spec_jit), set(model.jit)
+      self.assertTrue({("lookup_ckpt",), ("lookup_accept", LW, True), ("lookup_accept", LW, False), ("accept_lookup", 3, True)} <= keys[0])
+      self.assertNotIn("_lookup_source", vars(model))
+      for n_ok in (LW - 1, 2, 5):
+        out, _, _ = self._run(n_ok, k=2, model=model)
+        self.assertEqual(out, self.ref[:N_GEN], f"{n_ok=}")
+      self.assertEqual((set(model.spec_jit), set(model.jit)), keys)  # nothing new captured on the request
 
 if __name__ == "__main__":
   unittest.main()

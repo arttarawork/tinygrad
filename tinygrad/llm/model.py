@@ -3167,7 +3167,7 @@ class Transformer:
       if self.has_recurrent_block:
         for _ in range(2): self._spec_replay(("adopt",), self._adopt_step, UOp.variable("spec_m", 0, GDN_DECODE_TOKENS - 2).bind(0))
       # T4.152 / AG.11a: warm tier-1 lookup iterations for every width 1..spec_k and both temperatures, capturing ("accept_lookup", kk+1)
-      if SPEC_LOOKUP.value and not self.hc:  # Q4.2: speculative_generate never takes the lookup paths on hc-stream models
+      if SPEC_LOOKUP.value:
         with Context(SPEC_LOOKUP_W=1, SPEC_LOOKUP_WMAX=0):
           for temperature in (0.0, 1.0):
             for kk in range(1, spec_k + 1):
@@ -3178,7 +3178,7 @@ class Transformer:
       # (and Wmax when SPEC_LOOKUP_WMAX > W), under SPEC_LOOKUP_CONFIRM=0: a full accept, a partial one redone through VERIFY and one
       # redone through the prefill family, per temperature, each run twice, then an MTP iteration. The drafts are the model's own
       # greedy continuation (a patched _lookup_source), so the greedy runs really accept ww-1 / 1 / spec_k+1 drafts.
-      if SPEC_LOOKUP.value and not self.hc and (W := min(SPEC_LOOKUP_W.value or self._spec_chunk(None), self._spec_chunk(None))) >= 2:
+      if SPEC_LOOKUP.value and (W := min(SPEC_LOOKUP_W.value or self._spec_chunk(None), self._spec_chunk(None))) >= 2:
         chunk_w = self._spec_chunk(None)
         Wmax = min(SPEC_LOOKUP_WMAX.value, chunk_w) if SPEC_LOOKUP_WMAX.value > W else W
         widths = [W] if Wmax == W else [W, Wmax]
@@ -3731,9 +3731,11 @@ class Transformer:
 
   def _lookup_ckpt_step(self) -> None:
     """T4.152: a wide iteration's GDN CHECKPOINT (T4.66d's) into spec_track slot 0 -- free between iterations (VERIFY writes the slots
-    and the adopt reads them inside one iteration), so no extra memory; the restore is the adopt replay at m = 0."""
+    and the adopt reads them inside one iteration), so no extra memory; the restore is the adopt replay at m = 0. Q4.9a: and the PLE
+    conv history into its spec_track slot 0 (_adopt_step restores it too)."""
     Tensor.realize(*(x for b in self.blk if isinstance(b, GatedDeltaNetBlock) and b.spec_track is not None
-                     for x in (b.spec_track[0][0].assign(b.conv_state), b.spec_track[1][0].assign(b.recurrent_state))))
+                     for x in (b.spec_track[0][0].assign(b.conv_state), b.spec_track[1][0].assign(b.recurrent_state))),
+                   *([self.ple.spec_track[0].assign(self.ple.conv_state)] if self.ple is not None and self.ple.spec_track is not None else []))
 
   def _lookup_accept_step(self, greedy:bool, hidden:Tensor, ids:Tensor, temp:Tensor) -> tuple[Tensor, ...]:
     """T4.152: a wide iteration's accept test as one graph. hidden (1,W,D): the prefill family's pre-norm hidden for the input
@@ -3741,7 +3743,7 @@ class Transformer:
     prefix with argmax(row i) == d_{i+1}, final = argmax(row m); sampled: lookup_accept_tensor. Returns the readback [m, final], the next
     anchor (1,1) and the hidden at row m (1,1,D), the next draft chain's h_last."""
     W, D = cast(int, hidden.shape[1]), cast(int, hidden.shape[-1])
-    logits = self.output(nv_fused_norm(cast(nn.RMSNorm, self.output_norm), self.nv_output_norm_weight, hidden, self.output))  # (1,W,vocab)
+    logits = self.output(self._head_norm(hidden))  # (1,W,vocab); Q4.9a: _head_norm = the final mixer on hc-stream models
     drafts = ids[:, 1:W].to(logits.device)
     if greedy:
       am = logits.argmax(-1).cast(dtypes.int32)
@@ -3967,9 +3969,8 @@ class Transformer:
     fviews: Sequence[LookupView] = ()
     if SPEC_LOOKUP.value and SPEC_LOOKUP_SHADOW.value and lookup_views is not None:
       pviews, fviews = lookup_views() if callable(lookup_views) else lookup_views
-    # Q4.2: off on hc-stream (qwen4exp) models -- the wide tier's head and REDO, and the PLE rows of its VERIFY/prefill calls, are not wired
     lk = LookupIndex(SPEC_LOOKUP_NGRAM.value, prompt_len=prompt_len, priority_views=pviews, fallback_views=fviews) \
-      if SPEC_LOOKUP.value and not self.hc else None
+      if SPEC_LOOKUP.value else None
     lk_backoff_until, lk_last_zero = 0, -1
     lk_banned: dict[int, int] = {}
     lk_bufs: dict[tuple[int, str], Tensor] = {}
@@ -4004,9 +4005,14 @@ class Transformer:
               if self.has_recurrent_block:
                 for b in self.blk:
                   if isinstance(b, GatedDeltaNetBlock): b._init_spec_track(self.spec_slots)
+                if self.ple is not None and self.ple.spec_track is None:  # Q4.9a: PLEModule.__call__'s VERIFY allocation, same shape
+                  cs = self.ple.conv_state
+                  self.ple.spec_track = Tensor.empty(self.spec_slots, *cs.shape, dtype=dtypes.float32, device=cs.device)
                 self._spec_replay(("lookup_ckpt",), self._lookup_ckpt_step)
               ids_t = Tensor([ids + [0] * (chunk_size - w_try)], dtype="int32", device=dev).realize()
-              _, hidden = cast(tuple[Tensor, Tensor], self(ids_t[:, :v_toks.bind(w_try)], v_start_pos.bind(start_pos), temp_pf))
+              # Q4.9a: PLE rows of the drafts hash the drafts' own predecessors (tokens + cand); the redos below take a prefix of the same
+              _, hidden = cast(tuple[Tensor, Tensor], self(ids_t[:, :v_toks.bind(w_try)], v_start_pos.bind(start_pos), temp_pf,
+                                                         ple_e=ple_rows(tokens + cand, start_pos, w_try, chunk_size)))
               hrows = fresh_copy(hidden[:, :w_try]).realize()  # the accept's input, a buffer of its own
               self.mtp_head.prefill(self, h_last.cat(hrows[:, :w_try - 1], dim=1), ids, start_pos, v_mtp_toks, v_mtp_pos)
               rb, tok_last, h_last = cast(tuple[Tensor, Tensor, Tensor], self._spec_replay(("lookup_accept", w_try, greedy),
@@ -4017,12 +4023,13 @@ class Transformer:
               if m < w_try - 1 and self.has_recurrent_block:
                 self._spec_replay(("adopt",), self._adopt_step, v_adopt.bind(0))  # the checkpoint back
                 if m <= k:
-                  self(Tensor([ids[:m + 1]], dtype="int32", device=dev).realize(), v_start_pos.bind(start_pos), None, spec=True)
+                  self(Tensor([ids[:m + 1]], dtype="int32", device=dev).realize(), v_start_pos.bind(start_pos), None, spec=True,
+                       ple_e=ple_rows(tokens + cand, start_pos, m + 1, m + 1))
                 else:
                   use_s = v_toks_s is not None and m + 1 <= short_chunk
                   c_r, vt_r = (short_chunk, cast(UOp, v_toks_s)) if use_s else (chunk_size, v_toks)
                   redo = Tensor([ids[:m + 1] + [0] * (c_r - m - 1)], dtype="int32", device=dev).realize()
-                  self(redo[:, :vt_r.bind(m + 1)], v_start_pos.bind(start_pos), temp_pf)
+                  self(redo[:, :vt_r.bind(m + 1)], v_start_pos.bind(start_pos), temp_pf, ple_e=ple_rows(tokens + cand, start_pos, m + 1, c_r))
               self.spec_iter: tuple = (getattr(self, "spec_iter", (0, 0, 0))[0] + 1, w_try - 1, m, "wide")  # T4.149's counters, a wide batch
               if m == w_try - 1:
                 lk_conf, lk_conf_src = lk_conf + m, src
@@ -4085,7 +4092,8 @@ class Transformer:
         # kernels) and a partial accept adopts the right one below. VERIFY is the width-n family (concrete, its own jit
         # key -- see Transformer.__call__).
         # Q4.2: a PLE model's VERIFY needs the n-gram rows of the drafted ids -- the host reads them first (a second sync per iteration)
-        ple_e = None if self.ple is None else ple_rows(tokens + cast(list[list[int]], chunk.tolist())[0][1:], start_pos, n, n)
+        # Q4.9a: a lookup iteration's drafts are cand (on the host already)
+        ple_e = None if self.ple is None else ple_rows(tokens + (cand or cast(list[list[int]], chunk.tolist())[0][1:]), start_pos, n, n)
         if trace_on: verify_t0 = time.perf_counter()
         verify_logits, verify_h = cast(tuple[Tensor, Tensor], self(buf, v_start_pos.bind(start_pos), None, spec=True, ple_e=ple_e))  # (1,n,V) (1,n,D)
         if trace_on: verify_dispatch_ms = (time.perf_counter() - verify_t0) * 1000
