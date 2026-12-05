@@ -226,6 +226,7 @@ class TestDenseWMMA(unittest.TestCase):
         src = _render_cuda(sink)
         self.assertIn("int lidx0 = threadIdx.x; /* 4 */", src)
         self.assertIn("linear_f16_wmma_nv", src)
+        self.assertNotRegex(src, r"half(16|32|64|128|256|512|1024|2048)\b")  # 4 scalar weight loads per fragment, never a row vector
         self.assertEqual(_globals(sink), (0, 1, 2))
 
   def test_routing(self):

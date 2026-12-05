@@ -116,7 +116,8 @@ def nv_gates_open():
        mock.patch("tinygrad.llm.model.nv_decode_attention_ok", return_value=True), \
        mock.patch("tinygrad.llm.model.nv_custom_kernels_supported", return_value=True), \
        mock.patch("tinygrad.llm.kernels.nv._decode_lanes", return_value=32), \
-       mock.patch("tinygrad.llm.kernels.nv_gemm._nv_wmma_ok", return_value=True):  # _decode_lanes: the card form of gdn_decode (CPU: 1 lane)
+       mock.patch("tinygrad.llm.kernels.nv_gdn_prep.lanes_for", return_value=32), \
+       mock.patch("tinygrad.llm.kernels.nv_gemm._nv_wmma_ok", return_value=True):  # _decode_lanes / lanes_for: the card forms (else 1 lane)
     yield
 
 def census(path:pathlib.Path, max_context:int=4096, prefill:int=0) -> tuple[dict[str, collections.Counter], list[str]]:

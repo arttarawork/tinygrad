@@ -396,6 +396,7 @@ F16_DENSE = -1  # not a ggml type: _wmma_kernel's key for this "format"
 NV_DENSE_PREFILL = ContextVar("NV_DENSE_PREFILL", 1)  # 0 = those projections' generic BF16 matmul at prefill (read in nv_wmma_f16)
 def f16_weight(w:Tensor) -> Tensor: return w.cast(dtypes.float16).contiguous().realize()  # nv_wmma_f16's prepared weight
 def _f16_dense4(raw:UOp, output_row:UOp, group_count:int, group:UOp, kk:UOp):
+  if len(raw.shape) != 1: raw = raw.reshape((math.prod(cast(tuple[int, ...], raw.shape)),))  # one flat index, whatever the caller's view
   base = (output_row * group_count + group) * Q8_GROUP_SIZE + kk
   return tuple(raw[base + o] for o in (0, 1, 8, 9))
 
