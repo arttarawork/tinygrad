@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING
 from tinygrad import Device, Tensor
 from tinygrad.device import LRUAllocator
 from tinygrad.helpers import ContextVar, DEBUG, colored, getenv, stderr_log
-from tinygrad.llm.image import DEFAULT_MAX_PIXELS, hash_ids, image_hash, n_visual_tokens, preprocess
+from tinygrad.llm.image import DEFAULT_MAX_PIXELS, MIN_PIXELS, hash_ids, image_hash, n_visual_tokens, preprocess
 from tinygrad.llm.model import IndexedView, SPEC_ADAPTIVE_K, SPEC_LOOKUP_NGRAM, SPEC_LOOKUP_SHADOW, STATE_CACHE_DEVICE, VisionInput, \
   index_lookup_view, snapshot_matches, snapshot_nbytes, snapshot_nbytes_for
 from tinygrad.viz.serve import TCPServerWithReuse, HTTPRequestHandler, filter_keys
@@ -315,10 +315,10 @@ def extract_images(messages:list[dict]) -> list[bytes]:
     m["content"] = "".join(parts)
   return images
 
-def load_image(data:bytes, max_pixels:int) -> tuple[np.ndarray, tuple[int, int, int]]:
+def load_image(data:bytes, max_pixels:int, min_pixels:int=MIN_PIXELS) -> tuple[np.ndarray, tuple[int, int, int]]:
   """image.py's preprocess(), with a bad image (corrupt bytes -> PIL OSError, extreme aspect ratio -> ValueError) turned into an
   ImageError (-> 400 invalid_image) instead of propagating into an unhandled 500."""
-  try: return preprocess(data, max_pixels=max_pixels)
+  try: return preprocess(data, max_pixels=max_pixels, min_pixels=min(min_pixels, max_pixels))
   except (ValueError, OSError) as e: raise ImageError(f"invalid image: {e}") from e
 
 def expand_image_pads(ids:list[int], pad_id:int, images:list[tuple[bytes, int, tuple[int, int, int]]],
@@ -913,7 +913,7 @@ class Handler(HTTPRequestHandler):
         if images and (self.server.vision is None or self.server.image_pad_id is None):
           raise ImageError("start the server with --mmproj", code="vision_unavailable")
         for data in images:
-          patches, grid = load_image(data, self.server.vision_max_pixels)
+          patches, grid = load_image(data, self.server.vision_max_pixels, self.server.vision_min_pixels)
           loaded.append((image_hash(data), patches, grid))
       except ImageError as e:
         return self._send_error(400, image_error_response(str(e), e.code))
@@ -1014,6 +1014,8 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
     # tokenizer) makes every image_url request 400 vision_unavailable in do_POST, same as vision being None does.
     self.vision = vision
     self.vision_max_pixels = int(os.environ.get("VISION_MAX_PIXELS") or DEFAULT_MAX_PIXELS)
+    # small pictures are upscaled to at least this many pixels (1024 px per image token); llama.cpp's --image-min-tokens analogue
+    self.vision_min_pixels = int(os.environ.get("VISION_MIN_PIXELS") or MIN_PIXELS)
     try: pad_ids = tok.encode("<|image_pad|>") if tok is not None else []
     except Exception: pad_ids = []
     # a tok stub whose .encode isn't configured for real ids (test/null/*'s bare Mock()) degrades to vision off, not a crash --
