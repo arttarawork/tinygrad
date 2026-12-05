@@ -1726,6 +1726,7 @@ NV_HC_PREFILL_TILE = ContextVar("NV_HC_PREFILL_TILE", 16)  # tokens per warp of 
 # hc) on an 8-aligned grid, the last rows' indices clamped (pad_rows) -- instead of the two row-slice gemms. 0 = the two slices
 NV_HC_DOWN_ONE = ContextVar("NV_HC_DOWN_ONE", 1)
 
+PLE_EMBED_BUF = ContextVar("PLE_EMBED_BUF", 1)  # Q4.7: PLEModule.embed writes a persistent realized buffer; 0 = a fresh Tensor per call
 NV_HC_FFN_FOLD = ContextVar("NV_HC_FFN_FOLD", 1)  # Q4.6a: decode/VERIFY expert sum + shared expert + hc combine in one reduce; 0 = two kernels
 HC_GDN_PREP = ContextVar("HC_GDN_PREP", 1)  # Q4.5b: HCGatedDeltaNetBlock's prefill chunk on nv_gdn_prep's kernels; 0 = the generic glue
 
@@ -1992,7 +1993,9 @@ class PLEModule:
     self.norm_key, self.norm_query, self.norm_conv = {"weight": Tensor.ones(C)}, {"weight": Tensor.ones(C)}, {"weight": Tensor.ones(C)}
     self.conv1d = {"weight": Tensor.zeros(C, ple.conv_kernel)}
     self.hist = (ple.conv_kernel - 1) * ple.ngram
+    self._embed_bufs = {}
 
+  _embed_bufs: dict[tuple[int, str], Tensor]
   def embed(self, tokens:list[int], start:int, n:int, width:int, device:str|tuple[str, ...]|None,
             images:list[tuple[int, int]]|None=None) -> Tensor:
     """(1, width, n_heads*head_dim) host lookup of positions start..start+n-1 (rows past n are zero), head-major per position"""
@@ -2000,7 +2003,15 @@ class PLEModule:
     assert self.table is not None, "PLEModule: no n-gram table attached"
     e = np.zeros((1, width, self.cfg.n_heads * self.cfg.head_dim), dtype=np.float32)
     e[0, :n] = self.table.rows(ple_row_ids(self.cfg, tokens, start, n, images)).reshape(n, -1)
-    return Tensor(e, device=device)
+    if not isinstance(device, str) or not PLE_EMBED_BUF.value: return Tensor(e, device=device)
+    # Q4.7: one persistent realized buffer per (width, device), written with Buffer.copy_from (_lookup_row's idiom). Tensor(e, device=...)
+    # is unrealized, and the jit's realize of it walks every live Tensor (_apply_map_to_tensors): ~1/3 of a decode step on the card.
+    # Each call's rows are consumed by the model call that follows it, before the next embed of the same width
+    if (t := self._embed_bufs.get(key := (width, device))) is None:
+      t = self._embed_bufs[key] = Tensor.empty(*e.shape, dtype=dtypes.float32, device=device)
+      cast(Buffer, t.uop.buffer).ensure_allocated()
+    cast(Buffer, t.uop.buffer).copy_from(Buffer("PYTHON", e.size, dtypes.float32, opaque=memoryview(bytearray(e.tobytes()))))
+    return t
 
   nv_key_w: Tensor|None = None  # Q4.5b: key's fp16 copy for the prefill WMMA gemm (prepare_nv; 2048 -> 8192 is past the f16 gemv's 2048 rows)
   def prepare_nv(self) -> None: self.nv_key_w = f16_weight(self.key.weight)
