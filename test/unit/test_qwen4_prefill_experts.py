@@ -166,7 +166,8 @@ class TestPrefillBranch(unittest.TestCase):
       want = None if decode else b._feed_forward(xin).pad_to(1, Tm, self.D).numpy()[0, :T]  # the generic graph (~30 s on the emulator)
       with _nv_gates_open(), _emulated(), mock.patch.object(nv_dense, "warp_reduce", _emulated_lane_reduce), \
            mock.patch.object(nv_dense, "_nv_f16_gemv_kernel", nv_dense._nv_f16_gemv_kernel.__wrapped__):  # the router's gemv
-        got = b._feed_forward(xin).pad_to(1, Tm, self.D).numpy()[0, :T]
+        # Q4.6b's sub-warp rows (the 16-group down) agree with the decode gemv to fp32 rounding only: test_qwen4_prefill_tail
+        with Context(NV_EXPERT_SUBWARP=0 if decode else 1): got = b._feed_forward(xin).pad_to(1, Tm, self.D).numpy()[0, :T]
         steps = np.concatenate([b._feed_forward(x[:, t:t+1]).numpy()[0] for t in range(T)]) if decode else None
     if steps is not None: np.testing.assert_array_equal(got, steps)  # prefill == the decode steps (Q4.4c, itself checked vs generic), bit for bit
     if want is not None:

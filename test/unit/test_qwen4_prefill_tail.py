@@ -1,14 +1,16 @@
 """Q4.6b: the tail of a qwen4exp PREFILL chunk --
 (1) Q8_0 on the int8 IMMA gemm (NV_IMMA_Q8_0) for the Linears qwen4exp marks, and the HC mixer's down projection as one launch over the
     whole merged weight (NV_HC_DOWN_ONE, rows clamped past the weight);
+(2) the routed experts' counting sort as one NV kernel (NV_EXPERT_ORDER) and sub-warp rows for the 16-group ffn_down (NV_EXPERT_SUBWARP);
+(3) the QSA prefill selection as qsa_score_nv over token tiles + qsa_bitmap_nv (NV_QSA_PREFILL_SELECT);
 CPU / NULL / PYTHON emulator only: the NV gates are mocked open, nothing touches a device. Each lever is checked against its switch-off
 graph or a numpy oracle, and every new kernel binds all of its parameters in order (the jit graph binds by position)."""
-import functools, sys, unittest
+import contextlib, functools, sys, unittest
 from unittest import mock
 import numpy as np
 from tinygrad import Tensor, Context, UOp, dtypes
 from tinygrad.uop.ops import Ops
-from tinygrad.llm.kernels import nv_gemm, nv_quant
+from tinygrad.llm.kernels import nv_gemm, nv_quant, nv_qsa
 from tinygrad.llm.kernels.amd import Q8_0, Q6_K
 from test.unit.test_llm_nv_gemm import _quantized_linear, _kernels, _emulated_lane_reduce
 from test.unit.test_qwen4_prefill_glue import _globals, _prefill_gates_open, _census
@@ -232,6 +234,176 @@ class TestHCMixerDownOne(unittest.TestCase):
         np.testing.assert_allclose(a, ref, rtol=0, atol=0.05 * np.abs(ref).max())
         np.testing.assert_allclose(b, ref_inj, rtol=0, atol=0.05 * np.abs(ref_inj).max())
     self.assertLess(np.abs(got - ref).mean(), 0.01 * np.abs(ref).mean())
+
+@unittest.skipIf(sys.version_info < (3, 12), "the PYTHON emulator")
+class TestExpertOrderKernel(unittest.TestCase):
+  def test_matches_stable_argsort_on_emulator(self):
+    """expert_order_nv executed on the PYTHON emulator == numpy's stable argsort and searchsorted: random, one expert, two experts, every
+    slot padding, several slots per thread (S > 256), a block narrower than S"""
+    from test.unit.test_qwen4_prefill_experts import _sels
+    rng = np.random.default_rng(0)
+    E = 6
+    for S, pad in ((16, 0), (128, 0), (37, 91), (300, 212), (0, 32)):
+      for name, sel in _sels(rng, E, S, pad).items():
+        with self.subTest(S=S, pad=pad, sel=name), mock.patch.object(nv_quant, "_expert_order_kernel", nv_quant._expert_order_kernel.__wrapped__):
+          order, start = (t.numpy() for t in nv_quant.expert_order_nv(Tensor(sel, device="PYTHON"), E))
+          np.testing.assert_array_equal(order, np.argsort(sel, kind="stable"))
+          np.testing.assert_array_equal(start, np.searchsorted(np.sort(sel), np.arange(E + 1)))
+
+class TestExpertOrderRender(unittest.TestCase):
+  def test_renders_and_binds_every_parameter(self):
+    """the card geometry (1024 slots of 256 experts at a 128-token chunk, 256 at 32): every parameter, one block, the staged row"""
+    from test.unit.test_llm_nv_scan import _render_cuda
+    for S in (1024, 256):
+      ph = [UOp.placeholder((S,), dtypes.int32, slot=0), UOp.placeholder((257,), dtypes.int32, slot=1), UOp.placeholder((S,), dtypes.int32, slot=2)]
+      sink = nv_quant._expert_order_kernel.__wrapped__(*ph, experts=256, threads=256)
+      with self.subTest(S=S):
+        self.assertEqual(_globals(sink), (0, 1, 2))
+        src = _render_cuda(sink)
+        self.assertIn("expert_order_nv", src)
+        self.assertRegex(src, rf"__shared__ __align__\(16\) int buf\d+\[{S}\];")
+        self.assertEqual(src.count("__syncthreads();"), 1)
+        self.assertNotIn("blockIdx", src)
+
+  def test_routing(self):
+    """the MoE prefill branch takes the kernel; NV_EXPERT_ORDER=0 = the three generic reduces"""
+    from test.unit.test_qwen4_prefill_experts import TestPrefillBranch
+    t = TestPrefillBranch()
+    on, off = t._names(t._block(), UOp.variable("toks", 1, 128).bind(77)), t._names(t._block(), UOp.variable("toks", 1, 128).bind(77),
+                                                                                       NV_EXPERT_ORDER=0)
+    self.assertEqual(on.count("expert_order_nv"), 1)
+    self.assertNotIn("expert_order_nv", off)
+    self.assertLess(len(on), len(off), (on, off))  # 3 generic reduces -> the sel copy + 1 kernel
+
+class TestSubwarpRows(unittest.TestCase):
+  """the grouped expert gemm with sub-warp rows (16 groups: two rows per warp) == the decode expert gemv up to fp32 rounding (the Q4.5a
+  kernel is bit-exact: its first butterfly step adds zeros; here the first add is real and contracts into the dot's FMA)"""
+  @unittest.skipIf(sys.version_info < (3, 12), "PYTHON emulator float16 needs 3.12+")
+  def test_equals_decode_gemv_on_emulator(self):
+    from test.unit.test_qwen4_prefill_experts import TestGroupedKernel
+    from tinygrad.llm.kernels.amd import Q4_K, IQ4_XS
+    t, rng = TestGroupedKernel(), np.random.default_rng(3)
+    close = functools.partial(np.testing.assert_allclose, rtol=1e-5, atol=1e-3)
+    for ggml_type in (Q4_K, IQ4_XS):
+      with mock.patch.object(nv_quant, "_grouped_expert_kernel", functools.partial(nv_quant._grouped_expert_kernel, subwarp=1)), \
+           mock.patch("test.unit.test_qwen4_prefill_experts.np.testing.assert_array_equal", close):
+        t._run(ggml_type, E=3, O=32, I=512, S=6, pad=2, act_div=1, rng=rng)  # the down shape: 16 groups, one 16-lane row per half-warp
+
+  def _sink(self, subwarp:int, I:int=512) -> UOp:
+    from test.unit.test_qwen4_prefill_experts import TestRenders
+    from tinygrad.llm.kernels.amd import Q4_K
+    r = TestRenders()
+    with mock.patch.object(nv_quant, "_grouped_expert_kernel", functools.partial(nv_quant._grouped_expert_kernel, subwarp=subwarp)):
+      return r._sink(Q4_K, 2048, I, 1024)
+
+  def test_renders_and_binds_every_parameter(self):
+    """the card's ffn_down (Q4_K, 2048 x 512): half the grid, the 16-lane butterfly, every parameter; a 32-group matrix is unchanged"""
+    from test.unit.test_llm_nv_scan import _render_cuda
+    on, off = _render_cuda(self._sink(1)), _render_cuda(self._sink(0))
+    self.assertEqual(_globals(self._sink(1)), tuple(range(6)))
+    self.assertNotIn(", 16)", on)
+    self.assertIn(", 16)", off)
+    self.assertIn("int lidx0 = threadIdx.x; /* 32 */", on)
+    self.assertEqual(_render_cuda(self._sink(1, 2048)), _render_cuda(self._sink(0, 2048)))
+
+def _np_bitmap(scores:np.ndarray, sp:int, pool:int, n_top:int, n_words:int) -> np.ndarray:
+  """update_and_bitmap's words: bit j%32 of word j//32 = pool j in the exact top-n_top of the visible pools (ties: lowest index) or j >= n_vis"""
+  T = scores.shape[0]
+  keep = np.zeros((T, n_words * 32), bool)
+  for t in range(T):
+    nv = (sp + t + 1) // pool
+    bits = scores[t, :nv].view(np.int32)
+    keep[t, sorted(range(nv), key=lambda j: (-int(bits[j]), j))[:n_top]] = True
+    keep[t, nv:] = True
+  return (keep.reshape(T, n_words, 32).astype(np.uint64) << np.arange(32, dtype=np.uint64)).sum(-1).astype(np.uint32)
+
+@contextlib.contextmanager
+def _qsa_emulated(warps:int):
+  from test.unit.test_llm_nv_qsa import emulated
+  with emulated(warps), mock.patch.object(nv_qsa, "_qsa_bitmap_kernel", functools.cache(nv_qsa._qsa_bitmap_kernel.__wrapped__)): yield
+
+@unittest.skipIf(sys.version_info < (3, 12), "the PYTHON emulator")
+class TestQSABitmapOnEmulator(unittest.TestCase):
+  def _run(self, T:int, sp:int, n_top:int, NP:int=256, n_words:int=8, H:int=2, Dk:int=8, pool:int=4, warps:int=1, keys:str="random",
+           sym:int=0, seed:int=0):
+    from test.unit.test_llm_nv_qsa import np_scores
+    rng = np.random.default_rng(seed)
+    q = rng.standard_normal((T, H, Dk)).astype(np.float32) * (0 if keys == "zero_q" else 1)
+    kp = rng.standard_normal((NP * pool, Dk)).astype(np.float32)
+    if keys == "dup": kp[pool - 1::pool] = rng.standard_normal((3, Dk)).astype(np.float32)[rng.integers(0, 3, NP)]
+    n = sym or T
+    with _qsa_emulated(warps):
+      start = UOp.variable("start_pos", 0, NP * pool - 2 * T).bind(sp)
+      qt = Tensor(q, device="PYTHON")
+      if sym: qt = qt[:UOp.variable("toks", 1, T).bind(sym)]
+      words = nv_qsa.qsa_bitmap(qt, Tensor(kp, device="PYTHON"), start, pool, n_top, n_words * 32 * pool)
+      names = {u.arg.name for u in words.uop.toposort() if u.op is Ops.SINK and hasattr(u.arg, "name")}
+      self.assertEqual(names, {"qsa_score_nv", "qsa_bitmap_nv"})
+      got = (words.pad_to(words.max_shape) if sym else words).numpy()[:n]
+    np.testing.assert_array_equal(got, _np_bitmap(np_scores(q[:n], kp, pool), sp, pool, n_top, n_words))
+
+  def test_sparse(self): self._run(12, 500, 16)                       # 125-128 visible pools, top 16, one tile + a partial
+  def test_below_budget(self): self._run(8, 40, 64)                   # every visible pool kept
+  def test_ties(self):
+    self._run(8, 500, 16, keys="dup", seed=3)
+    self._run(4, 300, 16, keys="zero_q")
+  def test_multi_step_sweep_and_ones(self): self._run(9, 700, 32, NP=512, n_words=16, seed=1)  # 1 warp: 128-pool steps; words past them
+  def test_symbolic_chunk(self): self._run(16, 600, 16, sym=11, seed=2)
+  def test_sweep_covers_every_word(self): self._run(16, 0, 2, NP=136, n_words=4)  # no all-ones words: the sweep alone is the sink
+
+@unittest.skipIf(sys.version_info < (3, 12), "the PYTHON emulator")
+class TestQSAIndexerBitmap(unittest.TestCase):
+  def test_matches_generic_graph(self):
+    """QSAIndexer.update_and_bitmap, kernels vs NV_QSA_PREFILL_SELECT=0 on the same cache: identical words over a few chunks, the last
+    one symbolic"""
+    from tinygrad.llm.qsa import QSAIndexer
+    from test.unit.test_llm_nv_qsa import DIM, H, DK, ROPE, POOL, TOPK, THETA, EPS
+    rng, MAXCTX = np.random.default_rng(4), 512  # 4 words: one 1-warp sweep step
+    idx = QSAIndexer(DIM, H, DK, ROPE, THETA, POOL, TOPK, EPS)
+    for lin in (idx.q_proj, idx.k_proj): lin.weight = Tensor(rng.standard_normal(lin.weight.shape).astype(np.float32) / np.sqrt(DIM), device="PYTHON")
+    for nrm in (idx.q_norm, idx.k_norm): nrm.weight = Tensor((1 + 0.3 * rng.standard_normal(DK)).astype(np.float32), device="PYTHON")
+    idx.init_state(MAXCTX, "PYTHON", max_chunk=32)
+    xs = rng.standard_normal((64, DIM)).astype(np.float32)
+    pos = Tensor.arange(MAXCTX + 32, dtype=dtypes.int32).to("PYTHON").contiguous().realize()
+    n_keys = MAXCTX
+    with _qsa_emulated(1):
+      r = 0
+      for T, sym in ((16, 0), (8, 0), (16, 13)):
+        start = UOp.variable("start_pos", 0, MAXCTX - 1).bind(r)
+        got = []
+        for on in (1, 0):
+          x = Tensor(xs[r:r + T][None], device="PYTHON")
+          if sym: x = x[:, :UOp.variable("toks", 1, T).bind(sym)]
+          with Context(NV_QSA_PREFILL_SELECT=on):
+            w = idx.update_and_bitmap(x, start, pos, n_keys)
+            self.assertEqual(any(getattr(u.arg, "name", "") == "qsa_bitmap_nv" for u in w.uop.toposort() if u.op is Ops.SINK), bool(on))
+            got.append((w.pad_to(w.max_shape) if sym else w).numpy()[:sym or T])
+        with self.subTest(start=r, T=T, sym=sym): np.testing.assert_array_equal(got[0], got[1])
+        r += sym or T
+
+class TestQSABitmapRender(unittest.TestCase):
+  def test_renders_and_binds_every_parameter(self):
+    """the card geometry (H 4, Dk 128, pool 4, top_k 2048, 262k window, 128-token chunk): every parameter in order (symbolic start_pos and
+    toks included), the lane unsplit, the word stores"""
+    from test.unit.test_llm_nv_attn import _lower_sm86
+    NP, P, Tm = (262144 + 512) // 4, 4, 128
+    NPpad = -(-NP // 2048) * 2048
+    sp = nv_qsa._unbind(UOp.variable("start_pos", 0, 262143).bind(5))
+    rows = nv_qsa._unbind(UOp.variable("toks", 1, Tm).bind(77))
+    ph = lambda shape, dt, i: UOp.placeholder(shape, dt, slot=i)  # noqa: E731
+    score = nv_qsa._qsa_score_kernel.__wrapped__(ph((Tm, NPpad), dtypes.int32, 0), ph((Tm * 4 * 128,), dtypes.float32, 1),
+                                                 ph((NP * P, 128), dtypes.float32, 2), start_pos=sp, T=nv_qsa.SCORE_TILE, H=4, pool=P,
+                                                 tiles=(rows + 7) // 8, end=sp + rows)
+    pick = nv_qsa._qsa_bitmap_kernel.__wrapped__(ph((Tm, 262144 // 128), dtypes.uint32, 0), ph((Tm, NPpad), dtypes.int32, 1), start_pos=sp,
+                                                 pool=P, n_top=512, rows=rows, end=sp + rows)
+    for sink, n in ((score, 3), (pick, 2)):
+      with self.subTest(sink.arg.name):
+        self.assertEqual(_globals(sink)[:n], tuple(range(n)))
+    s, p = _lower_sm86(score)[1], _lower_sm86(pick)[1]
+    self.assertIn("__launch_bounds__(128)", s)
+    self.assertIn("__launch_bounds__(512)", p)
+    self.assertIn("int lidx0 = threadIdx.x; /* 32 */", p)
+    self.assertIn("4294967295u", p)
 
 if __name__ == "__main__":
   unittest.main()
