@@ -182,6 +182,7 @@ class ContextVar(Generic[T]):
     if key in ContextVar._cache: raise RuntimeError(f"attempt to recreate ContextVar {key}")
     ContextVar._cache[key] = self
     self.value, self.key = getenv(key, default_value), key
+    self.initial = self.value  # Q4.20: the env-derived value, so a lowering's cache salt can tell overrides apart from the environment
   def __bool__(self): return bool(self.value)
   def __eq__(self, x): return self.value == x
   def __ge__(self, x): return self.value >= x
@@ -417,16 +418,26 @@ def diskcache_clear():
   drop_tables = cur.execute("SELECT 'DROP TABLE IF EXISTS ' || quote(name) || ';' FROM sqlite_master WHERE type = 'table';").fetchall()
   cur.executescript("\n".join([s[0] for s in drop_tables] + ["VACUUM;"]))
 
-def diskcache_get(table:str, key:dict|str|int) -> Any:
-  if CACHELEVEL < 1: return None
-  if isinstance(key, (str,int)): key = {"key": key}
+# Q4.20: while a lowering records (PROGRAM_DISKCACHE), every disk-cache read and write it makes is noted as (table, key, sha256 of the
+# pickled value or None): the stored program is served again only while each of those entries still holds the same bytes
+diskcache_deps = threading.local()
+def _note_dep(table:str, key:dict, raw:bytes|None):
+  if (stack:=getattr(diskcache_deps, "stack", None)):
+    stack[-1].append((table, tuple(key.items()), None if raw is None else hashlib.sha256(raw).digest()))
+
+def diskcache_get_raw(table:str, key:dict) -> bytes|None:
   cur = db_connection().cursor()
   try:
     res = cur.execute(f"SELECT val FROM '{table}_{VERSION}' WHERE {' AND '.join([f'{x}=?' for x in key.keys()])}", tuple(key.values()))
   except sqlite3.OperationalError:
     return None  # table doesn't exist
-  if (val:=res.fetchone()) is not None: return pickle.loads(val[0])
-  return None
+  return None if (val:=res.fetchone()) is None else val[0]
+
+def diskcache_get(table:str, key:dict|str|int) -> Any:
+  if CACHELEVEL < 1: return None
+  if isinstance(key, (str,int)): key = {"key": key}
+  _note_dep(table, key, raw:=diskcache_get_raw(table, key))
+  return None if raw is None else pickle.loads(raw)
 
 _db_tables: set[str] = set()
 def diskcache_put(table:str, key:dict|str|int, val:Any, prepickled=False):
@@ -440,7 +451,8 @@ def diskcache_put(table:str, key:dict|str|int, val:Any, prepickled=False):
     cur.execute(f"CREATE TABLE IF NOT EXISTS '{table}_{VERSION}' ({ltypes}, val blob, PRIMARY KEY ({', '.join(key.keys())}))")
     _db_tables.add(table)
   cur.execute(f"REPLACE INTO '{table}_{VERSION}' ({', '.join(key.keys())}, val) VALUES ({', '.join(['?']*len(key))}, ?)",
-              tuple(key.values()) + (val if prepickled else pickle.dumps(val),))
+              tuple(key.values()) + (raw:=val if prepickled else pickle.dumps(val),))
+  _note_dep(table, key, raw)
   conn.commit()
   cur.close()
   return val
