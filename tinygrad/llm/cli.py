@@ -5,6 +5,7 @@ from tinygrad import nn
 from tinygrad.uop.ops import UOp, Ops
 from tinygrad.helpers import partition, DEBUG, Timing, GlobalCounters, Context, fetch, profile_marker, getenv
 from tinygrad.llm.model import Transformer
+from tinygrad.codegen import PROGRAM_DISKCACHE, program_diskcache_report
 if TYPE_CHECKING:
   import jinja2
   from tinygrad.llm.vision import VisionEncoder
@@ -224,6 +225,7 @@ def main():
     server = LLMServer(('127.0.0.1', args.serve), model, model_name, tok, template, mtp=args.mtp,
                        state_cache_mb=STATE_CACHE_MB if args.state_cache else 0, vision=enc)
     faulthandler.cancel_dump_traceback_later()
+    if PROGRAM_DISKCACHE: print(program_diskcache_report(), flush=True)  # Q4.20: what the warm-up lowered vs read back
     server.serve_forever()
 
   # do benchmark

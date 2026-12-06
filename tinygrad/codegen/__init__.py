@@ -553,9 +553,7 @@ def _disk_to_program(ast:UOp, renderer:Renderer) -> UOp:
   return prg
 
 def program_diskcache_report() -> str:
-  ret = "program diskcache: " + ", ".join(f"{k} {v}" for k, v in program_diskcache_stats.items()) + " (this process)"
-  if DEBUG >= 1: print(ret)
-  return ret
+  return "program diskcache: " + ", ".join(f"{k} {v}" for k, v in program_diskcache_stats.items()) + " (this process)"
 
 to_program_cache: dict[tuple, UOp] = {}
 def to_program(ast:UOp, renderer:Renderer) -> UOp:
