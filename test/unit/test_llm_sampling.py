@@ -438,6 +438,6 @@ class TestNVSpecAccept(unittest.TestCase):
   @unittest.skipIf(sys.version_info < (3, 12), "the PYTHON emulator")
   def test_lookup_full_accept(self): self._check_lookup(2048, 3, 20, 0.95, full=True)
   @unittest.skipIf(sys.version_info < (3, 12), "the PYTHON emulator")
-  def test_lookup_top_k_1_draft_is_argmax(self): self._check_lookup(2048, 2, 1, 1.0, full=True)  # Q4.14: p's cut is one key, the draft's rows all masked
+  def test_lookup_top_k_1_draft_is_argmax(self): self._check_lookup(2048, 2, 1, 1.0, full=True)  # Q4.14: p's cut is one key: all-masked rows
   @unittest.skipIf(sys.version_info < (3, 12), "the PYTHON emulator")
   def test_lookup_partial_block_vocab(self): self._check_lookup(3000, 2, 50, 0.9, full=False)  # Q4.14: 3000 = one full block + a partial one

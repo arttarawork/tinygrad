@@ -111,14 +111,15 @@ def video_pairs(data:bytes, fps:float = 2.0, max_frames:int = 32, max_pixels:int
     except (ValueError, KeyError, IndexError, TypeError, AttributeError, OverflowError) as e:
       raise ValueError(f"not a video: {probe.stderr.decode(errors='replace')[:200]}") from e
     if width <= 0 or height <= 0: raise ValueError(f"not a video: bad frame size {width}x{height}")
-    if not formats & VIDEO_FORMATS: raise ValueError(f"unsupported video container {sorted(formats)}")  # a playlist could make ffmpeg open other files
+    if not formats & VIDEO_FORMATS: raise ValueError(f"unsupported video container {sorted(formats)}")  # a playlist opens other files
     h_bar, w_bar = smart_resize(height, width, factor=FACTOR, min_pixels=min(min_pixels, max_pixels), max_pixels=max_pixels)
     try: duration = float(info.get("format", {}).get("duration", 0.0))
     except ValueError: duration = 0.0
     if duration != duration or not -1.0 < duration < MAX_VIDEO_SECONDS: raise ValueError(f"not a video: bad duration {duration}")
     # ponytail: an unknown duration keeps `fps` and -frames:v truncates a long clip to its first max_frames frames
     rate = min(fps, max_frames / duration) if duration > 0 else fps
-    dec = subprocess.run([ffmpeg, "-v", "error", "-nostdin", "-protocol_whitelist", "file", "-i", f.name, "-an", "-vf", f"fps={rate!r},scale={w_bar}:{h_bar}:flags=bicubic",
+    dec = subprocess.run([ffmpeg, "-v", "error", "-nostdin", "-protocol_whitelist", "file", "-i", f.name, "-an",
+                          "-vf", f"fps={rate!r},scale={w_bar}:{h_bar}:flags=bicubic",
                           "-frames:v", str(max_frames), "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"], capture_output=True, timeout=600)
   n = len(dec.stdout) // (h_bar * w_bar * 3)
   if dec.returncode != 0 or n == 0: raise ValueError(f"video does not decode: {dec.stderr.decode(errors='replace')[:200]}")
