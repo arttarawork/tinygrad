@@ -1760,6 +1760,7 @@ NV_HC_PREFILL_TILE = ContextVar("NV_HC_PREFILL_TILE", 16)  # tokens per warp of 
 NV_HC_DOWN_ONE = ContextVar("NV_HC_DOWN_ONE", 1)
 
 PLE_EMBED_BUF = ContextVar("PLE_EMBED_BUF", 1)  # Q4.7: PLEModule.embed writes a persistent realized buffer; 0 = a fresh Tensor per call
+PLE_PRETOUCH = ContextVar("PLE_PRETOUCH", 1)  # Q4.12: PLETable.from_ref reads the whole table once at load; 0 = pages fault in on first use
 NV_HC_FFN_FOLD = ContextVar("NV_HC_FFN_FOLD", 1)  # Q4.6a: decode/VERIFY expert sum + shared expert + hc combine in one reduce; 0 = two kernels
 HC_GDN_PREP = ContextVar("HC_GDN_PREP", 1)  # Q4.5b: HCGatedDeltaNetBlock's prefill chunk on nv_gdn_prep's kernels; 0 = the generic glue
 
@@ -2033,7 +2034,12 @@ class PLETable:
     path, offset, shape, ggml_type = ref
     if ggml_type != 20: raise NotImplementedError(f"per_layer_token_embd: ggml type {ggml_type} is not supported (IQ4_NL = 20 only)")
     rows, width = shape
-    return PLETable(np.memmap(path, dtype=np.uint8, mode="r", offset=offset, shape=(rows * (width // 32) * 18,)), width)
+    raw = np.memmap(path, dtype=np.uint8, mode="r", offset=offset, shape=(rows * (width // 32) * 18,))
+    # Q4.12: a row read is a random page of the 10.7 GiB map, ~100 us from disk on first touch (16 per token: a cold server prefilled at
+    # half speed and lost 2.5-4.5 ms per decode iteration with the card idle). One sequential pass makes every page resident up front.
+    if PLE_PRETOUCH.value:
+      for i in range(0, raw.size, 1 << 26): raw[i:i + (1 << 26)].max()
+    return PLETable(raw, width)
   def rows(self, ids:list[int]) -> np.ndarray:
     """(len(ids), width) float32: IQ4_NL block = fp16 d + 16 bytes, value j = d*kvalues[lo nibble j], value 16+j = d*kvalues[hi nibble j]"""
     import numpy as np
