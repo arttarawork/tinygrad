@@ -220,7 +220,7 @@ def _gdn_conv_decode_kernel(conv_out:UOp, conv_state:UOp, qkv:UOp, weight:UOp, *
 @functools.cache
 def _gdn_decode_kernel(z:UOp, state:UOp, conv_out:UOp, beta_alpha:UOp, dt_bias:UOp, ssm_a:UOp, gate:UOp, norm_weight:UOp, *rest:UOp,
                        start_pos:UOp, k_heads:int, qk_eps:float, norm_eps:float, lanes:int=32, row_tile:int=8, tokens:int=1, q8:bool=False,
-                       sigmoid_gate:bool=False) -> UOp:
+                       sigmoid_gate:bool=False, gate_offset:int=0) -> UOp:
   """model.py's decode graph from conv_out on, per (b, v-head h): q/k = conv_out's k-head h % k_heads l2-normalized (q * key_dim^-0.5),
   v = conv_out's v channels, beta = sigmoid(beta) in its own dtype, alpha = exp(softplus(alpha + dt_bias) * ssm_a), the fused scan's
   one-token step on state (B,H,V,K) in place (zeroed at start_pos 0), then z (B,H*V) = rmsnorm(core) * norm_weight * SiLU(sum_p gate)
@@ -290,8 +290,8 @@ def _gdn_decode_kernel(z:UOp, state:UOp, conv_out:UOp, beta_alpha:UOp, dt_bias:U
       squares = _added(partial[w if tokens == 1 else t*waves + w].load() for w in range(waves))
     inv = (squares * (1/value_dim) + norm_eps).rsqrt()  # nn.RMSNorm: x * (mean(x^2) + eps).rsqrt(), then * weight
     def act(g:UOp) -> UOp: return g.sigmoid() if sigmoid_gate else g.silu()
-    zh = [(o*inv*norm_weight[row].load() * act(_added(gt[r, h*value_dim + row, p].load() for p in range(parts)))).cast(z.dtype)
-          for row,o in zip(rows, outs)]
+    zh = [(o*inv*norm_weight[row].load() * act(_added(gt[r, (gate_offset + h*value_dim + row) if gate_offset else (h*value_dim + row), p].load()
+           for p in range(parts)))).cast(z.dtype) for row,o in zip(rows, outs)]
     z_stores += [z[r, (h*value_dim + row).valid(lane.eq(0))].store(x) for row, x in zip(rows, zh)]
     if q8:
       assert xq is not None and xd is not None  # the q8 outputs' optional srcs (mypy)
@@ -325,7 +325,7 @@ def _split_k_partials(t:Tensor) -> Tensor:
 
 def _decode_lanes(device) -> int: return 32 if isinstance(device, str) and device.split(":")[0] == "NV" else 1  # off NV only the CPU tests
 
-def gdn_decode(qkv:Tensor, out_gate:Tensor, beta_alpha:Tensor|tuple[Tensor, Tensor], conv_state:Tensor, state:Tensor, conv_weight:Tensor,
+def gdn_decode(qkv:Tensor, out_gate:Tensor|None, beta_alpha:Tensor|tuple[Tensor, Tensor], conv_state:Tensor, state:Tensor, conv_weight:Tensor,
                norm_weight:Tensor, dt_bias:Tensor, ssm_a:Tensor, start_pos:UOp, k_heads:int, qk_eps:float, norm_eps:float,
                track:tuple[Tensor, Tensor]|None=None, q8:bool=False, sigmoid_gate:bool=False) -> Tensor|tuple[Tensor, Tensor, Tensor]:
   """One GatedDeltaNet decode token (T == 1) -- T4.132: or a run of T <= GDN_DECODE_TOKENS tokens, sequential inside the kernels -- from
@@ -359,7 +359,9 @@ def gdn_decode(qkv:Tensor, out_gate:Tensor, beta_alpha:Tensor|tuple[Tensor, Tens
     else:
       from tinygrad.llm.kernels.nv_dense import nv_f16_gemv_raw  # nv_dense imports this module
       beta_alpha = nv_f16_gemv_raw(w, x, 2*cast(int, heads))
-  outs = Tensor.custom_kernel(conv_out, conv_state, _split_k_partials(qkv), conv_weight, *gemv, *conv_track, bound,
+  qkv_p = _split_k_partials(qkv)
+  gate_p, gate_offset = (qkv_p, cast(int, channels)) if out_gate is None else (_split_k_partials(out_gate), 0)
+  outs = Tensor.custom_kernel(conv_out, conv_state, qkv_p, conv_weight, *gemv, *conv_track, bound,
                               fxn=functools.partial(_gdn_conv_decode_kernel, start_pos=var, lanes=lanes, tokens=tokens, gemv=bool(gemv)))
   conv_out, beta_alpha = outs[0], outs[4] if gemv else cast(Tensor, beta_alpha)
   z = Tensor.empty(batch*tokens, heads*value_dim, dtype=dtypes.float16, device=device)
@@ -368,8 +370,9 @@ def gdn_decode(qkv:Tensor, out_gate:Tensor, beta_alpha:Tensor|tuple[Tensor, Tens
   xq8 = (Tensor.empty(batch*tokens, heads*value_dim//32, 8, dtype=dtypes.uint32, device=device),
          Tensor.empty(batch*tokens, heads*value_dim//32, dtype=dtypes.float32, device=device)) if q8 else ()
   res = Tensor.custom_kernel(z, state, conv_out, beta_alpha.reshape(batch*tokens, 2*heads), dt_bias, ssm_a,
-                             _split_k_partials(out_gate), norm_weight, *xq8, *state_track, bound,
+                             gate_p, norm_weight, *xq8, *state_track, bound,
                              fxn=functools.partial(_gdn_decode_kernel, start_pos=var, k_heads=k_heads, qk_eps=qk_eps, norm_eps=norm_eps, lanes=lanes,
-                                                   tokens=tokens, q8=q8, sigmoid_gate=sigmoid_gate))
+                                                   tokens=tokens, q8=q8, sigmoid_gate=sigmoid_gate,
+                                                   **({"gate_offset": gate_offset} if gate_offset else {})))
   z = res[0].reshape(batch, tokens, heads*value_dim)
   return (z, res[8], res[9]) if q8 else z

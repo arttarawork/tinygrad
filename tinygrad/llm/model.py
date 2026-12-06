@@ -728,6 +728,10 @@ NV_SHEXP_FOLD = ContextVar("NV_SHEXP_FOLD", 1)
 # Q4.16: reuse nv_shexp_gate_up at decode/VERIFY widths (T <= NV_SMALL_T): ONE Q8_0 decode gemv over the adjacent gate|up rows + merged
 # ffn_act_q8 over its split-K partials, replacing two separate linear_q8_0_nv launches. 0 = today's two-gemv path.
 NV_SHEXP_DECODE_FOLD = ContextVar("NV_SHEXP_DECODE_FOLD", 1)
+# Q4.16: run HCGatedDeltaNetBlock's attn_qkv + attn_gate as ONE decode gemv over the unsplit attn_qkv_gate weight (nv_qkv_gate, built in
+# prepare_nv_decode before row-slicing); gdn_decode reads qkv from rows [:conv_channels] and gate from [conv_channels:] of the same partials.
+# 0 = today's two-gemv path.
+NV_GDN_QKV_GATE_FOLD = ContextVar("NV_GDN_QKV_GATE_FOLD", 1)
 
 # T4.141: the same fused kernels at a PREFILL chunk's padded width (nv_prefill_tokens): every norm site (attention q/k/v, the head,
 # ffn_norm with the residual add, GDN's attn_norm) and the FFN activation hand the IMMA gemms (kernels/nv_gemm.py) their q8 activations,
@@ -1421,6 +1425,7 @@ class MLATransformerBlock(FFNBlock):
 class GatedDeltaNetBlock(FFNBlock):
   nv_decode_weights: tuple[Tensor, Tensor, Tensor, Tensor]|None = None  # T4.123f+g, set by prepare_nv_decode
   nv_beta_alpha_weight: Tensor|None = None  # T4.127b: ssm_beta+ssm_alpha concatenated fp16 weight, set by prepare_nv_decode
+  nv_qkv_gate: Linear|None = None  # Q4.16: unsplit attn_qkv_gate packed Linear for decode/VERIFY (HCGatedDeltaNetBlock.prepare_nv_decode)
   def __init__(self, config:TransformerConfig, ssm:SSMConfig):
     super().__init__(config)
     self.head_k_dim, self.num_k_heads, self.num_v_heads = ssm.state_size, ssm.group_count, ssm.time_step_rank
@@ -1531,7 +1536,10 @@ class GatedDeltaNetBlock(FFNBlock):
       # T4.146: the scan kernel also emits ssm_out's q8 activations when ssm_out reads them (an NV-quantized Linear: nv_q8_linear)
       q8 = bool(GDN_DECODE_Q8.value and self.head_v_dim % 32 == 0 and self.ssm_out.ggml_type in NV_QUANT_TYPES
                 and nv_quant_supported(self.ssm_out.weight.device))
-      res = nv_gdn_decode(self.attn_qkv(x), self.attn_gate(x), beta_alpha, self.conv_state, self.recurrent_state,
+      qg = nv_q8_linear(self.nv_qkv_gate, x) if (NV_GDN_QKV_GATE_FOLD.value and self.nv_qkv_gate is not None
+                                                 and nv_quant_supported(x.device)) else None
+      qkv_in, gate_in = (qg, None) if qg is not None else (self.attn_qkv(x), self.attn_gate(x))
+      res = nv_gdn_decode(qkv_in, gate_in, beta_alpha, self.conv_state, self.recurrent_state,
                           *self.nv_decode_weights, start_pos, k_heads=self.num_k_heads, qk_eps=1e-6, norm_eps=self.ssm_norm.eps,
                           track=self.spec_track if capture else None, q8=q8, sigmoid_gate=self.config.gdn_sigmoid_gate)
       assert not capture or T - 1 <= cast(tuple[Tensor, Tensor], self.spec_track)[1].shape[0], f"{T=}: more tokens than spec_track slots"
@@ -2006,6 +2014,17 @@ class HCGatedDeltaNetBlock(HCBlockMixin, GatedDeltaNetBlock):
     for lin in (self.attn_qkv, self.attn_gate, self.ssm_beta, self.ssm_alpha): lin.use_custom_quant = False
   _attn_fp16 = True
   def prepare_nv_decode(self) -> None:
+    # Q4.16 (NV_GDN_QKV_GATE_FOLD): keep the unsplit attn_qkv_gate as one packed Linear when attn_qkv and attn_gate are back-to-back row
+    # slices of the same GGUF tensor (_qwen4_state_dict), so decode/VERIFY runs one gemv instead of two. Built BEFORE the loop below replaces
+    # attn_qkv/attn_gate.weight with packed views.
+    if nv_quant_supported(self.attn_qkv.weight.device):
+      qu, gu = self.attn_qkv.weight.uop, self.attn_gate.weight.uop
+      if (qu.op is Ops.SHRINK and gu.op is Ops.SHRINK and qu.src[0] is gu.src[0]
+          and qu.marg == ((0, self.attn_qkv.out_features), (0, self.attn_qkv.in_features))
+          and gu.marg == ((self.attn_qkv.out_features, self.attn_gate.out_features), (0, self.attn_gate.in_features))):
+        merged = Linear(self.attn_qkv.in_features, self.attn_qkv.out_features + self.attn_gate.out_features, bias=False)
+        merged.set_quantized(Tensor(qu.src[0]))
+        if merged.ggml_type in NV_QUANT_TYPES: self.nv_qkv_gate = merged
     # Q4.4c: each row slice of a merged ggml tensor gets packed views of its own rows (set_quantized's rows), so the NV decode gemv runs it
     for lin in (self.attn_qkv, self.attn_gate):
       if nv_quant_supported(lin.weight.device) and (u := lin.weight.uop).op is Ops.SHRINK and u.marg[1] == (0, lin.in_features):  # marg: (off, size)
