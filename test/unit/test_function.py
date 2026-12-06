@@ -663,5 +663,16 @@ class TestSliceOps(unittest.TestCase):
         self.assertEqual(slice_ops(flags, n), n.op_in_backward_slice_with_self(Ops.PARAM) | n.op_in_backward_slice_with_self(Ops.BUFFER) << 1)
     self.assertTrue({2, 3} <= set(flags.values()))
 
+  def test_early_exit_search_matches_slice(self):
+    # Q4.19: op_in_backward_slice_with_self without a cached slice (the early-exit search) == with one, hit and miss, self included
+    a, b = Tensor([1., 2, 3]).realize(), Tensor([4., 5, 6]).realize()
+    root = ((a + b).contiguous() * a + (b * 2).contiguous()).uop
+    for n in root.toposort():
+      for ops in ((Ops.BUFFER,), (Ops.CONTIGUOUS,), (Ops.MUL, Ops.PARAM), (Ops.INDEX,), (n.op,)):
+        n.__dict__.pop("backward_slice", None)
+        fast = n.op_in_backward_slice_with_self(*ops)
+        self.assertEqual(fast, n.op in ops or any(x.op in ops for x in n.backward_slice), (n.op, ops))
+        self.assertEqual(fast, n.op_in_backward_slice_with_self(*ops))  # now through the cached slice
+
 if __name__ == '__main__':
   unittest.main()
