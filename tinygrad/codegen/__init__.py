@@ -2,7 +2,7 @@ from dataclasses import replace, dataclass
 import itertools, functools, hashlib, os, pathlib, pickle, re, sys
 from tinygrad.helpers import DISABLE_FAST_IDIV, TRANSCENDENTAL, SPEC, DEBUG, VIZ, IMAGE, NOOPT, EMULATED_DTYPES, NOLOCALS, USE_TC
 from tinygrad.helpers import ALLOW_TF32, DEFAULT_FLOAT, DEFAULT_INT, NUM_CPU_THREADS, TC_SELECT, TC_OPT, TracingKey, Context, panic
-from tinygrad.helpers import ContextVar, CACHELEVEL, CAPTURE_PROCESS_REPLAY, diskcache_deps, diskcache_get_raw, diskcache_put
+from tinygrad.helpers import ContextVar, CACHELEVEL, CCACHE, CAPTURE_PROCESS_REPLAY, diskcache_deps, diskcache_get_raw, diskcache_put
 from tinygrad.uop.ops import PatternMatcher, graph_rewrite, UOp, Ops, UPat, rewrite_group, KernelInfo, ProgramInfo, GroupOp, AxisType
 from tinygrad.uop.weak import pm_lower_weak, pm_commit_weak, pm_cast_const
 from tinygrad.uop.render import pyrender
@@ -506,7 +506,9 @@ def to_program_key(ast:UOp, renderer:Renderer) -> tuple:
 # BEAM and the compile cache: lowering reads the disk cache (beam_search winners, compile_cached binaries). Every read and write a
 # lowering makes is recorded with a digest of the value (helpers.diskcache_deps); a stored program is served only while every one of
 # those entries still holds the same bytes, so a new, changed or purged BEAM winner (or compile entry) relowers.
-_SALT_EXCLUDE = {"PROGRAM_DISKCACHE"}  # the switch itself: the disk path only runs when it is on
+# not in the salt: the switch itself; ALLOW_DEVICE_USAGE (do_to_program forces 0, and compile workers hold it at 0 for good, so parent and
+# workers would never share an entry); TRACK_MATCH_STATS (statistics only, also pinned in workers); STARTUP_STACKS (read once in llm/cli.py)
+_SALT_EXCLUDE = {"PROGRAM_DISKCACHE", "ALLOW_DEVICE_USAGE", "TRACK_MATCH_STATS", "STARTUP_STACKS"}
 program_diskcache_stats: dict[str, int] = {"hits": 0, "misses": 0, "stale": 0, "stores": 0, "errors": 0}
 
 @functools.cache
@@ -521,9 +523,10 @@ def _source_salt() -> tuple[str, frozenset[str]]:
 def _program_disk_key(ast:UOp, renderer:Renderer) -> dict:
   src_hash, names = _source_salt()
   ren, comp = type(renderer), type(getattr(renderer, "compiler", None))
-  parts = (ast.key.hex(), f"{ren.__module__}.{ren.__qualname__}", repr(renderer.target), f"{comp.__module__}.{comp.__qualname__}",
+  # ast.tag is not part of UOp.key, and do_to_program skips the optimizer for a tagged sink
+  parts = (ast.key.hex(), ast.tag is None, f"{ren.__module__}.{ren.__qualname__}", repr(renderer.target), f"{comp.__module__}.{comp.__qualname__}",
            getattr(getattr(renderer, "compiler", None), "cachekey", None), sys.version, src_hash,
-           sorted((k, v) for k, v in os.environ.items() if k in names),
+           sorted((k, v) for k, v in os.environ.items() if k in names and k not in _SALT_EXCLUDE),
            sorted((k, repr(v.value)) for k, v in ContextVar._cache.items() if k not in _SALT_EXCLUDE and v.value != v.initial))
   return {"key": hashlib.sha256(repr(parts).encode()).hexdigest()}
 
@@ -561,7 +564,8 @@ def to_program(ast:UOp, renderer:Renderer) -> UOp:
   if (prg:=to_program_cache.get(key:=to_program_key(ast, renderer))) is None:
     # nested lowerings (BEAM candidates inside a lowering) and BEAM candidates in workers (get_optimized_ast(name_override="test"), tagged)
     # stay off the disk
-    use_disk = PROGRAM_DISKCACHE and CACHELEVEL >= 2 and not VIZ and not CAPTURE_PROCESS_REPLAY and not getattr(diskcache_deps, "stack", None) \
+    use_disk = PROGRAM_DISKCACHE and CCACHE and CACHELEVEL >= 2 and not VIZ and not CAPTURE_PROCESS_REPLAY \
+      and not getattr(diskcache_deps, "stack", None) \
       and not (ast.op is Ops.SINK and ast.tag is not None and isinstance(ast.arg, KernelInfo) and ast.arg.name == "test")
     to_program_cache[key] = prg = _disk_to_program(ast, renderer) if use_disk else do_to_program(ast, renderer)
   return prg

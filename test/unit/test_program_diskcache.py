@@ -126,6 +126,24 @@ class TestProgramDiskcache(unittest.TestCase):
     self.assertEqual(k1, cg._program_disk_key(ast, ren))
     with Context(Q420_LAZY_TEST_VAR=1): self.assertNotEqual(k1, cg._program_disk_key(ast, ren))
 
+  def test_review_fixes(self):
+    # Gemini's review of 9626a825d: tag in the key; worker-pinned and serve-only knobs out of the salt; CCACHE=0 keeps off the disk
+    from unittest.mock import patch
+    ast, ren = self.plain_ast()
+    k = cg._program_disk_key(ast, ren)
+    self.assertEqual(ast.key, ast.rtag("x").key)
+    self.assertNotEqual(k, cg._program_disk_key(ast.rtag("x"), ren))
+    tms = helpers.ContextVar._cache["TRACK_MATCH_STATS"].value
+    with Context(ALLOW_DEVICE_USAGE=0, TRACK_MATCH_STATS=tms + 1): self.assertEqual(k, cg._program_disk_key(ast, ren))
+    with patch.dict(os.environ, {"STARTUP_STACKS": "5"}): self.assertEqual(k, cg._program_disk_key(ast, ren))
+    with patch.dict(os.environ, {"BEAM_UPCAST_MAX": "3"}): self.assertNotEqual(k, cg._program_disk_key(ast, ren))
+    self.calls = 0
+    with Context(PROGRAM_DISKCACHE=1, CCACHE=0):
+      cg.to_program(ast, ren)
+      cg.to_program_cache.clear()
+      cg.to_program(ast, ren)
+    self.assertEqual((self.calls, cg.program_diskcache_stats["stores"], cg.program_diskcache_stats["hits"]), (2, 0, 0))
+
   def test_salt_source(self):
     ast, ren = self.plain_ast()
     self.calls = 0
