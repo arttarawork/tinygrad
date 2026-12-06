@@ -712,6 +712,7 @@ class PLEConfig:
 # this many tokens -- nv_q8_linear's dp4a gemv batch cap (kernels/nv_quant.py: tokens > 4 take the gemm/generic path), the same
 # run the GDN decode kernels cover (GDN_DECODE_TOKENS) -- i.e. a decode step (1) or speculative decoding's VERIFY (<= k+1).
 NV_SMALL_T = 4
+NV_MTP_EH_GEMM = ContextVar("NV_MTP_EH_GEMM", 1)  # Q4.11: the Qwen4 MTP head's eh_proj on the prefill gemm (0 = generic matmul)
 # Q4.4c: qwen4exp's routed experts of a decode step as sel-indexed NV q8 gemvs (FFNBlock._nv_experts); 0 = the generic gather + matmul
 NV_EXPERT_GEMV = ContextVar("NV_EXPERT_GEMV", 1)
 # Q4.5a: qwen4exp's routed experts of a PREFILL chunk as expert-grouped NV q8 gemms (FFNBlock._nv_experts_prefill); 0 = the generic graph
@@ -2454,6 +2455,10 @@ class Qwen4MTPHead(MTPHead):
     # generic dequant matmul (2-3.4 ms per speculative iteration on the card); one call per position keeps it on the gemv.
     if isinstance(T, int) and 1 < T <= NV_SMALL_T and cast(int, B) * cast(int, hc) <= 4 and nv_quant_supported(dev):
       return Tensor.cat(*[self.eh_proj(x[:, t:t+1]) for t in range(T)], dim=1).reshape(B, T, cast(int, hc) * cast(int, E))
+    # Q4.11: a prefill chunk or a wide rewrite as (B, T*hc, 2E) rows -- the tensor-core gemm reads a 4D x as hc = 4 tokens and declines
+    # (the generic dequant matmul). NV_MTP_EH_GEMM=0 = the old path
+    if NV_MTP_EH_GEMM.value and nv_quant_supported(dev) and not (isinstance(T, int) and T <= NV_SMALL_T):
+      return self.eh_proj(x.reshape(B, T * hc, 2 * E)).reshape(B, T, cast(int, hc) * cast(int, E))
     return self.eh_proj(x).reshape(B, T, cast(int, hc) * cast(int, E))
 
 def spec_accept_tensor(draft_ids:Tensor, q_logits:Tensor, p_logits:Tensor, temperature:float|Tensor, u_accept:Tensor, u_sample:Tensor,
