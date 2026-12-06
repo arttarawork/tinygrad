@@ -196,5 +196,49 @@ class TestGDNQkvGateFold(unittest.TestCase):
         src = _render_cuda(dec_sink)
         self.assertIn("__shfl_xor_sync", src)
 
+@unittest.skipIf(__import__("sys").version_info < (3, 12), "PYTHON emulator float16 needs 3.12+")
+class TestHCUpMixCoop(unittest.TestCase):
+  """Lever #2 (NV_HC_UP_MIX_COOP): cooperative per-warp q8 pack + warp-reduce output pack in hc_up_mix_nv == old pack bit-for-bit."""
+  def test_bit_identical_to_old_and_three_kernels(self):
+    from tinygrad.llm.kernels.nv_quant import q8_quantize
+    from tinygrad.llm.kernels.amd import Q6_K
+    from test.unit.test_qwen4_decode_glue import TestHCUpMix
+    helper = TestHCUpMix()
+    for T, inject, fp16, up_type in ((1, True, False, Q6_K), (2, True, True, Q8_0), (1, False, False, Q6_K)):
+      with self.subTest(T=T, inject=inject, fp16=fp16, up_type=up_type), Context(DEV="PYTHON"):
+        m = helper._mixer(inject, up_type)
+        res = Tensor(np.random.default_rng(30 + T).standard_normal((1, T, helper.HC * helper.DIM)).astype(np.float32)).realize()
+        outs = []
+        for ctx in ({"NV_HC_UP_MIX": 0}, {"NV_HC_UP_MIX": 1, "NV_HC_UP_MIX_COOP": 0}, {"NV_HC_UP_MIX": 1, "NV_HC_UP_MIX_COOP": 1}):
+          with helper._emulated(), Context(**ctx):
+            mixed, inj = m(res, fp16)
+            q, s = q8_quantize(mixed, T, helper.DIM)
+            outs.append([t.numpy() for t in (mixed, q, s, *([] if inj is None else [inj]))])
+        for label, ref in (("three_kernels", outs[0]), ("old_hc_up_mix", outs[1])):
+          for a, b in zip(outs[2], ref): np.testing.assert_array_equal(a, b, err_msg=f"vs {label}")
+        self.assertTrue(np.isfinite(outs[2][0].astype(np.float32)).all() and np.abs(outs[2][0]).max() > 0)
+
+  def test_renders_compact_and_binds_globals(self):
+    from test.unit.test_llm_nv_scan import _render_cuda
+    from tinygrad.llm.kernels import nv_hc
+    from tinygrad.llm.kernels.amd import Q6_K
+    f32, u32, f16, u8, u16 = dtypes.float32, dtypes.uint32, dtypes.float16, dtypes.uint8, dtypes.uint16
+    hc, dim, rank = 4, 2048, 256
+    for T, fp16, n_inject, up_type in ((1, True, hc, Q6_K), (3, False, hc, Q8_0), (1, False, 0, Q8_0), (2, True, 0, Q6_K)):
+      raw = _ph((hc*dim*210//2,), u16, 4) if up_type == Q6_K else _ph((hc*dim*rank//32*34,), u8, 4)
+      ps = [_ph((T, dim), f32, 0), _ph((T, dim//32, 8), u32, 1), _ph((T, dim//32), f32, 2), _ph((T, rank+n_inject, 8), f32, 3), raw,
+            _ph((T, hc*dim), f32, 5), _ph((T, hc), f32, 6), _ph((hc*dim,), f32, 7)]
+      if fp16: ps.append(_ph((T, dim), f16, len(ps)))
+      if n_inject: ps.append(_ph((T, n_inject), f32, len(ps)))
+      with self.subTest(T=T, fp16=fp16, n_inject=n_inject, up_type=up_type):
+        sink_on = nv_hc._hc_up_mix_kernel(*ps, tokens=T, hc=hc, dim=dim, C=8, ggml_type=up_type, n_inject=n_inject, fp16=fp16, coop=True)
+        sink_off = nv_hc._hc_up_mix_kernel(*ps, tokens=T, hc=hc, dim=dim, C=8, ggml_type=up_type, n_inject=n_inject, fp16=fp16, coop=False)
+        self.assertEqual(_bound_globals(sink_on), tuple(range(len(ps))))
+        src_on, src_off = _render_cuda(sink_on), _render_cuda(sink_off)
+        for frag in ("int lidx0 = threadIdx.x; /* 32 */", "__shfl_xor_sync", "__fadd_rn", "__syncthreads", "__dp4a"):
+          self.assertIn(frag, src_on)
+        # cooperative pack drops 7/8 of per-thread q8 pack + 31 serial maxes on both sa and sm: substantially smaller rendered CUDA
+        self.assertLess(len(src_on.splitlines()), len(src_off.splitlines()))
+
 if __name__ == "__main__":
   unittest.main()
