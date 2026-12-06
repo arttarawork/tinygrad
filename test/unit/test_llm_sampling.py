@@ -252,12 +252,12 @@ class TestNVSpecAccept(unittest.TestCase):
   against the generic spec_accept_tensor (on CPU) from the same explicit uniforms: (m, final) must be EQUAL. Each case forces one branch:
   full accept, a reject at 0 / in the middle, a draft outside the top_k cut, the zero-residual fallback (p == q, no cut), top_p cutting
   inside top_k; vocabularies of one and two blocks (2048, 4096), k = 1, 2, 3."""
-  def _check(self, vocab:int, k:int, top_k:int, top_p:float, case:str, B:int=1) -> tuple[list, list]:
+  def _check(self, vocab:int, k:int, top_k:int, top_p:float, case:str, B:int=1, shift:float=0.0) -> tuple[list, list]:
     import numpy as np
     from tinygrad.llm.model import spec_accept_tensor
     from tinygrad.llm.kernels.nv_sample import nv_spec_accept
     rng = np.random.default_rng(vocab + k)
-    p = (rng.standard_normal((B, k + 1, vocab)) * 0.4).astype(np.float32)
+    p = (rng.standard_normal((B, k + 1, vocab)) * 0.4 + shift).astype(np.float32)
     q = p[:, :k].copy() if case == "fallback" else (rng.standard_normal((B, k, vocab)) * 0.4).astype(np.float32)
     d = p[:, :k].argmax(-1).astype(np.int32)  # p's mode: in every cut, p(d) > q(d) -> accepted at u = 0.5
     ua = np.full((B, k), 0.5, np.float32)
@@ -293,6 +293,11 @@ class TestNVSpecAccept(unittest.TestCase):
   def test_zero_residual_fallback(self): self._check(2048, 2, 0, 1.0, "fallback")
   @unittest.skipIf(sys.version_info < (3, 12), "the PYTHON emulator")
   def test_top_p_inside_top_k(self): self._check(2048, 1, 50, 0.2, "top_p")
+  @unittest.skipIf(sys.version_info < (3, 12), "the PYTHON emulator")
+  def test_negative_logits_filter_off(self):
+    # every logit < 0 (the ordered keys' negative half) and a filter that is present but off (top_k 0, top_p 1): nothing is clipped, so the
+    # draft at row 1 (q(d) ~0.6 >> p(d)) is rejected and the redraw ranges over the whole vocabulary, equal to the generic graph
+    self._check(3000, 2, 0, 1.0, "middle", shift=-30.0)
 
   @unittest.skipIf(sys.version_info < (3, 12), "the PYTHON emulator")
   def test_statistical_marginal_matches_filtered_p(self):

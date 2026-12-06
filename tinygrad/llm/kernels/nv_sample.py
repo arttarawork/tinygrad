@@ -262,9 +262,12 @@ def _block_reduce(v:UOp, warp:UOp, lane:UOp, slot:int, add:bool) -> UOp:
   sv = sv.after(sv[warp.valid(lane.eq(0))].store(v).barrier())
   return functools.reduce(op, [sv[w].load() for w in range(WARPS)])
 
-def _scaled(lv:UOp, t:UOp, cut:UOp|None) -> UOp:
-  s = lv / t
-  return s if cut is None else (_ordered(lv) >= cut).where(s, -math.inf)
+def _scaled(lv:UOp, t:UOp, cut:UOp) -> UOp: return (_ordered(lv) >= cut).where(lv / t, -math.inf)
+
+def _no_cut(temp:UOp) -> UOp:
+  """the q rows' cut: 0 (every key passes), but a runtime value (temperature > 0), so q's s = logits / t goes through the same select as
+  p's -- lv * (1/t) - M is then contracted (or not) by nvcc alike in both, and p == q gives bit-equal lp / lq (the zero-residual fallback)"""
+  return (temp[0].load() < 0).where(UOp.const(0xFFFFFFFF, dtypes.uint32), UOp.const(0, dtypes.uint32))
 
 def _row_norm(part:UOp, prow:UOp, warp:UOp, lane:UOp, tid:UOp, nb:int, slot:int) -> tuple[UOp, UOp]:
   """(M, log S) of a row from spec_norm_nv's block partials: M = the max of the block maxima, S = sum(block sum * exp(block max - M))"""
@@ -280,7 +283,7 @@ def _spec_norm_kernel(out:UOp, logits:UOp, temp:UOp, *cut_srcs:UOp, rows:int, vo
   partials, its state): s is -inf outside sample_filter_mask's set (the p rows)"""
   row, b, warp, lane, tid, ends = _grid(rows, nb)
   t = temp[0].load()
-  cut = _filter_cut(cut_srcs[1:], temp, cut_srcs[0], row, warp, lane, tid, nb) if cut_srcs else None
+  cut = _filter_cut(cut_srcs[1:], temp, cut_srcs[0], row, warp, lane, tid, nb) if cut_srcs else _no_cut(temp)
   ss = []
   for idx, ok in _elements(b, tid, vocab):
     s = _scaled(logits[row, idx if ok is None else idx.valid(ok)].load().float(), t, cut)
@@ -307,18 +310,19 @@ def _spec_resid_kernel(bv:UOp, bi:UOp, aux:UOp, p:UOp, u:UOp, drafts:UOp, temp:U
   if qsrc:
     q, qn = qsrc
     Mq, lSq = _row_norm(qn, qrow, warp, lane, tid, nb, 2)
+    qcut = _no_cut(temp)
   cands = []
   for idx, ok in _elements(b, tid, vocab):
     g = idx if ok is None else idx.valid(ok)
     lp = (_scaled(p[row, g].load().float(), t, cut) - Mp) - lSp
     if qsrc:
-      lq = (q[qrow, idx.valid(r < k if ok is None else ok & (r < k))].load().float() / t - Mq) - lSq
+      lq = (_scaled(q[qrow, idx.valid(r < k if ok is None else ok & (r < k))].load().float(), t, qcut) - Mq) - lSq
       base, ug = (r < k).where((lp.exp() - lq.exp()).maximum(0.0).log(), lp), u[row, g]
     else: base, ug = ((r < k) & idx.eq(d)).where(-math.inf, lp), u[bt, g]
     cands.append(_cand(base - ug.load().maximum(1e-12).log().neg().log(), idx, vocab, ok))
   v, i = _block_best(cands, warp, lane, slot=4)
   lpd = (_scaled(p[row, d].load().float(), t, cut) - Mp) - lSp
-  lqd = (q[qrow, d].load().float() / t - Mq) - lSq if qsrc else UOp.const(0.0, dtypes.float32)
+  lqd = (_scaled(q[qrow, d].load().float(), t, qcut) - Mq) - lSq if qsrc else UOp.const(0.0, dtypes.float32)
   f = tid % 2
   stores = [bv[row, b].store(v), bi[row, b].store(i), aux[row, f.valid(b.eq(0) & (tid < 2))].store(f.eq(0).where(lpd, lqd))]
   return UOp.group(*stores).end(*ends).sink(arg=KernelInfo(name="spec_resid_nv", opts_to_apply=()))
