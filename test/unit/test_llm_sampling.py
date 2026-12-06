@@ -126,7 +126,8 @@ class TestNVSampleKernels(unittest.TestCase):
     from tinygrad.llm.kernels import nv_sample
     with contextlib.ExitStack() as stack:
       stack.enter_context(mock.patch.object(nv_sample, "_xor", self._emulated_xor))
-      for n in ("_head_max_kernel", "_head_draw_kernel", "_head_pick_kernel", "_radix_pass_kernel"):  # uncached: the emulated shuffle built in
+      for n in ("_head_max_kernel", "_head_draw_kernel", "_head_pick_kernel", "_radix_pass_kernel", "_spec_norm_kernel", "_spec_resid_kernel",
+                "_spec_finish_kernel"):  # uncached: the emulated shuffle built in
         stack.enter_context(mock.patch.object(nv_sample, n, getattr(nv_sample, n).__wrapped__))
       yield
 
@@ -245,3 +246,165 @@ class TestNVSampleFilter(unittest.TestCase):
     for sink in {(c.arg.name, n_params(c)): c for c in calls}.values():  # each kernel and radix variant (3 / 6 / 7 parameters) once
       n = n_params(sink)
       with self.subTest(kernel=sink.arg.name, params=n): self.assertEqual(_bound_globals(sink), tuple(range(n)))
+
+class TestNVSpecAccept(unittest.TestCase):
+  """Q4.13: nv_spec_accept (head_max_nv, 16 radix_pass_nv, 2 spec_norm_nv, spec_resid_nv, spec_finish_nv) EXECUTED on the PYTHON emulator
+  against the generic spec_accept_tensor (on CPU) from the same explicit uniforms: (m, final) must be EQUAL. Each case forces one branch:
+  full accept, a reject at 0 / in the middle, a draft outside the top_k cut, the zero-residual fallback (p == q, no cut), top_p cutting
+  inside top_k; vocabularies of one and two blocks (2048, 4096), k = 1, 2, 3."""
+  def _check(self, vocab:int, k:int, top_k:int, top_p:float, case:str, B:int=1) -> tuple[list, list]:
+    import numpy as np
+    from tinygrad.llm.model import spec_accept_tensor
+    from tinygrad.llm.kernels.nv_sample import nv_spec_accept
+    rng = np.random.default_rng(vocab + k)
+    p = (rng.standard_normal((B, k + 1, vocab)) * 0.4).astype(np.float32)
+    q = p[:, :k].copy() if case == "fallback" else (rng.standard_normal((B, k, vocab)) * 0.4).astype(np.float32)
+    d = p[:, :k].argmax(-1).astype(np.int32)  # p's mode: in every cut, p(d) > q(d) -> accepted at u = 0.5
+    ua = np.full((B, k), 0.5, np.float32)
+    rej = {"reject0": 0, "middle": 1, "outside": 0, "top_p": 0}.get(case)
+    if case in ("reject0", "middle"): q[:, rej, d[:, rej]] += 8.0  # q(d) ~0.6 >> p(d): rejected at u = 0.5
+    if case == "outside": d[:, 0] = p[:, 0].argmin(-1)  # outside the top_k cut: lp = -inf, rejected even at u ~ 0
+    if case == "top_p": d[:, 0] = np.argsort(-p[:, 0], -1)[:, 30]  # inside top_k = 50, outside the top_p = 0.2 nucleus
+    if case in ("outside", "top_p"): ua[:] = 1e-9
+    us = rng.random((B, k + 1, vocab)).astype(np.float32)
+    def run(dev:str, nv:bool):
+      t3 = Tensor([1.0, top_k, top_p], device=dev).realize()
+      a = [Tensor(x, device=dev) for x in (d, q, p)]
+      m, f = (nv_spec_accept(*a, t3, Tensor(ua, device=dev), Tensor(us, device=dev)) if nv else
+              spec_accept_tensor(*a, t3[:1], Tensor(ua, device=dev), Tensor(us, device=dev), filt=t3[1:]))
+      return m.numpy().tolist(), f.numpy().tolist()
+    want = run("CPU", False)
+    with TestNVSampleKernels()._emulated(): got = run("PYTHON", True)
+    self.assertEqual(got, want)
+    m = got[0][0]
+    self.assertEqual(m, {"reject0": 0, "middle": 1, "outside": 0, "top_p": 0}.get(case, k), case)
+    if case == "fallback": self.assertEqual(got[1][0][:k], p[0, :k].argmax(-1).tolist())  # the all-zero residual: argmax p
+    return got
+
+  @unittest.skipIf(sys.version_info < (3, 12), "the PYTHON emulator")
+  def test_full_accept(self): self._check(2048, 2, 50, 0.9, "full")
+  @unittest.skipIf(sys.version_info < (3, 12), "the PYTHON emulator")
+  def test_reject_at_0(self): self._check(4096, 1, 0, 0.5, "reject0")
+  @unittest.skipIf(sys.version_info < (3, 12), "the PYTHON emulator")
+  def test_reject_in_middle(self): self._check(2048, 3, 20, 0.95, "middle")
+  @unittest.skipIf(sys.version_info < (3, 12), "the PYTHON emulator")
+  def test_draft_outside_top_k(self): self._check(4096, 2, 3, 1.0, "outside")
+  @unittest.skipIf(sys.version_info < (3, 12), "the PYTHON emulator")
+  def test_zero_residual_fallback(self): self._check(2048, 2, 0, 1.0, "fallback")
+  @unittest.skipIf(sys.version_info < (3, 12), "the PYTHON emulator")
+  def test_top_p_inside_top_k(self): self._check(2048, 1, 50, 0.2, "top_p")
+
+  @unittest.skipIf(sys.version_info < (3, 12), "the PYTHON emulator")
+  def test_statistical_marginal_matches_filtered_p(self):
+    # Leviathan's theorem on the new path: drafts d ~ q, the token emitted at the drafted position (d if accepted, else the correction) is
+    # distributed as the FILTERED p (top_k 3 of 5 here), whatever q is. B trials batched over the leading dim, 5-token vocabulary, k = 1; the
+    # emulator costs ~0.33 s per trial, so B = 400 (~2 min) on 32-thread blocks (the kernels read the module's geometry when they build)
+    import numpy as np
+    from tinygrad.llm.kernels import nv_sample
+    B, qd, pd = 400, [0.10, 0.50, 0.05, 0.30, 0.05], [0.40, 0.10, 0.20, 0.05, 0.25]
+    rng = np.random.default_rng(13)
+    d = rng.choice(5, size=(B, 1), p=qd).astype(np.int32)
+    q = np.ascontiguousarray(np.broadcast_to(np.log(qd).astype(np.float32), (B, 1, 5)))
+    p = np.ascontiguousarray(np.broadcast_to(np.log(pd).astype(np.float32), (B, 2, 5)))
+    with mock.patch.multiple(nv_sample, THREADS=32, PER_THREAD=1, WARPS=1, GROUPS=2), TestNVSampleKernels()._emulated():
+      m, f = nv_sample.nv_spec_accept(*(Tensor(x, device="PYTHON") for x in (d, q, p)), Tensor([1.0, 3, 1.0], device="PYTHON").realize(),
+                                      Tensor(rng.random((B, 1)).astype(np.float32), device="PYTHON"),
+                                      Tensor(rng.random((B, 2, 5)).astype(np.float32), device="PYTHON"))
+      m, f = m.numpy(), f.numpy()
+    counts = np.bincount(np.where(m == 1, d[:, 0], f[:, 0]), minlength=5) / B
+    self.assertEqual((counts[1], counts[3]), (0.0, 0.0))  # outside top_k 3: never emitted (q's mode is id 1)
+    np.testing.assert_allclose(counts, np.array([0.40, 0.0, 0.20, 0.0, 0.25]) / 0.85, atol=0.1)  # ~4 sigma at B = 400
+
+  def test_render_at_real_shape(self):
+    # the served shape (k = 2: 3 verify rows of 248320 logits): lowered to sm_86 source only, never executed; every parameter bound
+    from tinygrad.llm.kernels.nv_sample import nv_spec_accept
+    from test.unit.test_llm_nv_scan import _render_cuda
+    from test.unit.test_qwen4_decode_glue import _bound_globals
+    import math
+    V = 248320
+    m, f = nv_spec_accept(Tensor.empty(1, 2, dtype="int32"), Tensor.empty(1, 2, V), Tensor.empty(1, 3, V), Tensor.empty(3), Tensor.empty(1, 2),
+                          Tensor.empty(1, 3, V))
+    calls = list({u.src[0]: None for t in (m, f) for u in t.uop.toposort() if u.op is Ops.CALL and u.src[0].arg.name.endswith("_nv")})
+    self.assertEqual(sorted(c.arg.name for c in calls),
+                     sorted(["head_max_nv", "spec_resid_nv", "spec_finish_nv"] + ["spec_norm_nv"] * 2 + ["radix_pass_nv"] * 16))
+    grids = {"spec_resid_nv": "366", "spec_finish_nv": "3"}
+    for sink in (c for c in calls if c.arg.name.startswith("spec_")):
+      n = len([u for u in sink.toposort() if u.op is Ops.PARAM])
+      with self.subTest(kernel=sink.arg.name, params=n):
+        self.assertEqual(_bound_globals(sink), tuple(range(n)))
+        src = _render_cuda(sink)
+        self.assertIn("__launch_bounds__(256)", src)
+        grid = grids.get(sink.arg.name, "366" if n == 6 else "244")  # spec_norm_nv: the p rows (with the cut's 3 inputs), the q rows
+        self.assertEqual(math.prod(int(g) for g in re.findall(r"blockIdx\.[xyz]; /\* (\d+) \*/", src)), int(grid))
+
+  def test_accept_step_wiring(self):
+    # model.py's _accept_step, scheduled only (the gate mocked open on CPU): a sample_filter process's sampled accept takes the spec_* kernels
+    # and draws the same uniforms (THREEFRY); NV_SPEC_ACCEPT=0, a plain [temperature] input or greedy keep the generic graph (the same
+    # kernels as with the gate closed); the readback layout (2n+1,) [m, chunk, final] is the same either way
+    from types import SimpleNamespace
+    from tinygrad import Context, UOp
+    from tinygrad.uop.ops import KernelInfo
+    V, D, n = 64, 8, 3
+    fake = SimpleNamespace(mtp_head=SimpleNamespace(_block_in=lambda *a: None, block=lambda x, pos: Tensor.zeros(1).contiguous()))
+    def names(temp:Tensor, greedy:bool=False, gate:bool=True, nv:int=1) -> tuple[list[str], bool, tuple]:
+      Tensor.manual_seed(1)
+      args = (Tensor.randn(1, n, V).realize(), Tensor.randn(1, n, D).realize(), Tensor([[5, 6, 7]], dtype="int32").realize(), temp,
+              UOp.variable("mtp_pos", 0, 31).bind(4), *(Tensor.randn(1, 1, V).realize() for _ in range(n - 1)))
+      with mock.patch("tinygrad.llm.model.nv_sample_ok", return_value=gate), Context(NV_SPEC_ACCEPT=nv):
+        outs = Transformer._accept_step(fake, greedy, *args)  # type: ignore[arg-type]
+      linear, _ = outs[0].linear_with_vars()
+      calls = [u.src[0] for u in linear.src if u.op is Ops.CALL]
+      return [c.arg.name for c in calls if isinstance(c.arg, KernelInfo)], any(u.op is Ops.THREEFRY for u in linear.toposort()), outs[0].shape
+    t3 = Tensor([1.0, 20, 0.95]).realize()
+    on, rng_on, shape_on = names(t3)
+    self.assertEqual(sorted(x for x in on if x.endswith("_nv")),
+                     sorted(["head_max_nv", "spec_resid_nv", "spec_finish_nv"] + ["spec_norm_nv"] * 2 + ["radix_pass_nv"] * 16))
+    self.assertTrue(rng_on)
+    generic = names(t3, gate=False)
+    self.assertEqual(names(t3, nv=0), generic)
+    self.assertFalse(any(x.endswith("_nv") for x in generic[0]))
+    self.assertEqual(shape_on, generic[2])
+    self.assertEqual(shape_on, (2 * n + 1,))
+    self.assertFalse(any(x.endswith("_nv") for x in names(Tensor([1.0]).realize())[0]))
+    self.assertFalse(any(x.startswith("spec_") for x in names(t3, greedy=True)[0]))
+    # _accept_lookup_step (tier-1 copy drafts): the same switch, no q (one spec_norm_nv), readback (2,) [m, final]
+    def lookup(temp:Tensor, gate:bool=True, nv:int=1) -> tuple[list[str], tuple]:
+      Tensor.manual_seed(1)
+      args = (Tensor.randn(1, n, V).realize(), Tensor.randn(1, n, D).realize(), Tensor([[5, 6, 7]], dtype="int32").realize(),
+              Tensor.randn(1, 1, D).realize(), temp, UOp.variable("mtp_pos", 0, 31).bind(4))
+      with mock.patch("tinygrad.llm.model.nv_sample_ok", return_value=gate), Context(NV_SPEC_ACCEPT=nv):
+        outs = Transformer._accept_lookup_step(fake, False, *args)  # type: ignore[arg-type]
+      linear, _ = outs[0].linear_with_vars()
+      return [c.arg.name for c in (u.src[0] for u in linear.src if u.op is Ops.CALL) if isinstance(c.arg, KernelInfo)], outs[0].shape
+    lk_on = lookup(t3)
+    self.assertEqual(sorted(x for x in lk_on[0] if x.endswith("_nv")),
+                     sorted(["head_max_nv", "spec_norm_nv", "spec_resid_nv", "spec_finish_nv"] + ["radix_pass_nv"] * 16))
+    self.assertEqual(lookup(t3, nv=0), lookup(t3, gate=False))
+    self.assertEqual(lk_on[1], (2,))
+
+  def _check_lookup(self, vocab:int, k:int, top_k:int, top_p:float, full:bool):
+    import numpy as np
+    from tinygrad.llm.model import lookup_accept_tensor
+    from tinygrad.llm.kernels.nv_sample import nv_lookup_accept
+    rng = np.random.default_rng(vocab + k + 7)
+    p = (rng.standard_normal((1, k + 1, vocab)) * 0.4).astype(np.float32)
+    d = p[:, :k].argmax(-1).astype(np.int32)
+    ua = np.full((1, k), 1e-9 if full else 0.99, np.float32)
+    if not full: ua[0, 0], p[0, 0, d[0, 0]] = 1e-9, p[0, 0].max() + 6  # row 0 accepted (p(d) ~ 1), row 1 rejected (p(d) << 0.99)
+    us = rng.random((1, vocab)).astype(np.float32)
+    def run(dev:str, nv:bool):
+      t3 = Tensor([1.0, top_k, top_p], device=dev).realize()
+      a = [Tensor(x, device=dev) for x in (d, p)]
+      m, f = (nv_lookup_accept(*a, t3, Tensor(ua, device=dev), Tensor(us, device=dev)) if nv else
+              lookup_accept_tensor(*a, t3[:1], Tensor(ua, device=dev), Tensor(us, device=dev), filt=t3[1:]))
+      return m.numpy().tolist(), f.numpy().tolist()
+    want = run("CPU", False)
+    with TestNVSampleKernels()._emulated(): got = run("PYTHON", True)
+    self.assertEqual(got, want)
+    self.assertEqual(got[0], [k if full else 1])
+    if not full: self.assertNotEqual(got[1][0][0], d[0, 1])  # the rejected draft id is never the redraw
+
+  @unittest.skipIf(sys.version_info < (3, 12), "the PYTHON emulator")
+  def test_lookup_reject_in_middle(self): self._check_lookup(4096, 2, 50, 0.9, full=False)
+  @unittest.skipIf(sys.version_info < (3, 12), "the PYTHON emulator")
+  def test_lookup_full_accept(self): self._check_lookup(2048, 3, 20, 0.95, full=True)

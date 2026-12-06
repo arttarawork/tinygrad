@@ -22,7 +22,8 @@ from tinygrad.llm.kernels.nv_gdn_prep import gdn_prefill as nv_gdn_prefill, gdn_
 from tinygrad.llm.kernels.nv_attn_prep import NV_ATTN_PREP, attn_prep, attn_prep_geometry_ok
 from tinygrad.llm.kernels.nv_hc import NV_HC_MIX, NV_HC_COMBINE, NV_HC_FP16, NV_MOE_ROUTE, hc_mix_geometry_ok, hc_norm_q8, hc_lo_q8, hc_mix_q8, \
   hc_combine_norm_q8, register_fp16_copy, fp16_copy, moe_route, moe_route_ok, hc_up_mix, hc_up_mix_ok
-from tinygrad.llm.kernels.nv_sample import nv_sample, nv_sample_ok, nv_sample_filtered, NV_SAMPLE_FILTER
+from tinygrad.llm.kernels.nv_sample import nv_sample, nv_sample_ok, nv_sample_filtered, NV_SAMPLE_FILTER, nv_spec_accept, nv_lookup_accept, \
+  NV_SPEC_ACCEPT
 from tinygrad.llm.kernels.nv_gemm import nv_wmma_linear, nv_wmma_f16, f16_weight
 from tinygrad.llm.gguf import gguf_load, ggml_data_to_tensor
 from tinygrad.llm.qsa import QSAIndexer
@@ -3679,9 +3680,13 @@ class Transformer:
     else:
       vocab = cast(int, verify_logits.shape[-1])
       q = Tensor.stack(*[ql[:, -1, :] for ql in q_logits], dim=1) if q_logits else verify_logits[:, :0]  # (1, k_eff, vocab)
-      temp, filt = split_temp(temp)
-      m_t, final = spec_accept_tensor(drafts, q, verify_logits, temp, Tensor.rand(1, k_eff, device=cast(str, chunk.device)),
-                                      Tensor.rand(1, n, vocab, device=cast(str, chunk.device)), min_p=MIN_P, filt=filt)
+      temp3, (temp, filt) = temp, split_temp(temp)
+      u_accept, u_sample = Tensor.rand(1, k_eff, device=cast(str, chunk.device)), Tensor.rand(1, n, vocab, device=cast(str, chunk.device))
+      if filt is not None and MIN_P == 0 and k_eff and NV_SPEC_ACCEPT.value and nv_sample_ok(verify_logits[0]):
+        # Q4.13: the same accept as NV kernels (kernels/nv_sample.py nv_spec_accept; NV_SPEC_ACCEPT=0 = the generic graph below)
+        dev = verify_logits.device
+        m_t, final = nv_spec_accept(drafts.to(dev), q.to(dev), verify_logits, temp3.to(dev), u_accept.to(dev), u_sample.to(dev))
+      else: m_t, final = spec_accept_tensor(drafts, q, verify_logits, temp, u_accept, u_sample, min_p=MIN_P, filt=filt)
     # .contiguous(): at n == 2, m is a bool cast to int, and the gather fused onto it came out as an INDEX by the bool (codegen
     # verification error on CPU) -- materialized, the gather reads an int
     m_t = m_t.cast(dtypes.int32).contiguous()
@@ -3708,10 +3713,13 @@ class Transformer:
       m_t = (am[:, :k_eff] == drafts).cast(dtypes.int32).contiguous().cumprod(-1).sum(-1).cast(dtypes.int32).contiguous()
       final = am.gather(1, m_t.reshape(1, 1))
     else:
-      temp, filt = split_temp(temp)
-      m_t, final = lookup_accept_tensor(drafts, verify_logits, temp, Tensor.rand(1, k_eff, device=cast(str, verify_logits.device)),
-                                        Tensor.rand(1, cast(int, verify_logits.shape[-1]), device=cast(str, verify_logits.device)),
-                                        min_p=MIN_P, filt=filt)
+      temp3, (temp, filt) = temp, split_temp(temp)
+      u_accept = Tensor.rand(1, k_eff, device=cast(str, verify_logits.device))
+      u_sample = Tensor.rand(1, cast(int, verify_logits.shape[-1]), device=cast(str, verify_logits.device))
+      if filt is not None and MIN_P == 0 and k_eff and NV_SPEC_ACCEPT.value and nv_sample_ok(verify_logits[0]):
+        # Q4.13: the same accept as NV kernels (kernels/nv_sample.py nv_lookup_accept; NV_SPEC_ACCEPT=0 = the generic graph below)
+        m_t, final = nv_lookup_accept(drafts, verify_logits, temp3.to(verify_logits.device), u_accept, u_sample)
+      else: m_t, final = lookup_accept_tensor(drafts, verify_logits, temp, u_accept, u_sample, min_p=MIN_P, filt=filt)
       m_t = m_t.cast(dtypes.int32).contiguous()
     anchor = final.cast(dtypes.int32).reshape(1, 1).contiguous()
     D = cast(int, verify_h.shape[-1])
