@@ -1,5 +1,5 @@
 from __future__ import annotations
-import sys, argparse, codecs, faulthandler, itertools, typing, re, unicodedata, json, time, signal, os
+import sys, argparse, codecs, threading, itertools, typing, re, unicodedata, json, time, signal, os
 from typing import TYPE_CHECKING
 from tinygrad import nn
 from tinygrad.uop.ops import UOp, Ops
@@ -163,6 +163,22 @@ def chat_template(ct:str, tok:SimpleTokenizer) -> jinja2.Template:
   ct = re.sub(r"\{%(-?)\s*generation\s*(-?)%\}", r"{%\1 if true \2%}", re.sub(r"\{%(-?)\s*endgeneration\s*(-?)%\}", r"{%\1 endif \2%}", ct))
   return env.from_string(ct)
 
+def startup_stacks(period:float, out:typing.TextIO|None=None) -> threading.Event:
+  # Q4.21: the STARTUP_STACKS sampler = a python thread that reads the main thread's stack while it holds the GIL and prints it in
+  # faulthandler's text format. NOT faulthandler.dump_traceback_later (Q4.18): its watchdog thread reads running frames without the GIL, and
+  # on 2026-12-06 (python 3.14, round 33) it stuck forever on one garbage pointer; cancel_dump_traceback_later then waited for it on the main
+  # thread with the GIL held, so the server never served and SIGTERM (a python handler) could not run. set() the returned event to stop.
+  stop, main_id = threading.Event(), threading.main_thread().ident or 0
+  def run():
+    while not stop.wait(period):
+      f, lines = sys._current_frames().get(main_id), [f"Timeout ({period} s)!", f"Thread 0x{main_id:016x} (most recent call first):"]
+      while f is not None:
+        lines.append(f'  File "{f.f_code.co_filename}", line {f.f_lineno} in {f.f_code.co_name}')
+        f = f.f_back
+      print("\n".join(lines) + "\n", file=out or sys.stderr, flush=True)
+  threading.Thread(target=run, daemon=True).start()
+  return stop
+
 def main():
   parser = argparse.ArgumentParser()
   parser.add_argument("--model", "-m", default=list(models.keys())[0], help=f"Model choice ({', '.join(models.keys())}) or path to a local GGUF file")
@@ -181,7 +197,7 @@ def main():
   args = parser.parse_args()
   # Q4.18: STARTUP_STACKS=<seconds> writes every thread's stack to stderr at that period until the server is up: a sampling profile of a
   # slow start for free (read it with tinygrad-bench-data/scripts/stack_summary.py)
-  if (period := getenv("STARTUP_STACKS", 0)): faulthandler.dump_traceback_later(period, repeat=True)
+  stacks = startup_stacks(period) if (period := getenv("STARTUP_STACKS", 0)) else None
 
   # load the model
   with Context(DEBUG=max(DEBUG.value, 2 if args.serve else 0)):
@@ -223,7 +239,7 @@ def main():
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     server = LLMServer(('127.0.0.1', args.serve), model, model_name, tok, template, mtp=args.mtp,
                        state_cache_mb=STATE_CACHE_MB if args.state_cache else 0, vision=enc)
-    faulthandler.cancel_dump_traceback_later()
+    if stacks is not None: stacks.set()
     server.serve_forever()
 
   # do benchmark
