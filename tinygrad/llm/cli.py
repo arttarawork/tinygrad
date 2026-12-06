@@ -1,5 +1,5 @@
 from __future__ import annotations
-import sys, argparse, codecs, itertools, typing, re, unicodedata, json, time, signal, os
+import sys, argparse, codecs, faulthandler, itertools, typing, re, unicodedata, json, time, signal, os
 from typing import TYPE_CHECKING
 from tinygrad import nn
 from tinygrad.uop.ops import UOp, Ops
@@ -179,6 +179,9 @@ def main():
   parser.add_argument("--warmup", action="store_true", help="warmup the JIT")
   parser.add_argument("--benchmark", nargs='?', type=int, const=20, metavar="COUNT", help="Benchmark tok/s (optional count, default 20)")
   args = parser.parse_args()
+  # Q4.18: STARTUP_STACKS=<seconds> writes every thread's stack to stderr at that period until the server is up: a sampling profile of a
+  # slow start for free (read it with tinygrad-bench-data/scripts/stack_summary.py)
+  if (period := getenv("STARTUP_STACKS", 0)): faulthandler.dump_traceback_later(period, repeat=True)
 
   # load the model
   with Context(DEBUG=max(DEBUG.value, 2 if args.serve else 0)):
@@ -218,8 +221,10 @@ def main():
     # SIGTERM is the documented stop: make it a normal exit so atexit -> Device.finalize() (the GSP unload on NV) runs;
     # python's default disposition would skip it
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-    LLMServer(('127.0.0.1', args.serve), model, model_name, tok, template, mtp=args.mtp,
-              state_cache_mb=STATE_CACHE_MB if args.state_cache else 0, vision=enc).serve_forever()
+    server = LLMServer(('127.0.0.1', args.serve), model, model_name, tok, template, mtp=args.mtp,
+                       state_cache_mb=STATE_CACHE_MB if args.state_cache else 0, vision=enc)
+    faulthandler.cancel_dump_traceback_later()
+    server.serve_forever()
 
   # do benchmark
   if args.benchmark is not None:
