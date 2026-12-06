@@ -2449,7 +2449,12 @@ class Qwen4MTPHead(MTPHead):
     e = self.enorm(self.local_embedding(owner)(tok_ids.to(dev)).float())                    # (B,T,E)
     hn = hc_rms(h.to(dev).float(), cast(Tensor, self.hnorm.weight), self.hc, self.eps)      # (B,T,hc,E)
     B, T, hc, E = hn.shape
-    return self.eh_proj(e.unsqueeze(2).expand(B, T, hc, E).cat(hn, dim=-1)).reshape(B, T, cast(int, hc) * cast(int, E))
+    x = e.unsqueeze(2).expand(B, T, hc, E).cat(hn, dim=-1)
+    # Q4.10: the NV decode gemv takes <= 4 rows = one position's hc streams. The k-token MTP cache rewrite (T = k > 1) sent 4k rows to the
+    # generic dequant matmul (2-3.4 ms per speculative iteration on the card); one call per position keeps it on the gemv.
+    if isinstance(T, int) and 1 < T <= NV_SMALL_T and cast(int, B) * cast(int, hc) <= 4 and nv_quant_supported(dev):
+      return Tensor.cat(*[self.eh_proj(x[:, t:t+1]) for t in range(T)], dim=1).reshape(B, T, cast(int, hc) * cast(int, E))
+    return self.eh_proj(x).reshape(B, T, cast(int, hc) * cast(int, E))
 
 def spec_accept_tensor(draft_ids:Tensor, q_logits:Tensor, p_logits:Tensor, temperature:float|Tensor, u_accept:Tensor, u_sample:Tensor,
                        min_p:float=0.0, filt:Tensor|None=None) -> tuple[Tensor, Tensor]:
