@@ -449,7 +449,8 @@ DEFAULT_TEMPERATURE_THINK = getenv("DEFAULT_TEMPERATURE_THINK", DEFAULT_TEMPERAT
 QWEN4_TEMPERATURE = {True: 1.0, False: 0.7}
 def request_temperature(body:dict, thinking:bool, qwen4:bool=False) -> float:
   default = QWEN4_TEMPERATURE[thinking] if qwen4 else DEFAULT_TEMPERATURE_THINK if thinking else DEFAULT_TEMPERATURE
-  return float(body.get("temperature", default))
+  try: return float(default if body.get("temperature") is None else body["temperature"])  # JSON null = unset (OpenAI SDKs send it)
+  except (ValueError, TypeError, OverflowError) as e: raise ValueError(f"temperature must be a number: {e}") from e
 
 # Q4.3b: top_k / top_p (OpenAI / llama.cpp request names; llama.cpp's semantics, model.sample_filter_mask). DEFAULT_TOP_K / DEFAULT_TOP_P
 # (env; unset = 0 / 1.0 = off, today's sampler) are what an omitted field means; on qwen4exp the model card's values replace them. They
@@ -468,8 +469,9 @@ def request_top(body:dict, thinking:bool, qwen4:bool=False) -> tuple[int, float]
 # request's own `presence_penalty` always wins in EITHER mode (0 explicitly disables it, same as omitting it in non-thinking).
 PRESENCE_PENALTY = getenv("PRESENCE_PENALTY", 0.0)
 def request_presence_penalty(body:dict, thinking:bool) -> float:
-  if "presence_penalty" in body: return float(body["presence_penalty"])
-  return 0.0 if thinking else PRESENCE_PENALTY
+  if body.get("presence_penalty") is None: return 0.0 if thinking else PRESENCE_PENALTY
+  try: return float(body["presence_penalty"])
+  except (ValueError, TypeError, OverflowError) as e: raise ValueError(f"presence_penalty must be a number: {e}") from e
 
 # T4.88: thinking budget. Qwen's thinking mode overthinks (2026-09-07: 45k reasoning tokens, 4 h, for one turn); Qwen's own
 # recipe is to cap the think block and force it closed with a short "answer now" sentence, then let the model continue from
@@ -942,13 +944,14 @@ class Handler(HTTPRequestHandler):
     max_tokens = body.get("max_completion_tokens") or body.get("max_tokens")
     thinking = rendered.rstrip().endswith("<think>")
     qwen4 = getattr(self.server, "qwen4", False)
-    try: top_k, top_p = request_top(body, thinking, qwen4)
+    try: (top_k, top_p), temperature, presence = request_top(body, thinking, qwen4), request_temperature(body, thinking, qwen4), \
+                                                   request_presence_penalty(body, thinking)
     except ValueError as e: return 400, image_error_response(str(e), "invalid_request")
     return self.run_model(ids, body["model"], not body.get("stream") or body.get("stream_options",{}).get("include_usage", False),
-                          max_tokens=max_tokens, temperature=request_temperature(body, thinking, qwen4),
+                          max_tokens=max_tokens, temperature=temperature,
                           reasoning=thinking, record=record, vision=vision_input,
                           think_budget=thinking_budget(body, QWEN4_EFFORT_LEVELS if qwen4 else EFFORT_LEVELS),
-                          presence_penalty=request_presence_penalty(body, thinking), messages=body["messages"], render=render,
+                          presence_penalty=presence, messages=body["messages"], render=render,
                           tools=body.get("tools"), top_k=top_k, top_p=top_p)
 
   def do_POST(self):

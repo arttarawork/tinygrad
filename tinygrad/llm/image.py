@@ -85,8 +85,8 @@ def hash_ids(digest: bytes, vocab_size: int, n: int = 8) -> list[int]:
   content differ in token ids too (see VISION_DESIGN.md section 2.1)."""
   return [int.from_bytes(digest[4 * j:4 * j + 4], "big") % vocab_size for j in range(n)]
 
-# ffprobe format_name members accepted for video input (mov/mp4 family, matroska/webm, avi, mpegts, gif); hls / concat / image2 etc. are not
-VIDEO_FORMATS = {"mov", "mp4", "m4a", "3gp", "3g2", "mj2", "matroska", "webm", "avi", "mpegts", "gif"}
+# ffprobe format_name members accepted for video input (mov/mp4 family, matroska/webm, mpegts, gif); hls / concat / image2 / avi are not
+VIDEO_FORMATS = {"mov", "mp4", "m4a", "3gp", "3g2", "mj2", "matroska", "webm", "mpegts", "gif"}
 MAX_VIDEO_SECONDS = 86400.0 * 7
 
 def video_pairs(data:bytes, fps:float = 2.0, max_frames:int = 32, max_pixels:int = 200_704,
@@ -114,7 +114,7 @@ def video_pairs(data:bytes, fps:float = 2.0, max_frames:int = 32, max_pixels:int
     if not formats & VIDEO_FORMATS: raise ValueError(f"unsupported video container {sorted(formats)}")  # a playlist opens other files
     h_bar, w_bar = smart_resize(height, width, factor=FACTOR, min_pixels=min(min_pixels, max_pixels), max_pixels=max_pixels)
     try: duration = float(info.get("format", {}).get("duration", 0.0))
-    except ValueError: duration = 0.0
+    except (ValueError, TypeError): duration = 0.0  # absent, "N/A" or null
     if duration != duration or not -1.0 < duration < MAX_VIDEO_SECONDS: raise ValueError(f"not a video: bad duration {duration}")
     # ponytail: an unknown duration keeps `fps` and -frames:v truncates a long clip to its first max_frames frames
     rate = min(fps, max_frames / duration) if duration > 0 else fps

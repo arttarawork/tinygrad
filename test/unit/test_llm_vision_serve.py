@@ -224,6 +224,16 @@ class TestQ414Hardening(unittest.TestCase):
       self.assertEqual(cm.exception.code, "invalid_video", js)
       self.assertEqual(run.decodes, [], js)  # ffmpeg never asked to decode
 
+  def test_null_duration_is_unknown_and_avi_is_refused(self):
+    # G2 follow-up: "duration": null is an unknown duration (the clip goes on to the decoder; float(None) was an unhandled TypeError);
+    # avi is off the container allowlist
+    probe = '{"streams":[{"width":64,"height":64}],"format":{"format_name":"%s","duration":%s}}'
+    for fmt, dur, decoded in (("matroska,webm", "null", 1), ("avi", '"1.0"', 0)):
+      run = _dec_mock(probe % (fmt, dur))
+      with mock.patch("tinygrad.llm.image.subprocess.run", run):
+        with self.assertRaises(ImageError, msg=fmt): load_video(b"x" * 100, 2.0, 32, 4096)  # the mock's decoder fails: still a 400
+      self.assertEqual(len(run.decodes), decoded, fmt)
+
   # item 3: malformed content parts
   def test_malformed_content_parts_are_image_errors(self):
     bad = [["just a string"], [{"type": "text", "text": 5}], [{"type": "image_url"}], [{"type": "image_url", "image_url": {}}],
@@ -237,6 +247,16 @@ class TestQ414Hardening(unittest.TestCase):
     from tinygrad.llm.serve import request_top
     for k, v in (("top_k", "abc"), ("top_p", "abc"), ("top_k", [1]), ("top_p", {"a": 1})):
       with self.assertRaises(ValueError, msg=f"{k}={v!r}"): request_top({k: v}, True, True)
+
+  def test_temperature_and_presence_penalty_null_or_bad(self):
+    # G2 follow-up: JSON null means unset (the default), anything non-numeric is a ValueError (the handler's 400), never a TypeError
+    from tinygrad.llm.serve import request_temperature, request_presence_penalty
+    self.assertEqual(request_temperature({"temperature": None}, True, True), request_temperature({}, True, True))
+    self.assertEqual(request_presence_penalty({"presence_penalty": None}, False), request_presence_penalty({}, False))
+    self.assertEqual((request_temperature({"temperature": "0.25"}, True), request_presence_penalty({"presence_penalty": 1}, True)), (0.25, 1.0))
+    for v in ("hot", [1], {"a": 1}):
+      with self.assertRaises(ValueError, msg=repr(v)): request_temperature({"temperature": v}, True)
+      with self.assertRaises(ValueError, msg=repr(v)): request_presence_penalty({"presence_penalty": v}, True)
 
   # item 5: container allowlist + protocol whitelist
   @unittest.skipUnless(FFMPEG and shutil.which("ffprobe"), "needs the ffmpeg binaries")
