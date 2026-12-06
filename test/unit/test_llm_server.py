@@ -7,7 +7,7 @@ from tinygrad.schedule import schedule_cache
 from tinygrad.helpers import Context
 from tinygrad.llm.model import Transformer, TransformerConfig, SSMConfig
 from tinygrad.llm.serve import StreamRouter, splice_ids, lmstudio_models_payload, template_kwargs, LLMServer
-from tinygrad.llm.cli import SimpleTokenizer, FallbackTemplate
+from tinygrad.llm.cli import SimpleTokenizer, FallbackTemplate, startup_stacks
 
 TEST_CONFIG = TransformerConfig(num_blocks=1, dim=64, hidden_dim=128, n_heads=2, n_kv_heads=2,
                            norm_eps=1e-5, vocab_size=100, head_dim=32, rope_theta=10000.0, rope_dim=32, v_head_dim=32, max_context=32)
@@ -1494,3 +1494,12 @@ class TestPrefixSnapshot(unittest.TestCase):
     self.assertEqual(srv.model.prefill_calls, [])
     prefix_ids = [ord(c) for c in self._render([sys_msg], False)]
     self.assertNotIn(tuple(prefix_ids), srv.snapshots)
+
+class TestStartupStacks(unittest.TestCase):
+  def test_samples_main_thread_in_faulthandler_format(self):
+    import io, time
+    stop = startup_stacks(0.01, buf := io.StringIO())
+    time.sleep(0.2)
+    stop.set()
+    self.assertRegex(buf.getvalue(), r'Timeout \(0\.01 s\)!\nThread 0x[0-9a-f]{16} \(most recent call first\):\n'
+                                     r'  File "[^"]*test_llm_server\.py", line \d+ in test_samples_main_thread')
