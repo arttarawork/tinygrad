@@ -174,6 +174,104 @@ class TestLoadVideo(unittest.TestCase):
       with self.assertRaises(ImageError) as cm: load_video(b"x", 2.0, 32, 4096)
     self.assertEqual(cm.exception.code, "video_unavailable")
 
+def _dec_mock(probe_json:str):
+  """subprocess.run stand-in: the ffprobe call answers `probe_json`; any other call (ffmpeg) is recorded in .decodes."""
+  decodes: list = []
+  def run(cmd, *a, **k):
+    if "ffprobe" in str(cmd[0]): return SimpleNamespace(stdout=probe_json.encode(), stderr=b"", returncode=0)
+    decodes.append(cmd)
+    return SimpleNamespace(stdout=b"", stderr=b"mock", returncode=1)
+  run.decodes = decodes  # type: ignore[attr-defined]
+  return run
+
+class TestQ414Hardening(unittest.TestCase):
+  """Q4.14: request-path hardening from the port review (no ffmpeg or PIL decoding: mocks only)."""
+  def _video(self, url="data:video/mp4;base64,eA=="): return {"type": "video_url", "video_url": {"url": url}}
+
+  # item 1: only the placeholders the server inserted are expanded
+  def test_literal_video_placeholder_with_video_part_is_400(self):
+    messages = [{"role": "user", "content": [{"type": "text", "text": f"what is {VIDEO_PLACEHOLDER}?"}, self._video()]}]
+    extract_images(messages)
+    with self.assertRaises(ImageError): expand_video_placeholders(messages, ["<0.5 seconds>X"])
+
+  def test_literal_in_earlier_turn_does_not_take_the_expansion(self):
+    messages = [{"role": "user", "content": f"say {VIDEO_PLACEHOLDER}"}, {"role": "assistant", "content": "ok"},
+                {"role": "user", "content": [self._video()]}]
+    extract_images(messages)
+    with self.assertRaises(ImageError): expand_video_placeholders(messages, ["<0.5 seconds>X"])
+    self.assertEqual(messages[0]["content"], f"say {VIDEO_PLACEHOLDER}")
+
+  # item 2: decoder exceptions and probed numbers
+  @unittest.skipUnless(importlib.util.find_spec("PIL"), "needs Pillow")
+  def test_decoder_exceptions_are_image_errors(self):
+    from PIL import Image
+    for exc in (Image.DecompressionBombError("bomb"), SyntaxError("png"), EOFError("eof")):
+      with mock.patch("tinygrad.llm.serve.preprocess", side_effect=exc):
+        with self.assertRaises(ImageError, msg=repr(exc)): load_image(b"x", 1_000_000)
+
+  @unittest.skipUnless(FFMPEG and shutil.which("ffprobe"), "needs the ffmpeg binaries")
+  def test_bad_probe_numbers_are_invalid_video(self):
+    bad = ['{"streams":[{"width":0,"height":64}],"format":{"duration":"1.0"}}', '{"streams":[{"width":-4,"height":64}]}',
+           '{"streams":[{"width":null,"height":64}]}', '[]', 'null',
+           '{"streams":[{"width":64,"height":64}],"format":{"duration":"nan"}}',
+           '{"streams":[{"width":64,"height":64}],"format":{"duration":"inf"}}',
+           '{"streams":[{"width":64,"height":64}],"format":{"duration":"-3"}}',
+           '{"streams":[{"width":64,"height":64}],"format":{"duration":"1e30"}}']
+    for js in bad:
+      run = _dec_mock(js)
+      with mock.patch("tinygrad.llm.image.subprocess.run", run):
+        with self.assertRaises(ImageError, msg=js) as cm: load_video(b"x" * 100, 2.0, 32, 4096)
+      self.assertEqual(cm.exception.code, "invalid_video", js)
+      self.assertEqual(run.decodes, [], js)  # ffmpeg never asked to decode
+
+  # item 3: malformed content parts
+  def test_malformed_content_parts_are_image_errors(self):
+    bad = [["just a string"], [{"type": "text", "text": 5}], [{"type": "image_url"}], [{"type": "image_url", "image_url": {}}],
+           [{"type": "image_url", "image_url": {"url": 5}}], [{"type": "image_url", "image_url": None}], [{"type": "video_url"}],
+           [{"type": "video_url", "video_url": {}}], [{"type": "video_url", "video_url": {"url": None}}], [None], [7]]
+    for content in bad:
+      with self.assertRaises(ImageError, msg=repr(content)): extract_images([{"role": "user", "content": content}])
+
+  # item 4: top_k / top_p
+  def test_non_numeric_top_is_value_error(self):
+    from tinygrad.llm.serve import request_top
+    for k, v in (("top_k", "abc"), ("top_p", "abc"), ("top_k", [1]), ("top_p", {"a": 1})):
+      with self.assertRaises(ValueError, msg=f"{k}={v!r}"): request_top({k: v}, True, True)
+
+  # item 5: container allowlist + protocol whitelist
+  @unittest.skipUnless(FFMPEG and shutil.which("ffprobe"), "needs the ffmpeg binaries")
+  def test_playlist_body_is_not_decoded(self):
+    body = b"#EXTM3U\n#EXTINF:1,\nfile:///etc/hosts\n"
+    probe = '{"streams":[{"width":64,"height":64}],"format":{"duration":"1.0","format_name":"hls"}}'
+    run = _dec_mock(probe)
+    with mock.patch("tinygrad.llm.image.subprocess.run", run):
+      with self.assertRaises(ImageError) as cm: load_video(body, 2.0, 32, 4096)
+    self.assertEqual(cm.exception.code, "invalid_video")
+    self.assertEqual(run.decodes, [])
+
+  @unittest.skipUnless(FFMPEG and shutil.which("ffprobe"), "needs the ffmpeg binaries")
+  def test_ffprobe_and_ffmpeg_get_the_protocol_whitelist(self):
+    calls: list = []
+    def run(cmd, *a, **k):
+      calls.append(cmd)
+      if "ffprobe" in str(cmd[0]):
+        js = '{"streams":[{"width":64,"height":64}],"format":{"duration":"1.0","format_name":"matroska,webm"}}'
+        return SimpleNamespace(stdout=js.encode(), stderr=b"", returncode=0)
+      return SimpleNamespace(stdout=b"", stderr=b"mock", returncode=1)
+    with mock.patch("tinygrad.llm.image.subprocess.run", run):
+      with self.assertRaises(ImageError): load_video(b"x" * 100, 2.0, 32, 4096)
+    self.assertEqual(len(calls), 2)
+    for c in calls: self.assertEqual(c[c.index("-protocol_whitelist") + 1], "file")
+
+  # item 6: data: URL honours max_bytes
+  def test_data_url_over_max_bytes_is_rejected_before_decoding(self):
+    from tinygrad.llm.serve import _fetch_image_url
+    url = "data:image/png;base64," + base64.b64encode(b"x" * 3000).decode()
+    with mock.patch("base64.b64decode") as dec:
+      with self.assertRaises(ImageError): _fetch_image_url(url, 1000)
+      dec.assert_not_called()
+    self.assertEqual(_fetch_image_url(url, 3000), b"x" * 3000)
+
 class TestLmstudioVisionCapability(unittest.TestCase):
   def test_no_vision_key_by_default(self):
     self.assertNotIn("vision", lmstudio_models_payload("tiny", 32)["models"][0]["capabilities"])

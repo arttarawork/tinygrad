@@ -85,6 +85,10 @@ def hash_ids(digest: bytes, vocab_size: int, n: int = 8) -> list[int]:
   content differ in token ids too (see VISION_DESIGN.md section 2.1)."""
   return [int.from_bytes(digest[4 * j:4 * j + 4], "big") % vocab_size for j in range(n)]
 
+# ffprobe format_name members accepted for video input (mov/mp4 family, matroska/webm, avi, mpegts, gif); hls / concat / image2 etc. are not
+VIDEO_FORMATS = {"mov", "mp4", "m4a", "3gp", "3g2", "mj2", "matroska", "webm", "avi", "mpegts", "gif"}
+MAX_VIDEO_SECONDS = 86400.0 * 7
+
 def video_pairs(data:bytes, fps:float = 2.0, max_frames:int = 32, max_pixels:int = 200_704,
                 min_pixels:int = MIN_PIXELS) -> tuple[list[np.ndarray], tuple[int, int, int], list[float]]:
   """Q4.3d: video bytes -> (one preprocess-layout `flat` per frame pair, the shared (1, gh, gw) grid, each pair's timestamp in seconds).
@@ -98,18 +102,23 @@ def video_pairs(data:bytes, fps:float = 2.0, max_frames:int = 32, max_pixels:int
   with tempfile.NamedTemporaryFile(suffix=".video") as f:  # not a pipe: mp4 with the index at the end needs a seekable input
     f.write(data)
     f.flush()
-    probe = subprocess.run([ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height:format=duration",
-                            "-of", "json", f.name], capture_output=True, timeout=60)
+    probe = subprocess.run([ffprobe, "-v", "error", "-protocol_whitelist", "file", "-select_streams", "v:0", "-show_entries",
+                            "stream=width,height:format=duration,format_name", "-of", "json", f.name], capture_output=True, timeout=60)
     try:
       info = json.loads(probe.stdout)
       width, height = int(info["streams"][0]["width"]), int(info["streams"][0]["height"])
-    except (ValueError, KeyError, IndexError) as e: raise ValueError(f"not a video: {probe.stderr.decode(errors='replace')[:200]}") from e
+      formats = set(str(info.get("format", {}).get("format_name", "")).split(","))
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError, OverflowError) as e:
+      raise ValueError(f"not a video: {probe.stderr.decode(errors='replace')[:200]}") from e
+    if width <= 0 or height <= 0: raise ValueError(f"not a video: bad frame size {width}x{height}")
+    if not formats & VIDEO_FORMATS: raise ValueError(f"unsupported video container {sorted(formats)}")  # a playlist could make ffmpeg open other files
     h_bar, w_bar = smart_resize(height, width, factor=FACTOR, min_pixels=min(min_pixels, max_pixels), max_pixels=max_pixels)
     try: duration = float(info.get("format", {}).get("duration", 0.0))
     except ValueError: duration = 0.0
+    if duration != duration or not -1.0 < duration < MAX_VIDEO_SECONDS: raise ValueError(f"not a video: bad duration {duration}")
     # ponytail: an unknown duration keeps `fps` and -frames:v truncates a long clip to its first max_frames frames
     rate = min(fps, max_frames / duration) if duration > 0 else fps
-    dec = subprocess.run([ffmpeg, "-v", "error", "-nostdin", "-i", f.name, "-an", "-vf", f"fps={rate!r},scale={w_bar}:{h_bar}:flags=bicubic",
+    dec = subprocess.run([ffmpeg, "-v", "error", "-nostdin", "-protocol_whitelist", "file", "-i", f.name, "-an", "-vf", f"fps={rate!r},scale={w_bar}:{h_bar}:flags=bicubic",
                           "-frames:v", str(max_frames), "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"], capture_output=True, timeout=600)
   n = len(dec.stdout) // (h_bar * w_bar * 3)
   if dec.returncode != 0 or n == 0: raise ValueError(f"video does not decode: {dec.stderr.decode(errors='replace')[:200]}")

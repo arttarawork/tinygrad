@@ -342,6 +342,30 @@ class TestNVSpecAccept(unittest.TestCase):
         grid = grids.get(sink.arg.name, "366" if n == 6 else "244")  # spec_norm_nv: the p rows (with the cut's 3 inputs), the q rows
         self.assertEqual(math.prod(int(g) for g in re.findall(r"blockIdx\.[xyz]; /\* (\d+) \*/", src)), int(grid))
 
+  def test_lookup_render_at_real_shape(self):
+    # Q4.14: nv_lookup_accept's 11-param spec_resid_nv / spec_norm_nv at the served vocabulary: lowered only, every parameter bound
+    from tinygrad.llm.kernels.nv_sample import nv_lookup_accept
+    from test.unit.test_llm_nv_scan import _render_cuda
+    from test.unit.test_qwen4_decode_glue import _bound_globals
+    V = 248320
+    m, f = nv_lookup_accept(Tensor.empty(1, 2, dtype="int32"), Tensor.empty(1, 3, V), Tensor.empty(3), Tensor.empty(1, 2), Tensor.empty(1, V))
+    calls = list({u.src[0]: None for t in (m, f) for u in t.uop.toposort() if u.op is Ops.CALL and u.src[0].arg.name.startswith("spec_")})
+    self.assertEqual(sorted(c.arg.name for c in calls), ["spec_finish_nv", "spec_norm_nv", "spec_resid_nv"])
+    for sink in calls:
+      n = len([u for u in sink.toposort() if u.op is Ops.PARAM])
+      with self.subTest(kernel=sink.arg.name, params=n):
+        self.assertEqual(_bound_globals(sink), tuple(range(n)))
+        self.assertIn("__launch_bounds__(256)", _render_cuda(sink))
+
+  def test_vocab_past_one_block_row_is_rejected(self):
+    # Q4.14: the finish kernels reduce the nb block partials with one block of THREADS threads: a vocabulary of more than THREADS blocks
+    # (THREADS * THREADS * PER_THREAD = 524288 logits) would silently drop blocks -> assert, not a wrong token
+    from tinygrad.llm.kernels.nv_sample import nv_spec_accept, THREADS, PER_THREAD
+    V = THREADS * THREADS * PER_THREAD + 1
+    with self.assertRaises(AssertionError):
+      nv_spec_accept(Tensor.empty(1, 1, dtype="int32"), Tensor.empty(1, 1, V), Tensor.empty(1, 2, V), Tensor.empty(3), Tensor.empty(1, 1),
+                     Tensor.empty(1, 2, V))
+
   def test_accept_step_wiring(self):
     # model.py's _accept_step, scheduled only (the gate mocked open on CPU): a sample_filter process's sampled accept takes the spec_* kernels
     # and draws the same uniforms (THREEFRY); NV_SPEC_ACCEPT=0, a plain [temperature] input or greedy keep the generic graph (the same
@@ -413,3 +437,7 @@ class TestNVSpecAccept(unittest.TestCase):
   def test_lookup_reject_in_middle(self): self._check_lookup(4096, 2, 50, 0.9, full=False)
   @unittest.skipIf(sys.version_info < (3, 12), "the PYTHON emulator")
   def test_lookup_full_accept(self): self._check_lookup(2048, 3, 20, 0.95, full=True)
+  @unittest.skipIf(sys.version_info < (3, 12), "the PYTHON emulator")
+  def test_lookup_top_k_1_draft_is_argmax(self): self._check_lookup(2048, 2, 1, 1.0, full=True)  # Q4.14: p's cut is one key, the draft's rows all masked
+  @unittest.skipIf(sys.version_info < (3, 12), "the PYTHON emulator")
+  def test_lookup_partial_block_vocab(self): self._check_lookup(3000, 2, 50, 0.9, full=False)  # Q4.14: 3000 = one full block + a partial one

@@ -290,6 +290,7 @@ def _fetch_image_url(url:str, max_bytes:int = IMAGE_URL_MAX_BYTES) -> bytes:
     header, sep, payload = url.partition(",")
     if not sep or "base64" not in header: raise ImageError(f"unsupported data url (need base64): {url[:50]!r}")
     import base64
+    if len(payload) > (max_bytes + 2) // 3 * 4: raise ImageError(f"data url exceeds {max_bytes} bytes")
     try: return base64.b64decode(payload)
     except Exception as e: raise ImageError(f"bad base64 image data: {e}") from e
   if url.startswith(("http://", "https://")):
@@ -300,6 +301,12 @@ def _fetch_image_url(url:str, max_bytes:int = IMAGE_URL_MAX_BYTES) -> bytes:
     if len(data) > max_bytes: raise ImageError(f"image at {url[:80]!r} exceeds {max_bytes} bytes")
     return data
   raise ImageError(f"unsupported image url scheme: {url[:50]!r}")
+
+def _part_url(c:dict, key:str) -> str:
+  v = c.get(key)
+  url = v.get("url") if isinstance(v, dict) else v
+  if not isinstance(url, str): raise ImageError(f"{key} content part needs a url string")
+  return url
 
 def extract_images(messages:list[dict]) -> list[bytes]:
   """Flattens every message's list-form `content` (OpenAI content parts) to a plain string IN PLACE: a `text` part contributes its
@@ -313,13 +320,16 @@ def extract_images(messages:list[dict]) -> list[bytes]:
     if not isinstance(content, list): continue
     parts: list[str] = []
     for c in content:
-      if c.get("type") == "text": parts.append(c.get("text", ""))
+      if not isinstance(c, dict): raise ImageError(f"content part must be an object, got {type(c).__name__}")
+      if c.get("type") == "text":
+        if not isinstance(c.get("text", ""), str): raise ImageError("text content part needs a string `text`")
+        parts.append(c.get("text", ""))
       elif c.get("type") == "image_url":
-        url = c["image_url"]["url"] if isinstance(c["image_url"], dict) else c["image_url"]
+        url = _part_url(c, "image_url")
         images.append(_fetch_image_url(url))
         parts.append(IMAGE_PLACEHOLDER)
       elif c.get("type") == "video_url":  # Q4.3d: data: URL, http(s), or a local file (file:// or an absolute path) on the server
-        url = c["video_url"]["url"] if isinstance(c["video_url"], dict) else c["video_url"]
+        url = _part_url(c, "video_url")
         path = url.removeprefix("file://")
         if path.startswith("/"):
           # off by default: the server listens beyond loopback and a path lets any client make it read local files
@@ -335,8 +345,9 @@ def extract_images(messages:list[dict]) -> list[bytes]:
 def load_image(data:bytes, max_pixels:int, min_pixels:int=MIN_PIXELS) -> tuple[np.ndarray, tuple[int, int, int]]:
   """image.py's preprocess(), with a bad image (corrupt bytes -> PIL OSError, extreme aspect ratio -> ValueError) turned into an
   ImageError (-> 400 invalid_image) instead of propagating into an unhandled 500."""
+  from PIL import Image
   try: return preprocess(data, max_pixels=max_pixels, min_pixels=min(min_pixels, max_pixels))
-  except (ValueError, OSError) as e: raise ImageError(f"invalid image: {e}") from e
+  except (ValueError, OSError, EOFError, SyntaxError, Image.DecompressionBombError) as e: raise ImageError(f"invalid image: {e}") from e
 
 def load_video(data:bytes, fps:float, max_frames:int, max_pixels:int,
                min_pixels:int=MIN_PIXELS) -> tuple[list[np.ndarray], tuple[int, int, int], list[float]]:
@@ -348,6 +359,8 @@ def load_video(data:bytes, fps:float, max_frames:int, max_pixels:int,
 
 def expand_video_placeholders(messages:list[dict], texts:list[str]) -> None:
   """Q4.3d: replaces the VIDEO_PLACEHOLDERs extract_images left in the flattened message contents, in order, with `texts` (IN PLACE)."""
+  if sum(m["content"].count(VIDEO_PLACEHOLDER) for m in messages if isinstance(m.get("content"), str)) != len(texts):
+    raise ImageError("the video placeholder text is reserved for video_url parts")  # a literal one in the user's own text
   it = iter(texts)
   for m in messages:
     if isinstance(m.get("content"), str) and VIDEO_PLACEHOLDER in m["content"]:
@@ -445,7 +458,8 @@ DEFAULT_TOP_K, DEFAULT_TOP_P = getenv("DEFAULT_TOP_K", 0), getenv("DEFAULT_TOP_P
 QWEN4_TOP = {True: (20, 0.95), False: (20, 0.8)}
 def request_top(body:dict, thinking:bool, qwen4:bool=False) -> tuple[int, float]:
   dk, dp = QWEN4_TOP[thinking] if qwen4 else (DEFAULT_TOP_K, DEFAULT_TOP_P)
-  return int(body["top_k"] if body.get("top_k") is not None else dk), float(body["top_p"] if body.get("top_p") is not None else dp)
+  try: return int(body["top_k"] if body.get("top_k") is not None else dk), float(body["top_p"] if body.get("top_p") is not None else dp)
+  except (ValueError, TypeError, OverflowError) as e: raise ValueError(f"top_k / top_p must be numbers: {e}") from e
 
 # T4.92: Qwen's model card also recommends presence_penalty=1.5 in non-thinking mode ("to reduce endless repetitions"; thinking
 # mode wants 0 -- penalizing reused reasoning vocabulary mid-thought would fight the model's own working-through-it style).
@@ -928,7 +942,8 @@ class Handler(HTTPRequestHandler):
     max_tokens = body.get("max_completion_tokens") or body.get("max_tokens")
     thinking = rendered.rstrip().endswith("<think>")
     qwen4 = getattr(self.server, "qwen4", False)
-    top_k, top_p = request_top(body, thinking, qwen4)
+    try: top_k, top_p = request_top(body, thinking, qwen4)
+    except ValueError as e: return 400, image_error_response(str(e), "invalid_request")
     return self.run_model(ids, body["model"], not body.get("stream") or body.get("stream_options",{}).get("include_usage", False),
                           max_tokens=max_tokens, temperature=request_temperature(body, thinking, qwen4),
                           reasoning=thinking, record=record, vision=vision_input,

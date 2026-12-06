@@ -857,7 +857,8 @@ class FFNBlock:
           act = sg.silu().contiguous() * su
           # Q4.4c: at an NV decode step (both gemvs left split-K partials) SiLU(gate)*up and ffn_down_shexp's q8 activations are one
           # ffn_act_q8 kernel (the dense FFN's T4.127a); the generic act above is then never read. NV_SHEXP_ACT=0 = generic
-          if (NV_SHEXP_ACT.value and self.ffn_down_shexp.ggml_type in NV_QUANT_TYPES and (sgp := split_k_partials(sg)) is not None
+          if (NV_SHEXP_ACT.value and isinstance(x.shape[1], int) and x.shape[1] <= NV_SMALL_T  # Q4.14: a prefill chunk's partials are k-first
+              and self.ffn_down_shexp.ggml_type in NV_QUANT_TYPES and (sgp := split_k_partials(sg)) is not None
               and (sup := split_k_partials(su)) is not None):
             tokens, hidden = cast(int, sgp.shape[0]), cast(int, sgp.shape[1])
             q, scale = ffn_act_q8(sgp, sup, tokens, hidden)
@@ -3246,9 +3247,12 @@ class Transformer:
       # each extra prefill family costs ~0.78 GB on the 3090 (see VISION_CHUNK), and the standing map has room for exactly one.
       for _ in range(2): list(zip(range(2), self.generate([0] * 38, temperature=0.0, vision=dummy)))
 
+  @property
+  def has_recurrent_state(self) -> bool: return self.has_recurrent_block or self.ple is not None  # Q4.14: PLE's conv history is recurrent too
+
   def get_start_pos(self, tokens:list[int]) -> int:
     # recurrent state can't be partially reused after divergence: reuse it only when tokens extend the cached prefix
-    if self.has_recurrent_block:
+    if self.has_recurrent_state:
       return len(self._cached_tokens) if self._cached_tokens and len(self._cached_tokens) < len(tokens) \
         and tokens[:len(self._cached_tokens)] == self._cached_tokens else 0
     prefix_len = sum(1 for _ in itertools.takewhile(lambda ab: ab[0] == ab[1], zip(tokens[:-1], self._cached_tokens)))

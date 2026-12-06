@@ -282,7 +282,7 @@ def _spec_norm_kernel(out:UOp, logits:UOp, temp:UOp, *cut_srcs:UOp, rows:int, vo
   """out (rows, nb, 2) fp32: each block's max of s = logits / temp[0] and sum(exp(s - that max)); cut_srcs = (bmax, the last radix pass's
   partials, its state): s is -inf outside sample_filter_mask's set (the p rows)"""
   row, b, warp, lane, tid, ends = _grid(rows, nb)
-  t = temp[0].load()
+  t = temp[0].load().maximum(1e-12)
   cut = _filter_cut(cut_srcs[1:], temp, cut_srcs[0], row, warp, lane, tid, nb) if cut_srcs else _no_cut(temp)
   ss = []
   for idx, ok in _elements(b, tid, vocab):
@@ -303,7 +303,7 @@ def _spec_resid_kernel(bv:UOp, bi:UOp, aux:UOp, p:UOp, u:UOp, drafts:UOp, temp:U
   n = k + 1
   row, b, warp, lane, tid, ends = _grid(B * n, nb)
   bt, r = row // n, row % n
-  qrow, t = bt * k + r.minimum(k - 1), temp[0].load()
+  qrow, t = bt * k + r.minimum(k - 1), temp[0].load().maximum(1e-12)
   cut = _filter_cut((part, state), temp, bmax, row, warp, lane, tid, nb)
   Mp, lSp = _row_norm(pn, row, warp, lane, tid, nb, 0)
   d = drafts[bt, r.minimum(k - 1)].load().cast(dtypes.weakint).maximum(0).minimum(vocab - 1)
@@ -355,6 +355,7 @@ def _accept_nv(draft_ids:Tensor, q_logits:Tensor|None, p_logits:Tensor, temp3:Te
   B, k, vocab = cast(int, draft_ids.shape[0]), cast(int, draft_ids.shape[1]), cast(int, p_logits.shape[-1])
   n, nb, dev = k + 1, -(-vocab // (THREADS*PER_THREAD)), p_logits.device
   assert k >= 1 and p_logits.shape == (B, n, vocab), f"{p_logits.shape=} {draft_ids.shape=}"
+  assert nb <= THREADS, f"{vocab=}: the finish kernels reduce the {nb} block partials with one block of {THREADS} threads"
   def empty(*shape, dtype=dtypes.float32) -> Tensor: return Tensor.empty(*shape, dtype=dtype, device=dev)
   p = p_logits.reshape(B * n, vocab)
   bmax, bidx = Tensor.custom_kernel(empty(B * n, nb), empty(B * n, nb), p,

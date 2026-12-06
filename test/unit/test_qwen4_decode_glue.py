@@ -9,6 +9,7 @@ from tinygrad import Tensor, UOp, nn, dtypes
 from tinygrad.llm.gguf import ggml_data_to_tensor
 from tinygrad.llm.kernels.amd import Linear, Q4_K, Q6_K
 from tinygrad.llm.model import TransformerConfig, SSMConfig, HCGatedDeltaNetBlock
+import tinygrad.llm.model as nv_model
 
 Q8_0 = 8
 
@@ -221,6 +222,27 @@ class TestExpertRouting(unittest.TestCase):
     self.assertEqual(on.count("ffn_act_q8_nv"), 2)  # the routed experts' and the shared expert's
     self.assertEqual(off.count("ffn_act_q8_nv"), 1)
     self.assertEqual(len(off) - len(on), 2)
+
+  def test_shared_expert_act_stays_off_prefill_chunks(self):
+    """Q4.14: a concrete chunk wider than NV_SMALL_T whose shared-expert gemms left IMMA k-first partials (C, tokens, hidden) must not take the
+    decode-only ffn_act_q8 (it read them as (tokens, hidden, C)): NV_SHEXP_ACT on or off, the same ffn_act_q8 calls"""
+    from tinygrad import Context
+    from test.unit.test_llm_nv_quant import _decode_census
+    from test.unit.test_qwen4_prefill_experts import TestSharedExpertFold
+    from test.unit.test_qwen4_prefill_glue import _prefill_gates_open
+    b = self._block(shexp=True)
+    b.ffn_gate_shexp, b.ffn_up_shexp, _ = TestSharedExpertFold()._pair(np.random.default_rng(2))
+    b.ffn_down_shexp.imma_q8_0, b.nv_shexp_gate_up = True, None
+    real = nv_model.ffn_act_q8
+    def calls(**ctx) -> list:
+      seen: list = []
+      def spy(*a, **k):
+        seen.append((tuple(a[0].shape), a[2:]))
+        return real(*a, **k)
+      with mock.patch.object(nv_model, "ffn_act_q8", spy), _prefill_gates_open(), Context(**ctx):
+        _decode_census(b._feed_forward(Tensor.empty(1, 128, 256, dtype=dtypes.float16)))
+      return seen
+    self.assertEqual(calls(), calls(NV_SHEXP_ACT=0))
 
   def test_decode_takes_the_expert_gemv(self):
     names = self._names(self._block())

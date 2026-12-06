@@ -126,6 +126,14 @@ class TestPrefillOnly(unittest.TestCase):
     self.assertEqual(model.get_start_pos([1, 2, 3, 9, 9]), 3)   # extends the prefix -- reused
     self.assertEqual(model.get_start_pos([1, 2, 9, 9]), 0)       # diverges at position 2 -- must NOT reuse
 
+  def test_ple_model_reuses_only_exact_prefix(self):
+    # Q4.14: the PLE n-gram conv history is recurrent state too (snapshot "ple_conv"): without GDN blocks get_start_pos used the
+    # attention rule and resumed mid-prefix with a conv history that had already advanced past the divergence
+    model = Transformer(TEST_CONFIG)
+    model.has_recurrent_block, model.ple, model._cached_tokens = False, object(), [1, 2, 3, 4]  # type: ignore[assignment]
+    self.assertEqual(model.get_start_pos([1, 2, 3, 4, 9, 9]), 4)  # extends the prefix -- reused
+    self.assertEqual(model.get_start_pos([1, 2, 9, 9, 9, 9]), 0)  # diverges at position 2 -- must NOT reuse
+
 class TestPrefillChunkKnob(unittest.TestCase):
   """T4.124a: PREFILL_CHUNK -- generate()/prefill_only() fall back to it when no explicit chunk_size is given, and
   gdn_chunk_for caps it at MAX_PREFILL_ROWS on devices whose fused NV scan is on. The default (32) must stay byte-
