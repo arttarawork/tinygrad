@@ -25,8 +25,10 @@ def invalid_outputs(uret:UOp) -> set[UOp]:
           if u.op is Ops.STORE and u.src[1].base.is_invalid and not u.src[0].buf_uop.is_realized}
 
 def renumber_invalid_outputs(uret:UOp) -> UOp:
-  return uret.substitute({b:b.replace(arg=replace(b.arg, slot=i))
-                          for i,b in enumerate(x for x in uret.toposort(enter_calls=False) if x in invalid_outputs(uret))})
+  # Q4.15: the set once, not once per node of the toposort (each build walks the whole backward slice, custom kernel ASTs included:
+  # O(N*M) per precompiled block, minutes of a Qwen4 server start)
+  if not (invs := invalid_outputs(uret)): return uret
+  return uret.substitute({b:b.replace(arg=replace(b.arg, slot=i)) for i,b in enumerate(x for x in uret.toposort(enter_calls=False) if x in invs)})
 
 ReturnType = TypeVar('ReturnType')
 class _function(Generic[ReturnType]):
