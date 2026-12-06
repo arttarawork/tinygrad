@@ -511,7 +511,8 @@ program_diskcache_stats: dict[str, int] = {"hits": 0, "misses": 0, "stale": 0, "
 
 @functools.cache
 def _source_salt() -> tuple[str, frozenset[str]]:
-  h, names, root = hashlib.sha256(), set(), pathlib.Path(__file__).parent.parent
+  h, root = hashlib.sha256(), pathlib.Path(__file__).parent.parent
+  names: set[str] = set()
   for p in sorted(root.rglob("*.py")):
     h.update(p.relative_to(root).as_posix().encode() + b"\0" + (b:=p.read_bytes()) + b"\0")
     names.update(m.decode() for m in re.findall(rb"[\"']([A-Z][A-Z0-9_]+)[\"']", b))
