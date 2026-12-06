@@ -636,8 +636,8 @@ def _ffn_act_q8_kernel(q:UOp, scale:UOp, gate:UOp, up:UOp, sums:UOp|None=None, *
   of up) and reduces the max over 8 lanes in 3 shuffles: 136 warps per token instead of 544 one-warp blocks."""
   groups = hidden_dim // Q8_GROUP_SIZE
   if warps:
-    assert kfirst or not merged, "the merged gate|up layout is the IMMA gemm's"
-    g4, u4 = ((p.reshape(C, tokens, groups * (2 if merged else 1), 32) if kfirst else p.reshape(tokens, groups, 32, C)) for p in (gate, up))
+    g4, u4 = ((p.reshape(C, tokens, groups * (2 if merged else 1), 32) if kfirst else p.reshape(tokens, groups * (2 if merged else 1), 32, C))
+              for p in (gate, up))
     def total(p:UOp, tok:UOp, grp:UOp, e:UOp) -> UOp:
       return sum(((p[c, tok, grp, e] if kfirst else p[tok, grp, e, c]).float() for c in range(C)), UOp.const(0, dtypes.float32))
     def act(tok:UOp, grp:UOp, e:UOp) -> UOp: return total(g4, tok, grp, e).silu() * total(u4, tok, grp + groups if merged else grp, e)
@@ -645,10 +645,10 @@ def _ffn_act_q8_kernel(q:UOp, scale:UOp, gate:UOp, up:UOp, sums:UOp|None=None, *
   assert sums is None and not kfirst, "the decode layout has no sums/IMMA-layout variant"
   token_group, lane = UOp.range(tokens*groups, 0), UOp.range(32, 1, axis_type=AxisType.LOCAL)
   token, group = token_group // groups, token_group % groups
-  gate, up = gate.reshape(tokens, groups, 32, C), up.reshape(tokens, groups, 32, C)
+  gate, up = gate.reshape(tokens, groups * (2 if merged else 1), 32, C), up.reshape(tokens, groups * (2 if merged else 1), 32, C)
   def act1(e:UOp) -> UOp:  # the decode layout's (the prefill layout's act(tok, grp, e) above returns before this)
     gate_sum = sum((gate[token, group, e, c].float() for c in range(C)), UOp.const(0, dtypes.float32))
-    up_sum = sum((up[token, group, e, c].float() for c in range(C)), UOp.const(0, dtypes.float32))
+    up_sum = sum((up[token, group + groups if merged else group, e, c].float() for c in range(C)), UOp.const(0, dtypes.float32))
     return gate_sum.silu() * up_sum
   group_scale = (warp_reduce(act1(lane).abs(), maximum=True, full_wave=True) / 127).maximum(1e-8)
   word_lane = lane.minimum(7)
@@ -665,7 +665,7 @@ def ffn_act_q8(gate_partials:Tensor, up_partials:Tensor, tokens:int, hidden_dim:
   Q4.8b merged: one (C, tokens, 2*hidden_dim) IMMA output holding gate then up, passed as both arguments."""
   if merged:
     kfirst = gate_partials.shape[1:] == (tokens, 2*hidden_dim)
-    assert kfirst and gate_partials is up_partials, f"{gate_partials.shape=}"
+    assert (kfirst != (gate_partials.shape[:2] == (tokens, 2*hidden_dim))) and gate_partials is up_partials, f"{gate_partials.shape=}"
   else:
     kfirst = gate_partials.shape[1:] == (tokens, hidden_dim)  # T4.141: the two partials layouts, told apart as in add_rmsnorm_q8
     assert kfirst != (gate_partials.shape[:2] == (tokens, hidden_dim)) and gate_partials.shape == up_partials.shape, f"{gate_partials.shape=}"

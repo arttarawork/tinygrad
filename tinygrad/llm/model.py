@@ -12,7 +12,8 @@ from tinygrad.llm.kernels.amd import Linear, gated_delta_prefill, flash_attentio
 from tinygrad.llm.kernels.nv import gated_delta_prefill as nv_gated_delta_prefill, nv_custom_kernels_supported, nv_decode_kernel_supported, \
   gdn_decode as nv_gdn_decode, GDN_DECODE_TOKENS, GDN_DECODE_Q8
 from tinygrad.llm.kernels.nv_quant import nv_quant_supported, NV_QUANT_TYPES, add_rmsnorm_q8, register_fused_q8, split_k_partials, ffn_act_q8, \
-  clear_step_caches, _register_split_k, register_padded, padded_source, register_padded_toks, attn_merge_inputs, q8_quantize, nv_expert_linear
+  clear_step_caches, _register_split_k, register_padded, padded_source, register_padded_toks, attn_merge_inputs, q8_quantize, nv_expert_linear, \
+  nv_q8_linear
 from tinygrad.llm.kernels.amd import IQ_GRID_SIZES
 from tinygrad.llm.kernels.nv_dense import nv_f16_gemv_raw
 from tinygrad.llm.kernels.nv_attn import MAX_PREFILL_ROWS, nv_decode_attention, nv_decode_attention_ok, nv_prefill_attention, nv_verify_attention, \
@@ -724,6 +725,9 @@ NV_SHEXP_ACT = ContextVar("NV_SHEXP_ACT", 1)  # Q4.4c: the shared expert's SiLU(
 # SiLU(gate)*up + ffn_down_shexp's q8 as one ffn_act_q8 over its split-K partials -- 3 launches where the separate path ran 6 (two gemms, two
 # split-K reduces, the act, q8_quantize). 0 = the separate path
 NV_SHEXP_FOLD = ContextVar("NV_SHEXP_FOLD", 1)
+# Q4.16: reuse nv_shexp_gate_up at decode/VERIFY widths (T <= NV_SMALL_T): ONE Q8_0 decode gemv over the adjacent gate|up rows + merged
+# ffn_act_q8 over its split-K partials, replacing two separate linear_q8_0_nv launches. 0 = today's two-gemv path.
+NV_SHEXP_DECODE_FOLD = ContextVar("NV_SHEXP_DECODE_FOLD", 1)
 
 # T4.141: the same fused kernels at a PREFILL chunk's padded width (nv_prefill_tokens): every norm site (attention q/k/v, the head,
 # ffn_norm with the residual add, GDN's attn_norm) and the FFN activation hand the IMMA gemms (kernels/nv_gemm.py) their q8 activations,
@@ -852,7 +856,7 @@ class FFNBlock:
         out = (x_down.unsqueeze(2).expand(B_, T_, streams, k_, D_) * probs.reshape(B_, T_, 1, k_, 1)).sum(axis=3)  # (B, T, streams, D)
       else: out = (x_down * probs.unsqueeze(-1)).sum(axis=2)  # (B, T, D)
       if hasattr(self, 'ffn_gate_shexp'):
-        if (act := self._shexp_act_prefill(x)) is None:  # type: ignore[assignment]
+        if (act := self._shexp_act_prefill(x)) is None and (act := self._shexp_act_decode(x)) is None:  # type: ignore[assignment]
           sg, su = self.ffn_gate_shexp(x), self.ffn_up_shexp(x)
           act = sg.silu().contiguous() * su
           # Q4.4c: at an NV decode step (both gemvs left split-K partials) SiLU(gate)*up and ffn_down_shexp's q8 activations are one
@@ -932,6 +936,19 @@ class FFNBlock:
     q, scale = ffn_act_q8(p, p, T_pad, H, merged=True)
     act = gu[..., :H].silu() * gu[..., H:]
     register_fused_q8(act.pad_to(act.max_shape), T_pad, H, q, scale)
+    return act
+  def _shexp_act_decode(self, x:Tensor) -> Tensor|None:
+    """Q4.16 (NV_SHEXP_DECODE_FOLD): a decode/VERIFY step's shared-expert gate + up as ONE Q8_0 gemv over nv_shexp_gate_up (adjacent gate|up
+    rows prepared by HCBlockMixin.prepare_nv_norms), and SiLU(gate)*up + ffn_down_shexp's q8 as one merged ffn_act_q8 over its split-K partials.
+    Bit-identical to the two-gemv path (NV_SHEXP_DECODE_FOLD=0): same Q8_0 rows, same (q, scale) input, same split-K C = ceil(D/1024)."""
+    if not (NV_SHEXP_DECODE_FOLD.value and NV_SHEXP_ACT.value and (lin := self.nv_shexp_gate_up) is not None
+            and isinstance(x.shape[1], int) and x.shape[1] <= NV_SMALL_T
+            and self.ffn_down_shexp.ggml_type in NV_QUANT_TYPES and nv_quant_supported(x.device)): return None
+    if (gu := nv_q8_linear(lin, x)) is None or (p := split_k_partials(gu)) is None: return None
+    tokens, H = cast(int, p.shape[0]), self.ffn_gate_shexp.out_features
+    q, scale = ffn_act_q8(p, p, tokens, H, merged=True)
+    act = gu[..., :H].silu() * gu[..., H:]
+    register_fused_q8(act, tokens, H, q, scale)
     return act
   def _router_logits(self, x:Tensor) -> Tensor:
     """the router (ffn_gate_inp) logits; Q4.6a: from the fp16 copy the NV mixer kernel already wrote (fp16_copy), into nv_dense's f16 gemv
