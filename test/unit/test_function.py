@@ -650,5 +650,18 @@ class TestFunctionGrad(unittest.TestCase):
   def test_function_grad_ops_precompile_backward(self):
     self.test_function_grad_ops(precompile=True, precompile_backward=True)
 
+
+class TestSliceOps(unittest.TestCase):
+  def test_matches_backward_slice(self):
+    # Q4.17: slice_ops' one-pass flags == the per-node backward-slice test it replaced, on a graph with buffers, a param and a rebuilt parent
+    from tinygrad.function import slice_ops
+    a, b = Tensor([1., 2, 3]).realize(), Tensor([4., 5, 6]).realize()
+    root = ((a + b).contiguous() * a + (b * 2).contiguous()).uop
+    flags: dict = {}
+    for u in [root, root.substitute({a.uop: a.uop.param_like(0)})]:
+      for n in u.toposort():
+        self.assertEqual(slice_ops(flags, n), n.op_in_backward_slice_with_self(Ops.PARAM) | n.op_in_backward_slice_with_self(Ops.BUFFER) << 1)
+    self.assertTrue({2, 3} <= set(flags.values()))
+
 if __name__ == '__main__':
   unittest.main()

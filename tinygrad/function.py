@@ -1,4 +1,4 @@
-import functools, time
+import functools, operator, time
 from dataclasses import replace
 from typing import Generic, TypeVar, Callable, cast, overload
 from tinygrad.helpers import Context, dedup, getenv, DEBUG
@@ -12,10 +12,18 @@ def add_to_ctx(ctx, x:UOp):
   ctx[0].append(x)
   return ret
 
+def slice_ops(flags:dict[UOp, int], x:UOp) -> int:
+  # Q4.17: 1 = a PARAM, 2 = a BUFFER in x's backward slice with self. `flags` memoizes per node and each call fills only the nodes it has
+  # not seen (srcs first), so a whole get_implicit_inputs rewrite costs one pass over the graph plus the parents it rebuilds. Before, every
+  # AFTER / CONTIGUOUS the rewrite met built (and cached) its own full backward slice, custom kernel ASTs included: O(K*M) per traced block.
+  for u in x.toposort(gate=lambda n: n not in flags):
+    flags[u] = (u.op is Ops.PARAM) | (u.op is Ops.BUFFER) << 1 | functools.reduce(operator.or_, (flags[s] for s in u.src), 0)
+  return flags[x]
+
 pm_ctx = PatternMatcher([
   (UPat(Ops.BUFFER, name="x"), add_to_ctx),
-  (UPat((Ops.AFTER, Ops.CONTIGUOUS), name="x"),
-   lambda ctx,x: add_to_ctx(ctx,x) if not x.op_in_backward_slice_with_self(Ops.PARAM) and x.op_in_backward_slice_with_self(Ops.BUFFER) else None),
+  # an AFTER / CONTIGUOUS over buffers only (no PARAM below it) is an implicit input as a whole
+  (UPat((Ops.AFTER, Ops.CONTIGUOUS), name="x"), lambda ctx,x: add_to_ctx(ctx,x) if slice_ops(ctx[2], x) == 2 else None),
 ])
 
 def invalid_outputs(uret:UOp) -> set[UOp]:
@@ -71,7 +79,7 @@ class _function(Generic[ReturnType]):
 
     # the BUFFERs that are left are the implicit inputs
     num_explicit = len(call_uops)
-    uret = graph_rewrite(uret, pm_ctx, (call_uops, invalid_outputs(uret)), bottom_up=True, name="get_implicit_inputs")
+    uret = graph_rewrite(uret, pm_ctx, (call_uops, invalid_outputs(uret), {}), bottom_up=True, name="get_implicit_inputs")
     uret = renumber_invalid_outputs(uret)
     name = getattr(self.fxn, '__qualname__', None) or type(self.fxn).__qualname__
     if not self.allow_implicit:
