@@ -178,6 +178,7 @@ class TestExpertRouting(unittest.TestCase):
     from tinygrad import Context
     from tinygrad.llm.kernels import nv_quant, nv_dense
     from test.unit.test_llm_nv_quant import _emulated_warp_reduce_one_warp, _nv_gates_open
+    from test.unit.test_llm_nv_gemm import _emulated_lane_reduce
     from tinygrad.uop.ops import UOp
     def emu_dp4a(a:UOp, b:UOp, c:UOp) -> UOp:
       def sbytes(x:UOp) -> list[UOp]: return [(((x.cast(dtypes.uint32) >> (8*i)) & 0xff).cast(dtypes.int32) ^ 0x80) - 0x80 for i in range(4)]
@@ -186,7 +187,8 @@ class TestExpertRouting(unittest.TestCase):
       b = self._block()
       x = Tensor(np.random.default_rng(5).standard_normal((1, 2, 256)).astype(np.float16)).realize()
       want = b._feed_forward(x).numpy()
-      with _nv_gates_open(), Context(NV_ACT_DECODE_WARPS=0), mock.patch.object(nv_quant, "warp_reduce", _emulated_warp_reduce_one_warp), \
+      with _nv_gates_open(), Context(NV_ACT_DECODE_WARPS=0), mock.patch.object(nv_quant, "warp_reduce", _emulated_lane_reduce), \
+           mock.patch.object(nv_quant, "_expert_gate_up_act_kernel", nv_quant._expert_gate_up_act_kernel.__wrapped__), \
            mock.patch.object(nv_dense, "warp_reduce", _emulated_warp_reduce_one_warp), mock.patch.object(nv_quant, "_nv_dp4a", emu_dp4a):
         got = b._feed_forward(x).numpy()
     self.assertFalse(np.array_equal(got, want), "the q8 expert path did not run")
@@ -219,8 +221,8 @@ class TestExpertRouting(unittest.TestCase):
         got = b._feed_forward(x).numpy()
     np.testing.assert_allclose(got, want, rtol=1e-3, atol=1e-3 * np.abs(want).max())
     on, off = self._names(self._block(shexp=True)), self._names(self._block(shexp=True), NV_SHEXP_ACT=0)
-    self.assertEqual(on.count("ffn_act_q8_nv"), 2)  # the routed experts' and the shared expert's
-    self.assertEqual(off.count("ffn_act_q8_nv"), 1)
+    self.assertEqual(on.count("ffn_act_q8_nv"), 1)  # shared expert's (routed experts' folded into linear_q4_k_nv_exp_gu by Q4.22 #1)
+    self.assertEqual(off.count("ffn_act_q8_nv"), 0)
     self.assertEqual(len(off) - len(on), 2)
 
   def test_shared_expert_act_stays_off_prefill_chunks(self):
@@ -246,11 +248,17 @@ class TestExpertRouting(unittest.TestCase):
 
   def test_decode_takes_the_expert_gemv(self):
     names = self._names(self._block())
-    self.assertEqual(names.count("linear_q4_k_nv_exp"), 3)
-    self.assertEqual(names.count("ffn_act_q8_nv"), 1)
+    self.assertEqual(names.count("linear_q4_k_nv_exp_gu"), 1)
+    self.assertEqual(names.count("linear_q4_k_nv_exp"), 1)
+    self.assertEqual(names.count("ffn_act_q8_nv"), 0)
+    unfused = self._names(self._block(), NV_EXPERT_GATE_UP_FOLD=0)
+    self.assertEqual(unfused.count("linear_q4_k_nv_exp"), 3)
+    self.assertEqual(unfused.count("ffn_act_q8_nv"), 1)
     for T, ctx, b in ((1, {"NV_EXPERT_GEMV": 0}, self._block()), (8, {}, self._block()), (1, {}, self._block(prepare=False))):
       with self.subTest(T=T, ctx=ctx):
-        self.assertNotIn("linear_q4_k_nv_exp", self._names(b, T, **ctx))
+        got = self._names(b, T, **ctx)
+        self.assertNotIn("linear_q4_k_nv_exp", got)
+        self.assertNotIn("linear_q4_k_nv_exp_gu", got)
 
 @unittest.skipIf(__import__("sys").version_info < (3, 12), "the PYTHON emulator has no float16 before 3.12")
 class TestHCAttnPrep(unittest.TestCase):

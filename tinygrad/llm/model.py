@@ -13,7 +13,7 @@ from tinygrad.llm.kernels.nv import gated_delta_prefill as nv_gated_delta_prefil
   gdn_decode as nv_gdn_decode, GDN_DECODE_TOKENS, GDN_DECODE_Q8
 from tinygrad.llm.kernels.nv_quant import nv_quant_supported, NV_QUANT_TYPES, add_rmsnorm_q8, register_fused_q8, split_k_partials, ffn_act_q8, \
   clear_step_caches, _register_split_k, register_padded, padded_source, register_padded_toks, attn_merge_inputs, q8_quantize, nv_expert_linear, \
-  nv_q8_linear
+  nv_q8_linear, NV_EXPERT_GATE_UP_FOLD, nv_expert_gate_up_act
 from tinygrad.llm.kernels.amd import IQ_GRID_SIZES
 from tinygrad.llm.kernels.nv_dense import nv_f16_gemv_raw
 from tinygrad.llm.kernels.nv_attn import MAX_PREFILL_ROWS, nv_decode_attention, nv_decode_attention_ok, nv_prefill_attention, nv_verify_attention, \
@@ -987,7 +987,12 @@ class FFNBlock:
     slots = sel.reshape(B * T * k)
     xq, xd = q8_quantize(x, B * T, D)
     E = self.config.num_experts
-    q, scale = ffn_act_q8(nv_expert_linear(gp, E, slots, xq, xd, k), nv_expert_linear(up, E, slots, xq, xd, k), B * T * k, gp.out_features)
+    if (NV_EXPERT_GATE_UP_FOLD.value and gp.ggml_type == up.ggml_type and gp.ggml_type in NV_QUANT_TYPES
+        and gp.ggml_type not in IQ_GRID_SIZES and gp.out_features == up.out_features and gp.in_features == up.in_features
+        and gp.out_features % 32 == 0):
+      q, scale = nv_expert_gate_up_act(gp, up, E, slots, xq, xd, k)
+    else:
+      q, scale = ffn_act_q8(nv_expert_linear(gp, E, slots, xq, xd, k), nv_expert_linear(up, E, slots, xq, xd, k), B * T * k, gp.out_features)
     return nv_expert_linear(dp, E, slots, q, scale, 1)
 
   def _nv_experts(self, x:Tensor, sel:Tensor) -> Tensor|None:
