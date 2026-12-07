@@ -1,18 +1,26 @@
 """Q4.24 (Lever D): NV decode wins on Qwen4-35B-A3B (CPU / PYTHON emulator / sm_86 render; comparison helpers accept device='NV'):
 (1) NV_Q8_0_U16: read Q8_0 decode weights through set_quantized's uint16 view (17 u16s/block vs 34 byte loads).
 (2) NV_PLE_KEY_GEMV + NV_F16_GEMV_VERIFY_TILE: PLEModule.key on nv_f16_gemv_raw + token-tiled VERIFY gemv (1x weight read).
+(3) NV_Q8_QKV_FOLD: 3-pointer fused decode q/k/v gemv sharing (xq, xd) and writing all 3 split-K partials buffers (-2 launches/block).
 """
 import contextlib, re, sys, unittest
+from unittest import mock
 import numpy as np
 from tinygrad import Tensor, Context, dtypes
 from tinygrad.device import Buffer
 from tinygrad.llm.gguf import ggml_data_to_tensor
 from tinygrad.llm.kernels import nv_quant, nv_dense, nv_hc
-from tinygrad.llm.kernels.amd import Linear, Q8_0
-from tinygrad.llm.model import TransformerConfig, PLEConfig, PLEModule
+from tinygrad.llm.kernels.amd import Linear, Q8_0, Q5_K
+from tinygrad.llm.model import TransformerConfig, PLEConfig, PLEModule, HCTransformerBlock, ExpertGating
 from test.unit.test_llm_nv_quant import _decode_census, _nv_gates_open
 from test.unit.test_qwen4_decode_glue import _bound_globals, _ph
 from test.unit.test_qwen4_ffn_fusions import _emulated_hc, _raw_any
+
+@contextlib.contextmanager
+def _emulated_q424():
+  with _emulated_hc(), \
+       mock.patch.object(nv_quant, "_quant_decode_qkv_kernel", nv_quant._quant_decode_qkv_kernel.__wrapped__):
+    yield
 
 def _make_quant_linear(rng:np.random.Generator, I:int, O:int, ggml_type:int, device:str) -> Linear:
   lin = Linear(I, O, bias=False)
@@ -27,7 +35,7 @@ def compare_q8_0_u16(device:str="PYTHON", T:int=3, O:int=260, I:int=256, seed:in
   """Lever #1: NV_Q8_0_U16=1 (packed_u16) vs 0 (uint8 byte view) on nv_q8_linear (bit-identical)."""
   rng = np.random.default_rng(seed)
   x_np = rng.standard_normal((1, T, I)).astype(np.float32)
-  ctx = _emulated_hc() if device == "PYTHON" else contextlib.nullcontext()
+  ctx = _emulated_q424() if device == "PYTHON" else contextlib.nullcontext()
   gate = _nv_gates_open() if device == "PYTHON" else Context(NV_CUSTOM_QUANT=1)
   with Context(DEV=device), gate, ctx:
     lin = _make_quant_linear(rng, I, O, Q8_0, device)
@@ -44,7 +52,7 @@ def compare_verify_tile_gemv(device:str="PYTHON", T:int=3, I:int=256, O:int=512,
   rng = np.random.default_rng(seed)
   w_np = rng.standard_normal((O, I)).astype(np.float16)
   x_np = rng.standard_normal((1, T, I)).astype(np.float32)
-  ctx = _emulated_hc() if device == "PYTHON" else contextlib.nullcontext()
+  ctx = _emulated_q424() if device == "PYTHON" else contextlib.nullcontext()
   with Context(DEV=device), ctx:
     w = Tensor(w_np, device=device).realize()
     x = Tensor(x_np, device=device).realize()
@@ -61,7 +69,7 @@ def compare_ple_key_gemv(device:str="PYTHON", T:int=3, dim:int=640, hc:int=4, di
                       multipliers=(1, 3), offsets=(0, 0), vocab_sizes=(32, 32))
   w_np = rng.standard_normal((hc * dim, din)).astype(np.float16)
   emb_np = rng.standard_normal((1, T, din)).astype(np.float32)
-  ctx = _emulated_hc() if device == "PYTHON" else contextlib.nullcontext()
+  ctx = _emulated_q424() if device == "PYTHON" else contextlib.nullcontext()
   gate = _nv_gates_open() if device == "PYTHON" else Context(NV_CUSTOM_QUANT=1)
   with Context(DEV=device), gate, ctx:
     ple = PLEModule(cfg, ple_cfg)
@@ -70,6 +78,34 @@ def compare_ple_key_gemv(device:str="PYTHON", T:int=3, dim:int=640, hc:int=4, di
     emb = Tensor(emb_np, device=device).realize()
     with Context(NV_PLE_KEY_GEMV=1): got = ple._nv_key_decode(emb).numpy()
     with Context(NV_PLE_KEY_GEMV=0): want = ple._nv_key_decode(emb).numpy()
+    return got, want
+
+def compare_q8_qkv_fold(device:str="PYTHON", ggml_type:int=Q8_0, u16:int=1, T:int=3, Oq:int=128, Ok:int=64, Ov:int=64,
+                        I:int=256, seed:int=0) -> tuple[list[np.ndarray], list[np.ndarray]]:
+  """Lever #3: NV_Q8_QKV_FOLD=1 (3-pointer fused qkv gemv) vs 0 (3 separate nv_q8_linear calls), bit-identical."""
+  rng = np.random.default_rng(seed)
+  x_np = rng.standard_normal((1, T, I)).astype(np.float32)
+  ctx = _emulated_q424() if device == "PYTHON" else contextlib.nullcontext()
+  gate = _nv_gates_open() if device == "PYTHON" else Context(NV_CUSTOM_QUANT=1)
+  with Context(DEV=device, NV_Q8_0_U16=u16), gate, ctx:
+    lq = _make_quant_linear(rng, I, Oq, ggml_type, device)
+    lk = _make_quant_linear(rng, I, Ok, ggml_type, device)
+    lv = _make_quant_linear(rng, I, Ov, ggml_type, device)
+    x = Tensor(x_np, device=device).realize()
+    with Context(NV_Q8_QKV_FOLD=1):
+      qkv = nv_quant.nv_q8_qkv_linear(lq, lk, lv, x)
+      assert qkv is not None
+      got_p = [nv_quant.split_k_partials(t) for t in qkv]
+      assert all(p is not None for p in got_p)
+      got = [t.numpy() for t in qkv] + [p.numpy() for p in got_p if p is not None]
+    nv_quant.clear_step_caches()
+    with Context(NV_Q8_QKV_FOLD=0):
+      refs = [nv_quant.nv_q8_linear(l, x) for l in (lq, lk, lv)]
+      assert all(r is not None for r in refs)
+      ref_t = [r for r in refs if r is not None]
+      ref_p = [nv_quant.split_k_partials(t) for t in ref_t]
+      assert all(p is not None for p in ref_p)
+      want = [t.numpy() for t in ref_t] + [p.numpy() for p in ref_p if p is not None]
     return got, want
 
 # ******** Unit tests ********
@@ -89,7 +125,7 @@ class TestQ80U16(unittest.TestCase):
   def test_hc_up_mix_q8_0_u16_bit_identical_on_emulator(self):
     rng = np.random.default_rng(11)
     T, hc, dim, rank = 2, 4, 32, 256
-    with Context(DEV="PYTHON"), _nv_gates_open(), _emulated_hc():
+    with Context(DEV="PYTHON"), _nv_gates_open(), _emulated_q424():
       up = _make_quant_linear(rng, rank, hc * dim, Q8_0, "PYTHON")
       dp = Tensor(rng.standard_normal((T, rank + hc, 1)).astype(np.float32), device="PYTHON").realize()
       res = Tensor(rng.standard_normal((T, hc * dim)).astype(np.float32), device="PYTHON").realize()
@@ -199,5 +235,77 @@ class TestPLEKeyAndVerifyGemv(unittest.TestCase):
     self.assertEqual(src3.count("data1_"), src2.count("data1_"))  # T=3 loads weights the same 1x per K-step as T=2 (vectorized half4)
     self.assertTrue(1 <= src3.count("data1_") - 1 <= 4, src3)
     self.assertEqual(src3.count("__shfl_xor_sync(0xffffffff"), 3 * src1.count("__shfl_xor_sync(0xffffffff"))
+
+class TestQ8QkvFold(unittest.TestCase):
+  """Lever #3 (NV_Q8_QKV_FOLD): 3-pointer fused q/k/v decode gemv."""
+  @unittest.skipIf(sys.version_info < (3, 12), "PYTHON emulator float16 needs 3.12+")
+  def test_bit_identical_on_emulator(self):
+    cases = ((Q8_0, 1, 1), (Q8_0, 1, 3), (Q8_0, 0, 1), (Q5_K, 1, 1), (Q5_K, 1, 3))
+    for i, (fmt, u16, T) in enumerate(cases):
+      with self.subTest(fmt=fmt, u16=u16, T=T):
+        got, want = compare_q8_qkv_fold("PYTHON", ggml_type=fmt, u16=u16, T=T, Oq=128, Ok=64, Ov=64, I=256, seed=i)
+        for a, b in zip(got, want): np.testing.assert_array_equal(a, b)
+        self.assertTrue(np.isfinite(got[0]).all() and np.abs(got[0]).max() > 0)
+
+  def test_attention_launch_census_and_switch(self):
+    rng = np.random.default_rng(17)
+    dim, hc, rank = 256, 4, 256
+    cfg = TransformerConfig(num_blocks=1, dim=dim, hidden_dim=dim, n_heads=4, n_kv_heads=1, norm_eps=1e-6, vocab_size=32,
+                            head_dim=64, rope_theta=1e4, rope_dim=64, v_head_dim=64, max_context=32, qk_norm=64, attn_output_gate=True,
+                            num_experts=8, num_experts_per_tok=2, norm_topk_prob=True, expert_gating_func=ExpertGating.SOFTMAX,
+                            shared_expert_dim=dim, shared_expert_gate=True, hc=hc, hc_rank=rank)
+    for T in (1, 3):
+      with self.subTest(T=T):
+        def census(on:int) -> list[str]:
+          b = HCTransformerBlock(cfg)
+          for lin in (b.attn_q, b.attn_k, b.attn_v, b.attn_output):
+            lin.set_quantized(ggml_data_to_tensor(_raw_any(rng, lin.out_features, lin.in_features, Q8_0, "CPU"),
+                                                  lin.out_features * lin.in_features, Q8_0).reshape(lin.out_features, lin.in_features))
+          b.attn_q_norm.weight = Tensor(rng.uniform(0.5, 1.5, 64).astype(np.float32)).realize()
+          b.attn_k_norm.weight = Tensor(rng.uniform(0.5, 1.5, 64).astype(np.float32)).realize()
+          with _nv_gates_open(): b.prepare_nv_norms()
+          b._init_state(Tensor.empty(1, 1, hc * dim, dtype=dtypes.float32))
+          Tensor.realize(b.cache_kv, b.freqs_cis)
+          x = Tensor.empty(1, T, dim, dtype=dtypes.float32)
+          with _nv_gates_open(), Context(NV_Q8_QKV_FOLD=on):
+            return _decode_census(b._attention(x, 0))
+        on, off = census(1), census(0)
+        self.assertEqual(on.count("linear_q8_0_nv_qkv"), 1, on)
+        self.assertEqual(off.count("linear_q8_0_nv_qkv"), 0, off)
+        self.assertEqual(off.count("linear_q8_0_nv") - on.count("linear_q8_0_nv"), 3, (off, on))
+        self.assertEqual(len(off) - len(on), 2, (off, on))
+
+  def test_renders_sm86_and_binds_globals(self):
+    from tinygrad.codegen import to_program
+    from tinygrad.renderer.cstyle import CUDARenderer
+    from tinygrad.helpers import DEV
+    from test.unit.test_llm_nv_scan import _render_cuda
+    renderer = CUDARenderer(DEV.target("NV", arch="sm_86"))
+    Oq, Ok, Ov, I = 8192, 512, 512, 2048
+    G, C = I // 32, (I + 1023) // 1024
+    for fmt, dt, per_row in ((Q8_0, dtypes.uint16, G * 17), (Q5_K, dtypes.uint32, (I // 256) * 44)):
+      srcs: dict[int, str] = {}
+      for T in (1, 3):
+        with self.subTest(fmt=fmt, T=T):
+          sink = nv_quant._quant_decode_qkv_kernel(
+            _ph((T * Oq * C,), dtypes.float32, 0), _ph((T * Ok * C,), dtypes.float32, 1), _ph((T * Ov * C,), dtypes.float32, 2),
+            _ph((Oq * per_row,), dt, 3), _ph((Ok * per_row,), dt, 4), _ph((Ov * per_row,), dt, 5),
+            _ph((T, G, 8), dtypes.uint32, 6), _ph((T, G), dtypes.float32, 7),
+            tokens=T, oq=Oq, ok=Ok, ov=Ov, in_features=I, ggml_type=fmt, rows_per_warp=4)
+          self.assertEqual(_bound_globals(sink), (0, 1, 2, 3, 4, 5, 6, 7))
+          prg = to_program(sink, renderer)
+          self.assertEqual(prg.arg.global_size[0] * prg.arg.global_size[1] * prg.arg.global_size[2], ((Oq + Ok + Ov) // 4) * C)
+          self.assertEqual(prg.arg.local_size[0] * prg.arg.local_size[1] * prg.arg.local_size[2], 32)
+          src = srcs[T] = _render_cuda(sink)
+          # Regression check: each of the 3 output stores must be gated by its own projection predicate (not just lidx0==0)
+          store_ifs = {l.strip() for i, l in enumerate(src.splitlines()) if l.strip().startswith("if (")}
+          self.assertGreaterEqual(len(store_ifs), 3, store_ifs)
+          if fmt == Q8_0:
+            self.assertIn("unsigned short* data3_", src)
+            for line in src.splitlines():
+              if any(b in line for b in ("data3_", "data4_", "data5_")): self.assertNotRegex(line, r"\b(?:u?int|u?short)[24]\b")
+      # T=3 reads weights the exact same number of times as T=1 (1x weight load across all 3 tokens)
+      for buf in ("data3_", "data4_", "data5_"):
+        self.assertEqual(srcs[3].count(buf), srcs[1].count(buf), (fmt, buf))
 
 if __name__ == "__main__": unittest.main()

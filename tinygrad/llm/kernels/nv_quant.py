@@ -60,6 +60,10 @@ NV_EXPERT_GATE_UP_FOLD = ContextVar("NV_EXPERT_GATE_UP_FOLD", 1)
 # Q4.24 #1: read Q8_0 decode weights through set_quantized's uint16 view (17 u16s per 34-byte block instead of 34 byte loads;
 # bit-identical int8 words, half the load instructions and 3x fewer bit-packing ops). 0 = today's uint8 byte view.
 NV_Q8_0_U16 = ContextVar("NV_Q8_0_U16", 1)
+# Q4.24 #3: fuse attention q/k/v decode gemvs (same quant format, shared xq/xd) into one 3-pointer launch writing the 3 split-K
+# partials buffers directly (-2 launches per attention block = -20/step on Qwen4 QSA + -2/draft on MTP). 0 = 3 separate gemvs.
+NV_Q8_QKV_FOLD = ContextVar("NV_Q8_QKV_FOLD", 1)
+_QKV_FOLD_TYPES = (Q8_0, Q5_K, Q4_K, Q4_0, IQ4_NL, Q6_K, IQ4_XS)
 def _iq4_lut_knob(ggml_type:int) -> int: return int(bool(NV_EXPERT_IQ4_LUT.value)) if ggml_type in (IQ4_XS, IQ4_NL) else 0
 def _decode_weight(layer:Linear) -> Tensor:
   if layer.ggml_type in (Q4_0, IQ4_NL, Q6_K) or (layer.ggml_type == Q8_0 and NV_Q8_0_U16.value and layer.packed_u16 is not None):
@@ -90,11 +94,11 @@ def _nv_byte_perm(a:UOp, b:UOp, selectors:UOp) -> UOp:
   return UOp(Ops.CUSTOMI, src=(b32, a32, nv_sel), arg=("__byte_perm({}, {}, {})", dtypes.uint32))
 
 def _nv_load(ptr:UOp, lanes:int|None=None) -> UOp:
-  assert ptr.op is Ops.INDEX
   if lanes is None:
     # amd's __builtin_nontemporal_load is a cache-bypass hint with no direct CUDA equivalent wired here; __ldg is
     # a possible perf lever to try once this runs on real hardware (T4.98c) -- a plain load is correct either way
-    return ptr.load()
+    return ptr.load() if ptr.op is Ops.INDEX else ptr
+  assert ptr.op is Ops.INDEX
   buf, coords = ptr.src[0], ptr.src[1:]
   idx = sum((coord*math.prod(buf.shape[i+1:]) for i,coord in enumerate(coords)), UOp.const(0))
   return UOp(Ops.SHRINK, src=(buf.flatten(), idx, UOp.const(lanes))).load(dtype=ptr.dtype)
@@ -692,7 +696,20 @@ def ffn_act_q8(gate_partials:Tensor, up_partials:Tensor, tokens:int, hidden_dim:
   outs = Tensor.custom_kernel(q, scale, gate_partials, up_partials, *extra, fxn=fxn)
   return tuple(outs[:2] + outs[4:])
 
-def _make_group_dot(raw:UOp, grid:UOp|None, ggml_type:int, in_features:int, iq4_lut:int=0) -> Callable[..., UOp]:
+class _MuxRaw:
+  """Q4.24 #3: 3-buffer block-uniform raw weight adapter for _quant_decode_qkv_kernel. Each load is guarded by a block-uniform
+  predicate (.valid(is_q/is_k/is_v)) so CUDA executes only the active projection's load, and clamped to [0, N-1] for CHECK_OOB."""
+  def __init__(self, rq:UOp, rk:UOp, rv:UOp, is_q:UOp, is_k:UOp, is_v:UOp):
+    self.rq, self.rk, self.rv = rq, rk, rv
+    self.is_q, self.is_k, self.is_v = is_q, is_k, is_v
+    self.dtype = rq.dtype
+  def __getitem__(self, idx:UOp) -> UOp:
+    vq = self.rq[idx.minimum(cast(int, self.rq.shape[0]) - 1).valid(self.is_q)].load()
+    vk = self.rk[idx.minimum(cast(int, self.rk.shape[0]) - 1).valid(self.is_k)].load()
+    vv = self.rv[idx.minimum(cast(int, self.rv.shape[0]) - 1).valid(self.is_v)].load()
+    return self.is_q.where(vq, self.is_k.where(vk, vv))
+
+def _make_group_dot(raw:UOp|_MuxRaw, grid:UOp|None, ggml_type:int, in_features:int, iq4_lut:int=0) -> Callable[..., UOp]:
   """Q4.8a: _quant_decode_kernel's per-format group_dot(token, output row, group, xwords, xs) -> fp32, moved out unchanged so the qwen4exp
   fused mixer kernel (nv_hc._hc_up_mix_kernel) dots the same rows with the same ops.
   Q4.8b iq4_lut: IQ4_XS / IQ4_NL words through _iq4_lut8 (the same int8 words, so the same bits; 0 = _iq4_bytes)"""
@@ -756,8 +773,11 @@ def _make_group_dot(raw:UOp, grid:UOp|None, ggml_type:int, in_features:int, iq4_
         # gguf.py ggml_type==8: value = d * qs[i], qs already signed int8 in element order -- no unpack needed
         dot = UOp.const(0, dtypes.int32)
         for word_idx in range(8):
-          qbytes = _nv_load(raw[qs_base + word_idx*4], 4)
-          word = sum((qbytes[i].cast(dtypes.uint32) << (i*8) for i in range(4)), UOp.const(0, dtypes.uint32))
+          if isinstance(raw, _MuxRaw):
+            word = sum((raw[qs_base + word_idx*4 + i].cast(dtypes.uint32) << (i*8) for i in range(4)), UOp.const(0, dtypes.uint32))
+          else:
+            qbytes = _nv_load(raw[qs_base + word_idx*4], 4)
+            word = sum((qbytes[i].cast(dtypes.uint32) << (i*8) for i in range(4)), UOp.const(0, dtypes.uint32))
           dot = _nv_dp4a(word, xwords[word_idx], dot)
         return dot.float() * d * xs
       # Q4_1 (gguf.py ggml_type==3, value = d*q+m): same nibble unpack as Q4_0, q_to_uint8(.,4)'s order is
@@ -781,14 +801,14 @@ def _make_group_dot(raw:UOp, grid:UOp|None, ggml_type:int, in_features:int, iq4_
         word = (raw[qs_base+word_idx] >> ((subgroup&1)*4).cast(dtypes.uint32)) & 0x0f0f0f0f
         if ggml_type == Q5_K: word |= ((raw[base+4+word_idx] >> subgroup.cast(dtypes.uint32)) & 0x01010101) << 4
         dot, qsum = _nv_dp4a(word, xwords[word_idx], dot), _nv_dp4a(UOp.const(0x01010101, dtypes.uint32), xwords[word_idx], qsum)
-      d, dmin, scale, minimum = _q5_scales(raw, base, subgroup)
+      d, dmin, scale, minimum = _q5_scales(cast(UOp, raw), base, subgroup)
       return (dot.float()*d*scale - qsum.float()*dmin*minimum) * xs
     if ggml_type == IQ4_XS:
       base = (output * in_features//GGML_BLOCK_SIZE + block) * IQ4_WORDS
       dot = UOp.const(0, dtypes.int32)
       for word_idx, word in enumerate(iq4_words([_nv_load(raw[base + 2 + subgroup*4 + w]) for w in range(4)])):
         dot = _nv_dp4a(word, xwords[word_idx], dot)
-      d, scale = _iq4_scales(raw, base, subgroup)
+      d, scale = _iq4_scales(cast(UOp, raw), base, subgroup)
       return dot.float() * xs * d * scale
     if ggml_type == Q3_K:
       # gguf.py ggml_type==11: 110-byte block (hmask[32], qs[64], scales[12], d f16). Each element e (i=e%32 in this
@@ -1110,3 +1130,76 @@ def nv_q8_linear(layer:Linear, x:Tensor) -> Tensor|None:
   out = Tensor.empty(tokens, out_features, (in_features+1023)//1024, dtype=dtypes.float32, device=x.device).uop
   grids = (iq_grid(layer.ggml_type, cast(str, x.device)).uop,) if layer.ggml_type in IQ_GRID_SIZES else ()  # T4.98k: IQ3 codebook input
   return run(decode, out, raw, xq.uop, xd.uop, *grids)
+
+@functools.cache
+def _quant_decode_qkv_kernel(out_q:UOp, out_k:UOp, out_v:UOp, raw_q:UOp, raw_k:UOp, raw_v:UOp, xq:UOp, xd:UOp, *,
+                             tokens:int, oq:int, ok:int, ov:int, in_features:int, ggml_type:int, rows_per_warp:int=1) -> UOp:
+  """Q4.24 #3: 3-pointer fused q/k/v decode gemv sharing (xq, xd). Grid covers (oq+ok+ov)/R row-groups x split-K chunks;
+  each block selects its active projection via block-uniform predicates (is_q/is_k/is_v), so only one weight buffer is loaded
+  per block, one dp4a/warp_reduce pipeline runs, and the three 1D split-K partials buffers are written directly (1D placeholders
+  so multi-D index flattening never drops is_q/is_k/is_v from the gated stores)."""
+  group_count = in_features // Q8_GROUP_SIZE
+  R = rows_per_warp if (oq % rows_per_warp == 0 and ok % rows_per_warp == 0 and ov % rows_per_warp == 0) else 1
+  RGq, RGk, RGv = oq // R, ok // R, ov // R
+  RG, chunks = RGq + RGk + RGv, (group_count + 31) // 32
+  blk, lane = UOp.range((tokens if tokens == 1 else 1) * RG * chunks, 0), UOp.range(32, 1, axis_type=AxisType.LOCAL)
+  token, rg, chunk = blk // (RG * chunks), (blk // chunks) % RG, blk % chunks
+  group = lane + chunk * 32
+  safe_group = group if group_count % 32 == 0 else group.minimum(group_count - 1)
+  is_q, is_k, is_v = rg < RGq, (rg >= RGq) & (rg < RGq + RGk), rg >= RGq + RGk
+  rg_q = rg.minimum(RGq - 1)
+  rg_k = (rg - RGq).maximum(0).minimum(RGk - 1)
+  rg_v = (rg - RGq - RGk).maximum(0).minimum(RGv - 1)
+  local_rg = is_q.where(rg_q, is_k.where(rg_k, rg_v))
+  rows_q = tuple(rg_q if R == 1 else rg_q * R + r for r in range(R))
+  rows_k = tuple(rg_k if R == 1 else rg_k * R + r for r in range(R))
+  rows_v = tuple(rg_v if R == 1 else rg_v * R + r for r in range(R))
+  local_rows = tuple(local_rg if R == 1 else local_rg * R + r for r in range(R))
+  group_dot = _make_group_dot(_MuxRaw(raw_q, raw_k, raw_v, is_q, is_k, is_v), None, ggml_type, in_features)
+  def value(tok:UOp|int, row:UOp, xwords:UOp, xs:UOp) -> UOp:
+    dot = group_dot(tok, row, safe_group, xwords, xs)
+    return dot if group_count % 32 == 0 else (group < group_count).where(dot, UOp.const(0, dtypes.float32))
+  stores = []
+  for tok in ((token,) if tokens == 1 else range(tokens)):
+    xwords, xs = _nv_load(xq[tok, safe_group, 0], 8), xd[tok, safe_group]
+    totals = tuple(warp_reduce(value(tok, row, xwords, xs), full_wave=True) for row in local_rows)
+    for rq_i, rk_i, rv_i, total in zip(rows_q, rows_k, rows_v, totals):
+      stores += [out_q[((tok * oq + rq_i) * chunks + chunk).valid(is_q & lane.eq(0))].store(total.cast(out_q.dtype)),
+                 out_k[((tok * ok + rk_i) * chunks + chunk).valid(is_k & lane.eq(0))].store(total.cast(out_k.dtype)),
+                 out_v[((tok * ov + rv_i) * chunks + chunk).valid(is_v & lane.eq(0))].store(total.cast(out_v.dtype))]
+  return UOp.group(*stores).end(blk, lane).sink(arg=KernelInfo(name=_QUANT_NAMES[ggml_type] + "_qkv", opts_to_apply=()))
+
+def nv_q8_qkv_linear(q_lin:Linear, k_lin:Linear, v_lin:Linear, x:Tensor) -> tuple[Tensor, Tensor, Tensor]|None:
+  """Q4.24 #3: fused decode/VERIFY q/k/v gemv (tokens <= 4) for three same-format quantized Linears sharing input x.
+  Registers split_k_partials on all three outputs so attn_prep consumes them unchanged (0 extra reduces)."""
+  if not NV_Q8_QKV_FOLD.value or not nv_quant_supported(q_lin.weight.device): return None
+  fmt = q_lin.ggml_type
+  if fmt not in _QKV_FOLD_TYPES or k_lin.ggml_type != fmt or v_lin.ggml_type != fmt: return None
+  if not (q_lin.use_custom_quant and k_lin.use_custom_quant and v_lin.use_custom_quant): return None
+  if not (q_lin.weight.device == k_lin.weight.device == v_lin.weight.device == x.device): return None
+  I = q_lin.in_features
+  if k_lin.in_features != I or v_lin.in_features != I: return None
+  numel = x.numel()
+  if not isinstance(numel, int): return None
+  tokens = numel // I
+  if tokens > 4: return None
+  wq, wk, wv = _decode_weight(q_lin), _decode_weight(k_lin), _decode_weight(v_lin)
+  if not (wq.dtype == wk.dtype == wv.dtype): return None
+  oq, ok, ov = q_lin.out_features, k_lin.out_features, v_lin.out_features
+  C = (I + 1023) // 1024
+  xq, xd = q8_quantize(x, tokens, I)
+  out_q = Tensor.empty(tokens * oq * C, dtype=dtypes.float32, device=x.device).uop
+  out_k = Tensor.empty(tokens * ok * C, dtype=dtypes.float32, device=x.device).uop
+  out_v = Tensor.empty(tokens * ov * C, dtype=dtypes.float32, device=x.device).uop
+  srcs = (out_q, out_k, out_v, wq.uop.buf_uop, wk.uop.buf_uop, wv.uop.buf_uop, xq.uop, xd.uop)
+  params = tuple(UOp.placeholder_like(s, slot=i) for i, s in enumerate(srcs))
+  kernel = _quant_decode_qkv_kernel(*params, tokens=tokens, oq=oq, ok=ok, ov=ov, in_features=I, ggml_type=fmt,
+                                    rows_per_warp=NV_GEMV_ROWS.value).call(*srcs)
+  res: list[Tensor] = []
+  for lin, out_u, o_dim in ((q_lin, out_q, oq), (k_lin, out_k, ok), (v_lin, out_v, ov)):
+    partials = Tensor(out_u.after(kernel)).reshape(tokens, o_dim, C)
+    r = partials.sum(-1).reshape(*x.shape[:-1], o_dim)
+    if lin.bias is None: _register_split_k(r, partials)
+    else: r = r + lin.bias
+    res.append(r)
+  return res[0], res[1], res[2]

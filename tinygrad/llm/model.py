@@ -13,7 +13,7 @@ from tinygrad.llm.kernels.nv import gated_delta_prefill as nv_gated_delta_prefil
   gdn_decode as nv_gdn_decode, GDN_DECODE_TOKENS, GDN_DECODE_Q8
 from tinygrad.llm.kernels.nv_quant import nv_quant_supported, NV_QUANT_TYPES, add_rmsnorm_q8, register_fused_q8, split_k_partials, ffn_act_q8, \
   clear_step_caches, _register_split_k, register_padded, padded_source, register_padded_toks, attn_merge_inputs, q8_quantize, nv_expert_linear, \
-  nv_q8_linear, NV_EXPERT_GATE_UP_FOLD, nv_expert_gate_up_act
+  nv_q8_linear, nv_q8_qkv_linear, NV_EXPERT_GATE_UP_FOLD, nv_expert_gate_up_act
 from tinygrad.llm.kernels.amd import IQ_GRID_SIZES
 from tinygrad.llm.kernels.nv_dense import nv_f16_gemv_raw
 from tinygrad.llm.kernels.nv_attn import MAX_PREFILL_ROWS, nv_decode_attention, nv_decode_attention_ok, nv_prefill_attention, nv_verify_attention, \
@@ -1254,7 +1254,8 @@ class TransformerBlock(FFNBlock):
 
   def _attention(self, x:Tensor, start_pos:int|UOp, rope:int|UOp|Tensor|None=None) -> Tensor:
     if rope is None: rope = start_pos  # T5.3 callers pass the rope position explicitly; direct callers (tests) get the pre-T5.3 default
-    q, k, v = self.attn_q(x), self.attn_k(x), self.attn_v(x)
+    if (qkv := nv_q8_qkv_linear(self.attn_q, self.attn_k, self.attn_v, x)) is not None: q, k, v = qkv
+    else: q, k, v = self.attn_q(x), self.attn_k(x), self.attn_v(x)
     B, T, _ = x.shape
     # T4.137: on the NV decode path the q/k norms, rope, the gate split and the KV_INT4 store below are ONE kernel (attn_prep_nv)
     if (prep := self._nv_attn_prep(q, k, v, start_pos, rope)) is not None: q, gate = prep[0], prep[1]

@@ -1483,7 +1483,8 @@ class TestSpecIterationCensus(unittest.TestCase):
     self.assertNotIn("gated_delta_prefill_nv", verify, "VERIFY must not pay the fused prefill scan")
     self.assertEqual([x for x in verify if x.startswith("gdn_")], ["gdn_conv_decode_nv", "gdn_decode_nv"], "the GDN block: the two decode kernels")
     self.assertEqual(generic_gemm(verify), [], "no generic dequant gemm")
-    self.assertEqual(verify.count("linear_q4_0_nv"), 6 + 7 + 1, "every projection one dp4a gemv: GDN block 6, attention block 7, the head")
+    self.assertEqual(verify.count("linear_q4_0_nv"), 6 + 4 + 1, "GDN block 6, attention block 4 (+1 fused qkv), the head")
+    self.assertEqual(verify.count("linear_q4_0_nv_qkv"), 1, "attention block q/k/v folded into one dp4a gemv (Q4.24 #3)")
     self.assertEqual(sum(1 for x in verify if x.startswith("flash_")), 1, "the prefill attention tile")
     self.assertEqual(verify.count("add_rmsnorm_q8_nv"), 2 + 2 + 1, "two fused norm sites per block + the head's")
     self.assertEqual(sum(1 for x in verify if x.startswith("elementwise half[6336]")), 0, "no GDN checkpoint copy (T4.132b)")
@@ -1491,7 +1492,8 @@ class TestSpecIterationCensus(unittest.TestCase):
     self.assertIsNotNone(gdn.spec_track, "VERIFY's GDN block stores its per-token states (spec_track) from inside gdn_decode")
     # the draft chain: k attention decode steps of the MTP block + eh_proj + the head, no generic gemm
     self.assertEqual(generic_gemm(draft), [])
-    self.assertEqual(draft.count("linear_q4_0_nv"), k * (7 + 1 + 1))
+    self.assertEqual(draft.count("linear_q4_0_nv"), k * (4 + 1 + 1))
+    self.assertEqual(draft.count("linear_q4_0_nv_qkv"), k)
     self.assertEqual(sum(1 for x in draft if x.startswith("flash_decode")), k)
     self.assertLessEqual(len(whole), len(draft) + len(verify) + 12, "the accept test is a handful of elementwise/argmax kernels")
 
