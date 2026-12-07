@@ -37,7 +37,11 @@ from tinygrad.llm.kernels.nv_attn import _shfl, WARP_SIZE
 from tinygrad.llm.kernels.nv_quant import nv_quant_supported
 
 NV_QSA_SELECT = ContextVar("NV_QSA_SELECT", 1)  # 0 = the generic select graph (A/B); read in qsa.py at trace time
+# Q4.33: stage k_pool through bank-padded shared memory in qsa_score_nv (Option B: coalesced half4/float4 loads + exact sequential d=0..Dk-1
+# dot order, 100 % bit-identical to the direct strided-load path). 0 = original strided loads.
+NV_QSA_SCORE_STAGE = ContextVar("NV_QSA_SCORE_STAGE", 1)
 SCORE_THREADS = 128                             # qsa_score_nv: pools per block
+SCORE_STAGE_D = 32                              # qsa_score_nv: Dk tile staged into shared memory per pass (8 lanes x 4 elems = 1 row)
 SEL_WARPS = 16                                  # qsa_pick_nv: 512 threads per query row
 SEL_THREADS = SEL_WARPS * WARP_SIZE
 PER = 4                                         # qsa_pick_nv's compaction: consecutive pools per thread per step
@@ -51,11 +55,13 @@ def _reg(n:int, slot:int, dtype, dep:UOp) -> UOp:
 
 @functools.cache
 def _qsa_score_kernel(bits:UOp, q:UOp, k_pool:UOp, *bound:UOp, start_pos:int|UOp, T:int, H:int, pool:int, tiles:int|UOp=0,
-                      end:int|UOp|None=None, compact:bool=False) -> UOp:
+                      end:int|UOp|None=None, compact:bool=False, stage:bool=False) -> UOp:
   """bits (T, NPpad) int32 out: the fp32 bit pattern of pool j's score for query t, j < (start_pos+T)//pool (the rest untouched);
   q (T*H*Dk,) fp32 = the indexer queries after norm + rope; k_pool (NP*pool, Dk): pool j's key in row j*pool+pool-1.
   Q4.6b (prefill): `tiles` > 0 = a second grid axis of token tiles of T queries each (bits row tile*T + t, q offset tile*T*H*Dk) and
-  `end` the chunk's end (start_pos + its live tokens) in place of start_pos + T. Q4.8c compact: k_pool (NP, Dk), pool j's key in row j"""
+  `end` the chunk's end (start_pos + its live tokens) in place of start_pos + T. Q4.8c compact: k_pool (NP, Dk), pool j's key in row j.
+  Q4.33 stage: cooperatively stage k_pool in coalesced SCORE_STAGE_D-wide tiles into bank-padded shared memory, then accumulate d=0..Dk-1
+  in the exact same sequential order (100 % bit-identical)."""
   Dk = cast(int, k_pool.shape[1])
   n = (start_pos + T if end is None else end) // pool  # complete pools at the chunk's end
   blocks = (n + SCORE_THREADS - 1) // SCORE_THREADS
@@ -72,11 +78,32 @@ def _qsa_score_kernel(bits:UOp, q:UOp, k_pool:UOp, *bound:UOp, start_pos:int|UOp
     fills.append(qs[i].store(q[qi].load()) if nq % SCORE_THREADS == 0 else qs[i.valid(i < nq)].store(q[qi.valid(i < nq)].load()))
   qs = qs.after(UOp.group(*fills).barrier())
   j = blk * SCORE_THREADS + tid
-  row = (j if compact else j * pool + (pool - 1)).valid(j < n)  # the last block's threads past n load nothing and store nothing
   acc = _reg(T * H, 1, dtypes.float32, blk)
-  d = UOp.range(Dk, 100, AxisType.REDUCE)
-  k = k_pool[row, d].load().float()
-  acc = acc.after(UOp.group(*(acc[th].store(acc.after(d)[th].load() + qs[th * Dk + d].load() * k) for th in range(T * H))).end(d))
+  if stage and Dk % SCORE_STAGE_D == 0 and SCORE_THREADS % 16 == 0:
+    # 8 consecutive lanes load 4 consecutive elems (half4 / float4) = one 32-elem row tile; 128 threads = 16 rows/step x 8 steps = 128 rows.
+    # Bank-padded stride: fp16 -> 34 (68 B = 17 words, gcd(17, 32)=1), fp32 -> 33 (132 B = 33 words, gcd(33, 32)=1): 0 bank conflicts.
+    ks_stride = SCORE_STAGE_D + (2 if k_pool.dtype.itemsize == 2 else 1)
+    ks = UOp.placeholder((SCORE_THREADS * ks_stride,), k_pool.dtype, slot=2, addrspace=AddrSpace.LOCAL)
+    c = UOp.range(Dk // SCORE_STAGE_D, 100, AxisType.REDUCE)
+    d0 = c * SCORE_STAGE_D
+    row_in_step, col_base = tid // 8, (tid % 8) * 4
+    k_fills = []
+    for r in range(SCORE_THREADS // 16):
+      p_loc = r * 16 + row_in_step
+      j_load = blk * SCORE_THREADS + p_loc
+      row_load = (j_load if compact else j_load * pool + (pool - 1)).valid(j_load < n)
+      for v in range(4):
+        k_fills.append(ks.after(c)[p_loc * ks_stride + col_base + v].store(k_pool[row_load, d0 + col_base + v].load()))
+    ks_ready = ks.after(UOp.group(*k_fills).barrier())
+    d_loc = UOp.range(SCORE_STAGE_D, 101, AxisType.REDUCE)
+    k = ks_ready[tid * ks_stride + d_loc].load().float()
+    upd = UOp.group(*(acc[th].store(acc.after(c, d_loc)[th].load() + qs[th * Dk + d0 + d_loc].load() * k) for th in range(T * H))).end(d_loc)
+    acc = acc.after(upd.barrier().end(c))
+  else:
+    row = (j if compact else j * pool + (pool - 1)).valid(j < n)  # the last block's threads past n load nothing and store nothing
+    d = UOp.range(Dk, 100, AxisType.REDUCE)
+    k = k_pool[row, d].load().float()
+    acc = acc.after(UOp.group(*(acc[th].store(acc.after(d)[th].load() + qs[th * Dk + d].load() * k) for th in range(T * H))).end(d))
   stores = []
   for t in range(T):
     s = UOp.const(0.0, dtypes.float32)
@@ -214,7 +241,8 @@ def qsa_select(q:Tensor, k_pool:Tensor, start_pos:int|UOp, pool:int, n_top:int, 
   binds = [Tensor(u) for u in dict.fromkeys(u for u in start_pos.toposort() if u.is_bound_var)] if isinstance(start_pos, UOp) else []
   sp = _unbind(start_pos)
   bits = Tensor.custom_kernel(Tensor.empty(T, NPpad, dtype=dtypes.int32, device=dev), q.float().reshape(T * H * Dk), k_pool, *binds,
-                              fxn=functools.partial(_qsa_score_kernel, start_pos=sp, T=T, H=H, pool=pool, compact=compact))[0]
+                              fxn=functools.partial(_qsa_score_kernel, start_pos=sp, T=T, H=H, pool=pool, compact=compact,
+                                                    stage=bool(NV_QSA_SCORE_STAGE.value)))[0]
   S = n_top * pool + pool - 1
   cells, valid = Tensor.custom_kernel(Tensor.empty(T, S, dtype=dtypes.int32, device=dev), Tensor.empty(T, S, dtype=dtypes.bool, device=dev),
                                       bits, *binds, fxn=functools.partial(_qsa_pick_kernel, start_pos=sp, pool=pool, n_top=n_top))[:2]
@@ -244,7 +272,7 @@ def qsa_bitmap(q:Tensor, k_pool:Tensor, start_pos:int|UOp, pool:int, n_top:int, 
   qp = (q.pad_to(q.max_shape) if isinstance(T, UOp) else q).float().pad(((0, Tp - Tm), None, None)).reshape(Tp * H * Dk)
   bits = Tensor.custom_kernel(Tensor.empty(Tp, NPpad, dtype=dtypes.int32, device=dev), qp, k_pool, *binds,
                               fxn=functools.partial(_qsa_score_kernel, start_pos=sp, T=SCORE_TILE, H=H, pool=pool, tiles=tiles, end=end,
-                                                                compact=compact))[0]
+                                                    compact=compact, stage=bool(NV_QSA_SCORE_STAGE.value)))[0]
   words = Tensor.custom_kernel(Tensor.empty(Tm, n_keys // (32 * pool), dtype=dtypes.uint32, device=dev), bits, *binds,
                                fxn=functools.partial(_qsa_bitmap_kernel, start_pos=sp, pool=pool, n_top=n_top, rows=rows, end=end))[0]
   return words[:T] if isinstance(T, UOp) else words
