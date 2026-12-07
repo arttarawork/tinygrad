@@ -23,6 +23,11 @@ GDN_DECODE_Q8 = ContextVar("GDN_DECODE_Q8", 1)
 # token tiles instead of running full chunk-width work. Bits: 1 = IMMA gemm (nv_gemm.py), 2 = GDN scan (nv.py/nv_gdn_prep.py),
 # 4 = GQA prefill attention (nv_attn.py). Default 0 = byte-identical graphs/renders everywhere; read only in uncached wrappers.
 NV_PREFILL_EARLY_OUT = ContextVar("NV_PREFILL_EARLY_OUT", 0)
+# Q4.32: batch GDN _adopt_step / _lookup_ckpt_step state copies into block-uniform multi-buffer kernels (up to ADOPT_BATCH_BLOCKS = 8 pairs
+# = 16 buffers + 1 var = 132 B <= 160 B below ops_nv.py's 0x200 QMD offset). 0 = old per-block .assign() path.
+NV_ADOPT_BATCH = ContextVar("NV_ADOPT_BATCH", 1)
+ADOPT_BATCH_BLOCKS = 8
+ADOPT_THREADS = 256
 
 @functools.cache
 @functools.cache
@@ -376,3 +381,50 @@ def gdn_decode(qkv:Tensor, out_gate:Tensor|None, beta_alpha:Tensor|tuple[Tensor,
                                                    **({"gate_offset": gate_offset} if gate_offset else {})))
   z = res[0].reshape(batch, tokens, heads*value_dim)
   return (z, res[8], res[9]) if q8 else z
+
+@functools.cache
+def _gdn_batch_copy_kernel(*args:UOp, count:int, n_elems:int, vec:int, threads:int, slot:UOp|None, to_slot0:bool) -> UOp:
+  """Q4.32: copy `count` same-shape GDN state buffers in one launch via block-uniform dispatch (b = gblk // nb).
+  Adopt (to_slot0=False, slot=bound m): dst[k][0..n_elems) <- src[k][slot*n_elems .. (slot+1)*n_elems).
+  Ckpt  (to_slot0=True,  slot=None):    dst[k][0..n_elems) <- src[k][0..n_elems) (slot 0 of spec_track)."""
+  dsts = [a.reshape(a.max_numel()) for a in args[:count]]
+  srcs = [a.reshape(a.max_numel()) for a in args[count:2*count]]
+  n_vecs = n_elems // vec
+  nb = -(-n_vecs // threads)
+  gblk = UOp.range(count * nb, 0, AxisType.GLOBAL if threads > 1 else AxisType.LOOP)
+  tid = UOp.range(threads, 1, AxisType.LOCAL) if threads > 1 else UOp.const(0, dtypes.weakint)
+  b, lb = gblk // nb, gblk % nb
+  vi = lb * threads + tid
+  tail = n_vecs % threads != 0
+  base = (vi.minimum(n_vecs - 1) if tail else vi) * vec
+  src_off = (slot * n_elems) if slot is not None else UOp.const(0, dtypes.weakint)
+  gated = count > 1 or tail
+  stores: list[UOp] = []
+  for k in range(count):
+    ok = (b.eq(k) & (vi < n_vecs)) if (count > 1 and tail) else (vi < n_vecs if tail else b.eq(k))
+    for v in range(vec):
+      el = base + v
+      di = el.valid(ok) if gated else el
+      si = (src_off + el).valid(ok) if gated else (src_off + el)
+      stores.append(dsts[k][di].store(srcs[k][si].load()))
+  ends = (tid, gblk) if threads > 1 else (gblk,)
+  return UOp.group(*stores).end(*ends).sink(arg=KernelInfo(name="gdn_ckpt_batch_nv" if to_slot0 else "gdn_adopt_batch_nv", opts_to_apply=()))
+
+def gdn_batch_copy(dsts:list[Tensor], srcs:list[Tensor], slot:UOp|None=None, *, to_slot0:bool=False) -> Tensor:
+  """Q4.32: batched copy of len(dsts) <= ADOPT_BATCH_BLOCKS same-device, same-shape, same-dtype GDN state tensors.
+  Adopt (to_slot0=False): dsts[i] <- srcs[i][slot] (slot is a bound Variable). Ckpt (to_slot0=True): dsts[i][0] <- srcs[i].
+  Returns outs[0] (whose AFTER pulls the CALL into Tensor.realize; all dsts are updated in place)."""
+  count = len(dsts)
+  assert 1 <= count <= ADOPT_BATCH_BLOCKS and len(srcs) == count
+  n_elems = int((srcs[0] if to_slot0 else dsts[0]).numel())
+  vec = 4 if n_elems % 4 == 0 else 1
+  dev = dsts[0].device
+  threads = ADOPT_THREADS if isinstance(dev, str) and dev.split(":")[0] in ("NV", "PYTHON") else 1
+  if slot is not None:
+    assert slot.is_bound_var
+    var: UOp|None = kernel_var(slot.src[0])
+    binds: tuple[Tensor, ...] = (Tensor(slot),)
+  else:
+    var, binds = None, ()
+  fxn = functools.partial(_gdn_batch_copy_kernel, count=count, n_elems=n_elems, vec=vec, threads=threads, slot=var, to_slot0=to_slot0)
+  return Tensor.custom_kernel(*dsts, *srcs, *binds, fxn=fxn)[0]

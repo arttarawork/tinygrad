@@ -10,7 +10,7 @@ from tinygrad.dtype import DType, least_upper_dtype
 from tinygrad.device import Buffer
 from tinygrad.llm.kernels.amd import Linear, gated_delta_prefill, flash_attention, amd_custom_kernels_supported, Q4_0, Q8_0
 from tinygrad.llm.kernels.nv import gated_delta_prefill as nv_gated_delta_prefill, nv_custom_kernels_supported, nv_decode_kernel_supported, \
-  gdn_decode as nv_gdn_decode, GDN_DECODE_TOKENS, GDN_DECODE_Q8
+  gdn_decode as nv_gdn_decode, GDN_DECODE_TOKENS, GDN_DECODE_Q8, NV_ADOPT_BATCH, ADOPT_BATCH_BLOCKS, gdn_batch_copy as nv_gdn_batch_copy
 from tinygrad.llm.kernels.nv_quant import nv_quant_supported, NV_QUANT_TYPES, add_rmsnorm_q8, register_fused_q8, split_k_partials, ffn_act_q8, \
   clear_step_caches, _register_split_k, register_padded, padded_source, register_padded_toks, attn_merge_inputs, q8_quantize, nv_expert_linear, \
   nv_q8_linear, nv_q8_qkv_linear, NV_EXPERT_GATE_UP_FOLD, nv_expert_gate_up_act
@@ -3953,20 +3953,40 @@ class Transformer:
       self.spec_jit.pop(("lookup_ckpt",), None)  # T4.152: its slot 0 too
     self.spec_slots = k
 
+  def _batch_gdn_copies(self, pairs:list[tuple[Tensor, Tensor]], slot:UOp|None=None, *, to_slot0:bool=False) -> list[Tensor]:
+    """Q4.32: group same-device/shape/dtype GDN state copies into <= ADOPT_BATCH_BLOCKS-pair launches on NV (NV_ADOPT_BATCH=1);
+    fallback to per-block .assign() off-NV, when NV_ADOPT_BATCH=0, or for singletons."""
+    def _one(d:Tensor, s:Tensor) -> Tensor: return d[0].assign(s) if to_slot0 else d.assign(s[cast(UOp, slot)])
+    if not NV_ADOPT_BATCH.value: return [_one(d, s) for d, s in pairs]
+    groups: dict[tuple, list[tuple[Tensor, Tensor]]] = {}
+    out: list[Tensor] = []
+    for d, s in pairs:
+      if isinstance(d.device, str) and d.device == s.device and nv_custom_kernels_supported(d.device):
+        groups.setdefault((d.device, d.shape, d.dtype, s.shape, s.dtype), []).append((d, s))
+      else: out.append(_one(d, s))
+    for grp in groups.values():
+      for i in range(0, len(grp), ADOPT_BATCH_BLOCKS):
+        chunk = grp[i:i + ADOPT_BATCH_BLOCKS]
+        if len(chunk) >= 2: out.append(nv_gdn_batch_copy([d for d, _ in chunk], [s for _, s in chunk], slot, to_slot0=to_slot0))
+        else: out.append(_one(*chunk[0]))
+    return out
+
   def _adopt_step(self, m:UOp) -> None:
     """T4.132: a partial accept's GDN state -- every GDN block's live conv/recurrent state <- slot m of its spec_track (the state VERIFY
     left after token m). One graph for every m (a bound Variable). Q4.2: and the PLE conv history <- slot m of its spec_track."""
     ple = [self.ple.conv_state.assign(self.ple.spec_track[m])] if self.ple is not None and self.ple.spec_track is not None else []
-    Tensor.realize(*(x for b in self.blk if isinstance(b, GatedDeltaNetBlock) and b.spec_track is not None
-                     for x in (b.conv_state.assign(b.spec_track[0][m]), b.recurrent_state.assign(b.spec_track[1][m]))), *ple)
+    pairs = [p for b in self.blk if isinstance(b, GatedDeltaNetBlock) and b.spec_track is not None
+             for p in ((b.conv_state, b.spec_track[0]), (b.recurrent_state, b.spec_track[1]))]
+    Tensor.realize(*self._batch_gdn_copies(pairs, m), *ple)
 
   def _lookup_ckpt_step(self) -> None:
     """T4.152: a wide iteration's GDN CHECKPOINT (T4.66d's) into spec_track slot 0 -- free between iterations (VERIFY writes the slots
     and the adopt reads them inside one iteration), so no extra memory; the restore is the adopt replay at m = 0. Q4.9a: and the PLE
     conv history into its spec_track slot 0 (_adopt_step restores it too)."""
-    Tensor.realize(*(x for b in self.blk if isinstance(b, GatedDeltaNetBlock) and b.spec_track is not None
-                     for x in (b.spec_track[0][0].assign(b.conv_state), b.spec_track[1][0].assign(b.recurrent_state))),
-                   *([self.ple.spec_track[0].assign(self.ple.conv_state)] if self.ple is not None and self.ple.spec_track is not None else []))
+    ple = [self.ple.spec_track[0].assign(self.ple.conv_state)] if self.ple is not None and self.ple.spec_track is not None else []
+    pairs = [p for b in self.blk if isinstance(b, GatedDeltaNetBlock) and b.spec_track is not None
+             for p in ((b.spec_track[0], b.conv_state), (b.spec_track[1], b.recurrent_state))]
+    Tensor.realize(*self._batch_gdn_copies(pairs, to_slot0=True), *ple)
 
   def _lookup_accept_step(self, greedy:bool, hidden:Tensor, ids:Tensor, temp:Tensor) -> tuple[Tensor, ...]:
     """T4.152: a wide iteration's accept test as one graph. hidden (1,W,D): the prefill family's pre-norm hidden for the input
