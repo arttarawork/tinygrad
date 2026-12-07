@@ -1872,6 +1872,7 @@ NV_HC_DOWN_ONE = ContextVar("NV_HC_DOWN_ONE", 1)
 
 PLE_EMBED_BUF = ContextVar("PLE_EMBED_BUF", 1)  # Q4.7: PLEModule.embed writes a persistent realized buffer; 0 = a fresh Tensor per call
 PLE_PRETOUCH = ContextVar("PLE_PRETOUCH", 1)  # Q4.12: PLETable.from_ref reads the whole table once at load; 0 = pages fault in on first use
+PLE_MLOCK = ContextVar("PLE_MLOCK", 1)  # Q4.27: the pre-load thread also pins the table in RAM (needs PLE_PRETOUCH); 0 = pageable
 NV_HC_FFN_FOLD = ContextVar("NV_HC_FFN_FOLD", 1)  # Q4.6a: decode/VERIFY expert sum + shared expert + hc combine in one reduce; 0 = two kernels
 HC_GDN_PREP = ContextVar("HC_GDN_PREP", 1)  # Q4.5b: HCGatedDeltaNetBlock's prefill chunk on nv_gdn_prep's kernels; 0 = the generic glue
 
@@ -2185,6 +2186,14 @@ class PLETable:
     if PLE_PRETOUCH.value:
       def touch() -> None:
         for i in range(0, raw.size, 1 << 26): raw[i:i + (1 << 26)].max()
+        # Q4.27: then pin the pages. Under memory pressure macOS dropped the whole table from a running server (12-07: generation 125 ->
+        # 100 tok/s, a first prompt at 734 tok/s instead of 1677, nothing logged). mlock keeps it resident; the pages unpin at exit.
+        if PLE_MLOCK.value:
+          import ctypes, mmap
+          start = raw.ctypes.data & ~(mmap.PAGESIZE - 1)
+          libc = ctypes.CDLL(None, use_errno=True)
+          if libc.mlock(ctypes.c_void_p(start), ctypes.c_size_t(raw.ctypes.data + raw.size - start)) != 0:
+            print(f"PLE table: mlock failed (errno {ctypes.get_errno()}), the table can be paged out", file=sys.stderr)
       threading.Thread(target=touch, name="ple-pretouch").start()
     return PLETable(raw, width)
   def rows(self, ids:list[int]) -> np.ndarray:
