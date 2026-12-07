@@ -118,6 +118,14 @@ class TestProgramDiskcache(unittest.TestCase):
     self.assertEqual(self.calls, 2)
     self.assertEqual(cg.program_diskcache_stats["misses"], 2)
 
+  def test_key_ignores_path_and_user(self):
+    # Q4.34: the same kernel keyed from two differently started processes (another PATH / USER) is one entry
+    from unittest.mock import patch
+    ast, ren = self.plain_ast()
+    k = cg._program_disk_key(ast, ren)
+    with patch.dict(os.environ, {"PATH": "/somewhere/else", "USER": "nobody"}): self.assertEqual(cg._program_disk_key(ast, ren), k)
+    with patch.dict(os.environ, {"BEAM_CACHE_ONLY": "7"}): self.assertNotEqual(cg._program_disk_key(ast, ren), k)
+
   def test_key_ignores_contextvar_registration(self):
     # modules imported by the first lowering register ContextVars: the key must not depend on whether that happened yet
     ast, ren = self.plain_ast()

@@ -509,8 +509,10 @@ def to_program_key(ast:UOp, renderer:Renderer) -> tuple:
 # lowering makes is recorded with a digest of the value (helpers.diskcache_deps); a stored program is served only while every one of
 # those entries still holds the same bytes, so a new, changed or purged BEAM winner (or compile entry) relowers.
 # not in the salt: the switch itself; ALLOW_DEVICE_USAGE (do_to_program forces 0, and compile workers hold it at 0 for good, so parent and
-# workers would never share an entry); TRACK_MATCH_STATS (statistics only, also pinned in workers); STARTUP_STACKS (read once in llm/cli.py)
-_SALT_EXCLUDE = {"PROGRAM_DISKCACHE", "ALLOW_DEVICE_USAGE", "TRACK_MATCH_STATS", "STARTUP_STACKS"}
+# workers would never share an entry); TRACK_MATCH_STATS (statistics only, also pinned in workers); STARTUP_STACKS (read once in llm/cli.py);
+# Q4.34: PATH and USER, which the name scan finds only as unrelated literals (a profile label, an argparse metavar, the Windows DLL search)
+# and which differ by how the process was started (a login LaunchAgent, a script, an interactive shell): each start had its own entries.
+_SALT_EXCLUDE = {"PROGRAM_DISKCACHE", "ALLOW_DEVICE_USAGE", "TRACK_MATCH_STATS", "STARTUP_STACKS", "PATH", "USER"}
 program_diskcache_stats: dict[str, int] = {"hits": 0, "misses": 0, "stale": 0, "stores": 0, "errors": 0}
 
 @functools.cache
