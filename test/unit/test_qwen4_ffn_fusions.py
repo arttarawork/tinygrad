@@ -1,11 +1,12 @@
 """Q4.22: HC FFN decode fusions on qwen4exp (CPU / PYTHON emulator / sm_86 render; comparison helpers also accept device='NV' for card runs):
 (1) Lever #5 (NV_HC_FFN_COMBINE): FFN hc_combine (routed expert sum + shared expert + hc_combine) folded into the next mixer's hc_norm_q8_nv.
-(2) Lever #1 (NV_EXPERT_GATE_UP_FOLD, NV_EXPERT_FOLD_WARPS 8/16): Option B fused routed experts gate + up + silu*up + q8 -> (q, scale).
+(2) Lever #1 (NV_EXPERT_GATE_UP_FOLD): Option B 8-warp fused routed experts gate + up + silu*up + q8 -> (q, scale).
 """
 import contextlib, unittest
 from unittest import mock
 import numpy as np
 from tinygrad import Tensor, Context, dtypes
+from tinygrad.device import Buffer
 from tinygrad.uop.ops import UOp, AxisType, Ops
 from tinygrad.llm.gguf import ggml_data_to_tensor
 from tinygrad.llm.kernels import nv_quant, nv_dense, nv_hc
@@ -58,14 +59,16 @@ def _emulated_hc():
   nv_quant.clear_step_caches()
 
 def _raw_any(rng:np.random.Generator, rows:int, in_features:int, ggml_type:int, device:str) -> Tensor:
+  """Random packed blocks at a 32-byte sub-buffer offset (matching gguf.py's general.alignment=32): IQ4_XS emits uint2 (8-byte) and
+  Q4_K/Q5_K emit uint4 (16-byte) vectorized global loads, so a 4-byte offset faults LDG.E.64/LDG.E.128 on sm_86."""
   block_bytes, elems = {Q8_0: (34, 32), Q4_K: (144, 256), Q5_K: (176, 256), Q6_K: (210, 256), IQ4_XS: (136, 256)}[ggml_type]
   b = rng.integers(0, 256, (rows * in_features // elems, block_bytes), dtype=np.uint8)
   d_off = 208 if ggml_type == Q6_K else 0
   b[:, d_off:d_off + 2] = np.frombuffer(np.float16(0.01).tobytes(), dtype=np.uint8)
   if ggml_type in (Q4_K, Q5_K): b[:, 2:4] = np.frombuffer(np.float16(0.002).tobytes(), dtype=np.uint8)
-  return Tensor(np.pad(b.reshape(-1), (4, 0)), device=device).contiguous().realize()[4:]
+  return Tensor(np.pad(b.reshape(-1), (32, 0)), device=device).contiguous().realize()[32:]
 
-def compare_expert_gate_up_act(device:str="PYTHON", ggml_type:int=IQ4_XS, warps:int=8, iq4_lut:int=1, T:int=2, E:int=8, k:int=4,
+def compare_expert_gate_up_act(device:str="PYTHON", ggml_type:int=IQ4_XS, iq4_lut:int=1, T:int=2, E:int=8, k:int=4,
                                O:int=64, I:int=256, sel_override:list[int]|None=None, seed:int=0) -> tuple[list[np.ndarray], list[np.ndarray]]:
   """Reusable old-vs-new comparison for Lever #1 (works on device='PYTHON' emulated and on device='NV' directly from a 3-line card script)."""
   rng = np.random.default_rng(seed)
@@ -73,13 +76,15 @@ def compare_expert_gate_up_act(device:str="PYTHON", ggml_type:int=IQ4_XS, warps:
   sel_np = np.asarray(sel_override if sel_override is not None else rng.integers(0, E, size=T * k), dtype=np.int32)
   ctx = _emulated_hc() if device == "PYTHON" else contextlib.nullcontext()
   gate_ctx = _nv_gates_open() if device == "PYTHON" else Context(NV_CUSTOM_QUANT=1)
-  with Context(DEV=device, NV_EXPERT_FOLD_WARPS=warps, NV_EXPERT_IQ4_LUT=iq4_lut), gate_ctx, ctx:
+  with Context(DEV=device, NV_EXPERT_IQ4_LUT=iq4_lut), gate_ctx, ctx:
     ew_g, ew_u = ExpertWeights(E, I, O, bias=False), ExpertWeights(E, I, O, bias=False)
     ew_g.weight = ggml_data_to_tensor(_raw_any(rng, E * O, I, ggml_type, device), E * O * I, ggml_type).reshape(E, O, I)
     ew_u.weight = ggml_data_to_tensor(_raw_any(rng, E * O, I, ggml_type, device), E * O * I, ggml_type).reshape(E, O, I)
     ew_g.prepare_nv()
     ew_u.prepare_nv()
     assert ew_g.nv_probe is not None and ew_u.nv_probe is not None
+    bg, bu = ew_g.nv_probe.weight.uop.buffer, ew_u.nv_probe.weight.uop.buffer
+    assert isinstance(bg, Buffer) and isinstance(bu, Buffer) and bg.offset % 16 == 0 and bu.offset % 16 == 0
     x_t, sel_t = Tensor(x_np, device=device).realize(), Tensor(sel_np, device=device).realize()
     xq, xd = nv_quant.q8_quantize(x_t, T, I)
     Tensor.realize(xq, xd)
@@ -248,11 +253,11 @@ class TestHCFfnCombineNorm(unittest.TestCase):
         for frag in ("int lidx0 = threadIdx.x; /* 32 */", "__shfl_xor_sync", "__syncthreads"): self.assertIn(frag, src)
 
 class TestExpertGateUpFold(unittest.TestCase):
-  """Lever #1 (Option B, NV_EXPERT_GATE_UP_FOLD, NV_EXPERT_FOLD_WARPS 8/16): fused routed experts gate + up + silu*up + q8 -> (q, scale)."""
+  """Lever #1 (Option B, NV_EXPERT_GATE_UP_FOLD): 8-warp fused routed experts gate + up + silu*up + q8 -> (q, scale)."""
 
   @unittest.skipIf(__import__("sys").version_info < (3, 12), "PYTHON emulator float16 needs 3.12+")
   def test_kernel_matches_ref_on_emulator(self):
-    """Both warps=8 and warps=16 match nv_expert_linear(gate) + nv_expert_linear(up) + ffn_act_q8 bit-for-bit across formats, C=1/2, T=1/3."""
+    """Fused 8-warp kernel matches nv_expert_linear(gate) + nv_expert_linear(up) + ffn_act_q8 bit-for-bit across formats, C=1/2, T=1/3."""
     cases = (
       (IQ4_XS, 1, 1, 256, 32, 2, None),   # IQ4_XS iq4_lut=1, C=1 (group_count=8, masked tail)
       (IQ4_XS, 0, 1, 256, 32, 2, None),   # IQ4_XS iq4_lut=0 (_iq4_bytes)
@@ -263,31 +268,29 @@ class TestExpertGateUpFold(unittest.TestCase):
       (Q6_K,   0, 1, 256, 32, 2, None),   # packed_u16 path
       (Q8_0,   0, 1, 256, 32, 2, None),   # byte-view path
     )
-    for warps in (8, 16):
-      for idx, (fmt, lut, T, I, O, k, sel_ov) in enumerate(cases):
-        with self.subTest(warps=warps, fmt=fmt, lut=lut, T=T, I=I, O=O):
-          got, want = compare_expert_gate_up_act("PYTHON", ggml_type=fmt, warps=warps, iq4_lut=lut, T=T, E=8, k=k, O=O, I=I,
-                                                 sel_override=sel_ov, seed=idx + warps)
-          for a, b in zip(got, want): np.testing.assert_array_equal(a, b)
-          self.assertTrue(np.isfinite(got[1]).all() and got[1].max() > 1e-8)
+    for idx, (fmt, lut, T, I, O, k, sel_ov) in enumerate(cases):
+      with self.subTest(fmt=fmt, lut=lut, T=T, I=I, O=O):
+        got, want = compare_expert_gate_up_act("PYTHON", ggml_type=fmt, iq4_lut=lut, T=T, E=8, k=k, O=O, I=I,
+                                               sel_override=sel_ov, seed=idx + 8)
+        for a, b in zip(got, want): np.testing.assert_array_equal(a, b)
+        self.assertTrue(np.isfinite(got[1]).all() and got[1].max() > 1e-8)
 
   def test_block_launch_count_and_switch(self):
-    """FFNBlock._feed_forward: NV_EXPERT_GATE_UP_FOLD=1 replaces 2 expert gemvs + 1 ffn_act_q8 with 1 kernel (-2 launches) at warps 8 and 16."""
+    """FFNBlock._feed_forward: NV_EXPERT_GATE_UP_FOLD=1 replaces 2 expert gemvs + 1 ffn_act_q8 with 1 kernel (-2 launches)."""
     helper = TestHCFfnCombineNorm()
-    for warps in (8, 16):
-      for T in (1, 3):
-        with self.subTest(warps=warps, T=T):
-          def census(on:int) -> list[str]:
-            b = helper._hc_block(seed=31)
-            x = Tensor.empty(1, T, helper.DIM, dtype=dtypes.float32)
-            with _nv_gates_open(), Context(NV_EXPERT_GATE_UP_FOLD=on, NV_EXPERT_FOLD_WARPS=warps):
-              return _decode_census(b._feed_forward(x))
-          on, off = census(1), census(0)
-          self.assertEqual(on.count("linear_q4_k_nv_exp_gu"), 1, on)
-          self.assertEqual(off.count("linear_q4_k_nv_exp_gu"), 0, off)
-          self.assertEqual(off.count("linear_q4_k_nv_exp") - on.count("linear_q4_k_nv_exp"), 2, (off, on))
-          self.assertEqual(off.count("ffn_act_q8_nv") - on.count("ffn_act_q8_nv"), 1, (off, on))
-          self.assertEqual(len(off) - len(on), 2, (off, on))
+    for T in (1, 3):
+      with self.subTest(T=T):
+        def census(on:int) -> list[str]:
+          b = helper._hc_block(seed=31)
+          x = Tensor.empty(1, T, helper.DIM, dtype=dtypes.float32)
+          with _nv_gates_open(), Context(NV_EXPERT_GATE_UP_FOLD=on):
+            return _decode_census(b._feed_forward(x))
+        on, off = census(1), census(0)
+        self.assertEqual(on.count("linear_q4_k_nv_exp_gu"), 1, on)
+        self.assertEqual(off.count("linear_q4_k_nv_exp_gu"), 0, off)
+        self.assertEqual(off.count("linear_q4_k_nv_exp") - on.count("linear_q4_k_nv_exp"), 2, (off, on))
+        self.assertEqual(off.count("ffn_act_q8_nv") - on.count("ffn_act_q8_nv"), 1, (off, on))
+        self.assertEqual(len(off) - len(on), 2, (off, on))
 
   def test_both_levers_combined_launch_count(self):
     """Both Q4.22 levers on a 2-block precompiled HC chain drop 6 launches total (-2 from #5 + -4 from #1, 0 spurious copies)."""
@@ -310,31 +313,28 @@ class TestExpertGateUpFold(unittest.TestCase):
     self.assertEqual(len(off) - len(on), 6, (off, on))
 
   def test_renders_and_binds_globals(self):
-    """_expert_gate_up_act_kernel renders cleanly for sm_86 with all 7 globals bound at real Qwen4 dims (E=256, O=512, I=2048) for warps 8/16."""
+    """_expert_gate_up_act_kernel renders cleanly for sm_86 with all 7 globals bound at real Qwen4 dims (E=256, O=512, I=2048)."""
     from test.unit.test_llm_nv_scan import _render_cuda
     E, O, I, k = 256, 512, 2048, 8
     fmts = ((IQ4_XS, dtypes.uint32, E * O * (I // 256) * 34, 1), (Q5_K, dtypes.uint32, E * O * (I // 256) * 44, 0),
             (Q6_K, dtypes.uint16, E * O * (I // 256) * 105, 0))
-    for warps in (8, 16):
-      for T in (1, 3):
-        S = T * k
-        for fmt, dt, n, lut in fmts:
-          with self.subTest(warps=warps, T=T, fmt=fmt):
-            ps = [_ph((S, O // 32, 8), dtypes.uint32, 0), _ph((S, O // 32), dtypes.float32, 1), _ph((n,), dt, 2), _ph((n,), dt, 3),
-                  _ph((T, I // 32, 8), dtypes.uint32, 4), _ph((T, I // 32), dtypes.float32, 5), _ph((S,), dtypes.int32, 6)]
-            sink = nv_quant._expert_gate_up_act_kernel(*ps, out_features=O, in_features=I, ggml_type=fmt, act_div=k, experts=E,
-                                                       warps=warps, iq4_lut=lut)
-            self.assertEqual(_bound_globals(sink), tuple(range(7)))
-            src = _render_cuda(sink)
-            for frag in ("int lidx0 = threadIdx.x; /* 32 */", "__dp4a", "__shfl_xor_sync", "__syncthreads"): self.assertIn(frag, src)
-            self.assertEqual(src.count("__syncthreads"), 1)
-            self.assertEqual(src.count("for ("), 0)
-            if fmt == IQ4_XS: self.assertEqual(src.count("__dp4a"), 64 if warps == 16 else 128)
-            # every shared-memory partial store must be gated by lane == 0 (regression check for multi-D LOCAL dropping .valid)
-            lines = src.splitlines()
-            smem_stores = [lines[i - 1].strip() for i, l in enumerate(lines)
-                           if "buf0" in l and "=" in l and "__shared__" not in l and "val" not in l]
-            self.assertTrue(smem_stores and all(p.startswith("if (") for p in smem_stores), smem_stores)
+    for T in (1, 3):
+      S = T * k
+      for fmt, dt, n, lut in fmts:
+        with self.subTest(T=T, fmt=fmt):
+          ps = [_ph((S, O // 32, 8), dtypes.uint32, 0), _ph((S, O // 32), dtypes.float32, 1), _ph((n,), dt, 2), _ph((n,), dt, 3),
+                _ph((T, I // 32, 8), dtypes.uint32, 4), _ph((T, I // 32), dtypes.float32, 5), _ph((S,), dtypes.int32, 6)]
+          sink = nv_quant._expert_gate_up_act_kernel(*ps, out_features=O, in_features=I, ggml_type=fmt, act_div=k, experts=E, iq4_lut=lut)
+          self.assertEqual(_bound_globals(sink), tuple(range(7)))
+          src = _render_cuda(sink)
+          for frag in ("int lidx0 = threadIdx.x; /* 32 */", "__dp4a", "__shfl_xor_sync", "__syncthreads"): self.assertIn(frag, src)
+          self.assertEqual(src.count("__syncthreads"), 1)
+          self.assertEqual(src.count("for ("), 0)
+          # every shared-memory partial store must be gated by lane == 0 (regression check for multi-D LOCAL dropping .valid)
+          lines = src.splitlines()
+          smem_stores = [lines[i - 1].strip() for i, l in enumerate(lines)
+                         if "buf0" in l and "=" in l and "__shared__" not in l and "val" not in l]
+          self.assertTrue(smem_stores and all(p.startswith("if (") for p in smem_stores), smem_stores)
 
 if __name__ == "__main__":
   unittest.main()

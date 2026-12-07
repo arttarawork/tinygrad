@@ -54,11 +54,9 @@ NV_EXPERT_ORDER = ContextVar("NV_EXPERT_ORDER", 1)
 # Q4.8b: the routed-expert kernels (prefill _grp, decode _exp) decode IQ4_XS / IQ4_NL nibbles with _iq4_lut8 (llama.cpp's table prmt) instead
 # of _iq4_bytes: the same int8 words, so bit-identical outputs; 0 = _iq4_bytes. Read in nv_expert_linear / nv_expert_grouped_linear (uncached)
 NV_EXPERT_IQ4_LUT = ContextVar("NV_EXPERT_IQ4_LUT", 1)
-# Q4.22 #1 (Option B): fuse decode routed experts ffn_gate_exps + ffn_up_exps + ffn_act_q8 into ONE kernel outputting (q, scale) directly
-# for ffn_down_exps (0 = today's 3-kernel path). NV_EXPERT_FOLD_WARPS selects 8 (4 gate+up rows/warp sequentially) or 16 (warps 0-7 gate,
-# warps 8-15 up, barrier, warp 0 silu*up + q8 pack). Fallback if Option B loses at both warp counts on the card: set switch 0, pursue Option A.
+# Q4.22 #1 (Option B): fuse decode routed experts ffn_gate_exps + ffn_up_exps + ffn_act_q8 into ONE 8-warp kernel outputting (q, scale)
+# directly for ffn_down_exps (0 = today's 3-kernel path).
 NV_EXPERT_GATE_UP_FOLD = ContextVar("NV_EXPERT_GATE_UP_FOLD", 1)
-NV_EXPERT_FOLD_WARPS = ContextVar("NV_EXPERT_FOLD_WARPS", 8)
 def _iq4_lut_knob(ggml_type:int) -> int: return int(bool(NV_EXPERT_IQ4_LUT.value)) if ggml_type in (IQ4_XS, IQ4_NL) else 0
 
 def nv_quant_supported(device:str|tuple[str, ...]|None) -> bool:
@@ -911,45 +909,20 @@ _QUANT_NAMES = {Q4_K: "linear_q4_k_nv", Q5_K: "linear_q5_k_nv", IQ4_XS: "linear_
                 Q8_0: "linear_q8_0_nv", Q4_0: "linear_q4_0_nv", Q4_1: "linear_q4_1_nv", IQ4_NL: "linear_iq4_nl_nv",
                 Q3_K: "linear_q3_k_nv", IQ3_XXS: "linear_iq3_xxs_nv", IQ3_S: "linear_iq3_s_nv"}
 
-def _select_raw_loads(uop:UOp, raw_gate:UOp, raw_up:UOp, is_gate:UOp) -> UOp:
-  """Rewrite every load from `raw_gate` inside a group_dot expression into a predicated select between `raw_gate` (when `is_gate`) and
-  `raw_up` (otherwise) so warps 0..7 and 8..15 execute ONE shared unpack+dp4a+warp_reduce pipeline with half the code size and zero
-  redundant DRAM reads or non-uniform loops."""
-  is_up = is_gate.logical_not()
-  nodes = uop.toposort()
-  loaded = {u.src[0] for u in nodes if u.op is Ops.LOAD and u.src[0].op is Ops.INDEX}
-  subs: dict[UOp, UOp] = {}
-  for u in nodes:
-    if u.op is Ops.LOAD and u.src[0].op is Ops.INDEX and u.src[0].src[0] is raw_gate:
-      idx = u.src[0].src[1]
-      subs[u] = is_gate.where(raw_gate[idx.valid(is_gate)].load(), raw_up[idx.valid(is_up)].load())
-    elif u.op is Ops.INDEX and u.src[0] is raw_gate and u not in loaded:
-      idx = u.src[1]
-      subs[u] = is_gate.where(raw_gate[idx.valid(is_gate)].load(), raw_up[idx.valid(is_up)].load())
-    elif u.op is Ops.LOAD and u.src[0].op is Ops.SHRINK and u.src[0].src[0].base is raw_gate:
-      _, idx, lanes_u = u.src[0].src
-      lg = UOp(Ops.SHRINK, src=(raw_gate.flatten(), idx.valid(is_gate), lanes_u)).load(dtype=u.dtype)
-      lu = UOp(Ops.SHRINK, src=(raw_up.flatten(), idx.valid(is_up), lanes_u)).load(dtype=u.dtype)
-      subs[u] = is_gate.where(lg, lu)
-  return uop.substitute(subs)
-
 @functools.cache
 def _expert_gate_up_act_kernel(q:UOp, scale:UOp, raw_gate:UOp, raw_up:UOp, xq:UOp, xd:UOp, sel:UOp, *, out_features:int, in_features:int,
-                               ggml_type:int, act_div:int, experts:int, warps:int=8, iq4_lut:int=0) -> UOp:
+                               ggml_type:int, act_div:int, experts:int, iq4_lut:int=0) -> UOp:
   """Q4.22 #1 (Option B): fused decode routed experts ffn_gate_exps + ffn_up_exps + ffn_act_q8 -> (q, scale) for ffn_down_exps.
-  Grid: S * (out_features // 32) blocks (one 32-element q8 group of one (token, k) slot per block).
-  - warps=8: each warp computes 4 gate rows + 4 up rows per chunk (loading xq/xd once per chunk for all 8 rows), staging per-chunk
-    partials into shared s_part[2, 32, C], barrier, warp 0 sums chunks in index order + silu*up + _q8_pack.
-  - warps=16: warps 0-7 compute 4 gate rows each into s_part[0, :, c] and warps 8-15 compute 4 up rows each into s_part[1, :, c] via
-    predicated buffer loads on ONE shared unpack+dp4a+warp_reduce pipeline, barrier, warp 0 sums chunks in index order + silu*up + _q8_pack.
-  Staging per-chunk partials through shared memory keeps each chunk's warp_reduce rounded before the left-to-right chunk sum (avoiding
-  C-renderer paren stripping across (a+b)+(c+d)), matching nv_expert_linear + ffn_act_q8 bit-for-bit on the emulator at any C."""
-  assert out_features % Q8_GROUP_SIZE == 0 and warps in (8, 16), f"{out_features=} {warps=}"
+  Grid: S * (out_features // 32) blocks of 8 warps (one 32-element q8 group of one (token, k) slot per block). Each warp computes 4 gate
+  rows + 4 up rows per chunk (loading xq/xd once per chunk for all 8 rows), staging per-chunk partials into a flat 1D shared buffer
+  s_part[2 * 32 * C] (flat 1D so lane == 0 store gating is preserved through codegen), barrier, then warp 0 sums chunks in exact index
+  order, applies silu(g)*u, and packs (q, scale) via _q8_pack."""
+  assert out_features % Q8_GROUP_SIZE == 0, f"{out_features=}"
   S = cast(int, q.shape[0])
   out_groups, group_count = out_features // Q8_GROUP_SIZE, in_features // Q8_GROUP_SIZE
   chunks = (group_count + 31) // 32
   block = UOp.range(S * out_groups, 0, AxisType.GLOBAL)
-  warp, lane = UOp.range(warps, 1, AxisType.LOCAL), UOp.range(32, -1, AxisType.WARP)
+  warp, lane = UOp.range(8, 1, AxisType.LOCAL), UOp.range(32, -1, AxisType.WARP)
   slot, grp = block // out_groups, block % out_groups
   tok = slot // act_div
   exp = sel[slot].cast(dtypes.weakint).maximum(0).minimum(experts - 1)
@@ -962,34 +935,20 @@ def _expert_gate_up_act_kernel(q:UOp, scale:UOp, raw_gate:UOp, raw_up:UOp, xq:UO
 
   # 1D local buffer (not reshaped): a multi-D RESHAPE on AddrSpace.LOCAL drops .valid(lane.eq(0)) when flattening indices
   s_part = UOp.placeholder((2 * 32 * chunks,), dtypes.float32, slot=50, addrspace=AddrSpace.LOCAL)
+  g_dot = _make_group_dot(raw_gate, None, ggml_type, in_features, iq4_lut)
+  u_dot = _make_group_dot(raw_up, None, ggml_type, in_features, iq4_lut)
   p_stores = []
-  if warps == 8:
-    g_dot = _make_group_dot(raw_gate, None, ggml_type, in_features, iq4_lut)
-    u_dot = _make_group_dot(raw_up, None, ggml_type, in_features, iq4_lut)
-    for c in range(chunks):
-      group = lane + c * 32
-      safe_group = group if group_count % 32 == 0 else group.minimum(group_count - 1)
-      xwords, xs = _nv_load(xq[tok, safe_group, 0], 8), xd[tok, safe_group]
-      for i in range(4):
-        e = warp * 4 + i
-        row = row_base + e
-        p_stores.append(s_part[(e * chunks + c).valid(lane.eq(0))].store(
-          warp_reduce(_dot_val(g_dot, row, group, safe_group, xwords, xs), full_wave=True)))
-        p_stores.append(s_part[(32 * chunks + e * chunks + c).valid(lane.eq(0))].store(
-          warp_reduce(_dot_val(u_dot, row, group, safe_group, xwords, xs), full_wave=True)))
-  else:
-    # warps == 16: warps 0..7 gate (half=0), warps 8..15 up (half=1) through one predicated pipeline
-    half, w3 = warp // 8, warp % 8
-    is_gate = half.eq(0)
-    dot_fn = _make_group_dot(raw_gate, None, ggml_type, in_features, iq4_lut)
-    for c in range(chunks):
-      group = lane + c * 32
-      safe_group = group if group_count % 32 == 0 else group.minimum(group_count - 1)
-      xwords, xs = _nv_load(xq[tok, safe_group, 0], 8), xd[tok, safe_group]
-      for i in range(4):
-        e = w3 * 4 + i
-        d = _select_raw_loads(_dot_val(dot_fn, row_base + e, group, safe_group, xwords, xs), raw_gate, raw_up, is_gate)
-        p_stores.append(s_part[(half * 32 * chunks + e * chunks + c).valid(lane.eq(0))].store(warp_reduce(d, full_wave=True)))
+  for c in range(chunks):
+    group = lane + c * 32
+    safe_group = group if group_count % 32 == 0 else group.minimum(group_count - 1)
+    xwords, xs = _nv_load(xq[tok, safe_group, 0], 8), xd[tok, safe_group]
+    for i in range(4):
+      e = warp * 4 + i
+      row = row_base + e
+      p_stores.append(s_part[(e * chunks + c).valid(lane.eq(0))].store(
+        warp_reduce(_dot_val(g_dot, row, group, safe_group, xwords, xs), full_wave=True)))
+      p_stores.append(s_part[(32 * chunks + e * chunks + c).valid(lane.eq(0))].store(
+        warp_reduce(_dot_val(u_dot, row, group, safe_group, xwords, xs), full_wave=True)))
 
   sync = UOp.group(*p_stores).barrier()
   sp = s_part.after(sync)
@@ -1011,8 +970,6 @@ def nv_expert_gate_up_act(gate_probe:Linear, up_probe:Linear, experts:int, sel:T
   assert gate_probe.out_features == up_probe.out_features and gate_probe.in_features == up_probe.in_features
   O, I, fmt = gate_probe.out_features, gate_probe.in_features, gate_probe.ggml_type
   assert O % Q8_GROUP_SIZE == 0, f"out_features={O} must be a multiple of {Q8_GROUP_SIZE}"
-  warps = NV_EXPERT_FOLD_WARPS.value
-  assert warps in (8, 16), f"NV_EXPERT_FOLD_WARPS={warps} must be 8 or 16"
   w_gate = cast(Tensor, gate_probe.packed_u16) if fmt in (Q4_0, IQ4_NL, Q6_K) else gate_probe.weight
   w_up = cast(Tensor, up_probe.packed_u16) if fmt in (Q4_0, IQ4_NL, Q6_K) else up_probe.weight
   S = cast(int, sel.shape[0])
@@ -1022,7 +979,7 @@ def nv_expert_gate_up_act(gate_probe:Linear, up_probe:Linear, experts:int, sel:T
   srcs = (q, scale, w_gate.uop.buf_uop, w_up.uop.buf_uop, xq.uop, xd.uop, sel.uop)
   params = tuple(UOp.placeholder_like(src, slot=i) for i, src in enumerate(srcs))
   kernel = _expert_gate_up_act_kernel(*params, out_features=O, in_features=I, ggml_type=fmt, act_div=act_div, experts=experts,
-                                      warps=warps, iq4_lut=_iq4_lut_knob(fmt)).call(*srcs)
+                                      iq4_lut=_iq4_lut_knob(fmt)).call(*srcs)
   return Tensor(q.after(kernel)), Tensor(scale.after(kernel))
 
 def nv_expert_linear(probe:Linear, experts:int, sel:Tensor, xq:Tensor, xd:Tensor, act_div:int) -> Tensor:
