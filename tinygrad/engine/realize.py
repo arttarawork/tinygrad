@@ -265,7 +265,9 @@ def _get_call_to_compile(c:UOp) -> tuple[UOp, Renderer]|None:
 
 def lower_and_compile(linear:UOp) -> UOp:
   # collect the kernels to lower and compile, deduped by their compile cache key
-  if not len(ar:={c: a for c in linear.toposort() if c.op is Ops.CALL and (a:=_get_call_to_compile(c)) is not None}): return linear
+  # Q4.28 #1: do not descend into SINK/PROGRAM subgraphs (Ops.CALL never lives inside a kernel AST or compiled PROGRAM)
+  if not len(ar:={c: a for c in linear.toposort(gate=lambda x: x.op not in (Ops.SINK, Ops.PROGRAM))
+                  if c.op is Ops.CALL and (a:=_get_call_to_compile(c)) is not None}): return linear
 
   # lower and compile what's not cached, in parallel if there's a worker pool
   keys = {c: to_program_key(*a) for c, a in ar.items()}
@@ -287,8 +289,19 @@ def lower_and_compile(linear:UOp) -> UOp:
       raise
 
   # swap the compiled PROGRAMs into the calls
-  return linear.substitute({c: c.replace(src=(c.src[0].substitute({a[0]: to_program_cache[keys[c]]}), *c.src[1:])) for c, a in ar.items()},
-                           name="precompile kernels")
+  # Q4.28 #1: direct structural swap instead of linear.substitute(..., c.src[0].substitute(...)), which runs bottom_up=True
+  # graph_rewrite and re-walks every UOp inside every compiled Ops.PROGRAM subgraph twice (~18 s on a warm Qwen4 start).
+  repl = {c: c.replace(src=((prg if c.src[0] is a[0] else c.src[0].replace(src=(prg, *c.src[0].src[1:]))), *c.src[1:]))
+          for c, a in ar.items() for prg in (to_program_cache[keys[c]],)}
+  memo: dict[UOp, UOp] = {}
+  def _swap(u:UOp) -> UOp:
+    if (r := repl.get(u)) is not None: return r
+    if (r := memo.get(u)) is not None: return r
+    if u.op in (Ops.SINK, Ops.PROGRAM, Ops.BUFFER, Ops.PARAM, Ops.CONST) or not u.src: return u
+    new_src = tuple(_swap(s) for s in u.src)
+    memo[u] = res = u if new_src == u.src else u.replace(src=new_src)
+    return res
+  return _swap(linear)
 
 pm_optimize_local_size = PatternMatcher([
   (UPat(Ops.CALL, src=(UPat(Ops.PROGRAM, name="prg"),), name="call", allow_any_len=True), optimize_local_size),
