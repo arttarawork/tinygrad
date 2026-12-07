@@ -2954,8 +2954,37 @@ class Transformer:
     x_ret = x.contiguous().reshape(*cast(tuple[int, int, int], x_shape)) if x.ndim == 1 else x.contiguous()
     if x.ndim == 1: x = x.reshape(*cast(tuple[int, int, int], x_shape))
     if spec:
+      # T4.64: speculative_generate's verify/prefill-tail path needs (a) the model's per-position output (to
+      # check a chained MTP draft against what the main model actually says there) and (b) the pre-output_norm
+      # hidden state (to seed the next draft chain -- the same `x` the default path below slices before
+      # norm+head). Applying output_norm+output to every position instead of just the last is strictly more
+      # work, never less, and this whole branch is behind a flag every EXISTING caller leaves False -- so the
+      # default path below stays byte-for-byte what it was.
+      # T4.65: this used to return the per-position ARGMAX id (greedy-only). It now returns the raw per-position
+      # LOGITS instead -- speculative_generate derives the greedy id from them (argmax, moved to the caller,
+      # same value either way) and, for its sampled-acceptance path (temperature>0), the full softmax
+      # distributions Leviathan et al.'s accept/resample test needs (see spec_accept below, SPEC_NOTES.md §6).
+      # forward() itself still never samples here: it always traces greedy (enforced by the assert below), since
+      # sampled acceptance is pure host-side numpy math over these logits -- no RNG kernel to capture either way.
       assert temperature is None, "spec=True always traces greedy -- speculative_generate's sampled path (T4.65) " \
         "computes acceptance host-side from these logits, it never needs forward() itself to sample"
+      # no .contiguous() on the logits (unlike x below): self.output(...) is a fresh matmul over the whole
+      # (unsliced) x, real computed output that owns its buffer, not a view into a larger scratch buffer --
+      # same reasoning SPEC_NOTES.md §3 already gives for why the old argmax result never needed this either.
+      # .contiguous(): x is a zero-copy VIEW into its own buffer (an offset/width depending on the bound
+      # `toks` variable) -- fine for the default path below, which consumes it inline in the SAME jit call
+      # that produced it, but this hidden state is carried OUT of this call (into speculative_generate's next-
+      # iteration draft, or its ACCEPT step's position-m slice) and read back only after further replays of
+      # this same jit graph have reused x's buffer for a new chunk. Without materializing it into its own
+      # buffer here (same as the logits already are, being real computed output rather than a view), that
+      # later read sees whatever the intervening replays overwrote instead of this call's own hidden state --
+      # confirmed by a byte-level cache_kv diff between with/without .contiguous() on this line (SPEC_NOTES.md).
+      # T4.66b: returns the FULL per-position hidden (B,T,D), not just x[:, -1:] (B,1,D) -- speculative_generate's
+      # full-accept ACCEPT step needs the hidden state at whichever position m turns out to be the accept length
+      # (m==k_eff there, so this is just the last position, but the slice-by-m expression is shared with T4.66b's
+      # since-reverted partial-accept path -- see SPEC_NOTES.md/SPEC_FIXES_NOTES.md); T4.132's accept replay gathers
+      # row m on device. Callers that only ever wanted the last position (the prefill tail) slice `[:, -1:]` themselves.
+      # T4.132: the head's norm fused with its q8 quantize at a concrete small width (nv_fused_norm gates; symbolic T = plain norm)
       return self.output(self._head_norm(x, pre=pre_hc)), x_ret  # (B,T,vocab), (B,T,D)
     # only run the output projection on the last token
     out = self.output(self._head_norm(x[:, -1:], pre=pre_hc))  # T4.125b
