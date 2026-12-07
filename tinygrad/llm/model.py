@@ -1,5 +1,5 @@
 from __future__ import annotations
-import array, enum, functools, itertools, math, pathlib, re, struct, sys, time
+import array, enum, functools, itertools, math, pathlib, re, struct, sys, threading, time
 from dataclasses import dataclass, field, replace
 from typing import Callable, Sequence, cast, TYPE_CHECKING
 if TYPE_CHECKING: import numpy as np  # T4.65 CI fix: tinygrad's core stays numpy-free at import time -- the minimal
@@ -2180,8 +2180,12 @@ class PLETable:
     raw = np.memmap(path, dtype=np.uint8, mode="r", offset=offset, shape=(rows * (width // 32) * 18,))
     # Q4.12: a row read is a random page of the 10.7 GiB map, ~100 us from disk on first touch (16 per token: a cold server prefilled at
     # half speed and lost 2.5-4.5 ms per decode iteration with the card idle). One sequential pass makes every page resident up front.
+    # Q4.26: on a thread. The pass takes ~14 s of a 163 s warm start and numpy releases the GIL inside the reduction, so it runs beside the
+    # model build and the jit warm-up. Not a daemon: interpreter exit waits for it, so the map is never unmapped under a running read.
     if PLE_PRETOUCH.value:
-      for i in range(0, raw.size, 1 << 26): raw[i:i + (1 << 26)].max()
+      def touch() -> None:
+        for i in range(0, raw.size, 1 << 26): raw[i:i + (1 << 26)].max()
+      threading.Thread(target=touch, name="ple-pretouch").start()
     return PLETable(raw, width)
   def rows(self, ids:list[int]) -> np.ndarray:
     """(len(ids), width) float32: IQ4_NL block = fp16 d + 16 bytes, value j = d*kvalues[lo nibble j], value 16+j = d*kvalues[hi nibble j]"""
