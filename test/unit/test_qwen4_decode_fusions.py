@@ -180,7 +180,8 @@ class TestGDNQkvGateFold(unittest.TestCase):
     v_sp = nv_kern.kernel_var(UOp.variable("start_pos", 0, 1023))
     for T, q8 in ((1, False), (3, True)):
       with self.subTest(T=T, q8=q8):
-        conv_ps = [_ph((T, C_qkv), f32, 0), _ph((1, 3, C_qkv), f16, 1), _ph((T, C_all, P), f32, 2), _ph((C_qkv, 4), f32, 3), _ph((1,), dtypes.int32, 4)]
+        conv_ps = [_ph((T, C_qkv), f32, 0), _ph((1, 3, C_qkv), f16, 1), _ph((T, C_all, P), f32, 2),
+                   _ph((C_qkv, 4), f32, 3), _ph((1,), dtypes.int32, 4)]
         conv_sink = nv_kern._gdn_conv_decode_kernel(*conv_ps, start_pos=v_sp, lanes=32, tokens=T)
         self.assertEqual(_bound_globals(conv_sink), (0, 1, 2, 3))
         self.assertIn("gdn_conv_decode_nv", conv_sink.arg.name)
