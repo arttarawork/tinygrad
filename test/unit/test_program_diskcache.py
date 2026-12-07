@@ -152,7 +152,7 @@ class TestProgramDiskcache(unittest.TestCase):
       cg.to_program(ast, ren)
       cg.to_program_cache.clear()
       try:
-        cg._source_salt = lambda: ("another tree", orig()[1])
+        cg._source_salt = lambda: ("another tree", orig()[1], orig()[2])
         cg.to_program(ast, ren)
       finally: cg._source_salt = orig
     self.assertEqual(self.calls, 2)
@@ -231,6 +231,49 @@ class TestProgramDiskcache(unittest.TestCase):
     self.assertEqual(self.calls, 2)
     self.assertEqual(cg.program_diskcache_stats["errors"], 1)
     self.assertEqual(p1.key, p2.key)
+
+  def test_llm_excluded_from_salt(self):
+    # Q4.31: tinygrad/llm/ is excluded from _source_salt() (src_hash and env/ContextVar salt): serve-only knobs hit the cache,
+    # while a one-constant edit to a kernel body (or KernelInfo field) changes ast.key and misses.
+    from unittest.mock import patch
+    from tinygrad.dtype import dtypes
+    from tinygrad.uop.ops import AxisType
+    _, core_names, llm_only = cg._source_salt()
+    for knob in ("VISION_MIN_PIXELS", "SPEC_K_COST", "PLE_MLOCK"):
+      self.assertNotIn(knob, core_names)
+      self.assertIn(knob, llm_only)
+    for knob in ("BEAM_UPCAST_MAX", "SPLIT_REDUCEOP"):
+      self.assertIn(knob, core_names)
+      self.assertNotIn(knob, llm_only)
+    def build_sink(cval:float, min_blocks:int=0) -> UOp:
+      out, x = UOp.placeholder((16,), dtypes.float32, slot=0), UOp.placeholder((16,), dtypes.float32, slot=1)
+      i = UOp.range(16, 0, AxisType.GLOBAL)
+      return out[i].store(x[i].load() + UOp.const(cval, dtypes.float32)).end(i).sink(
+        arg=KernelInfo(name="q431_test_k", opts_to_apply=(), min_blocks=min_blocks))
+    ren = Device["CPU"].renderer
+    s1, s2, s3 = build_sink(1.0), build_sink(2.0), build_sink(1.0, min_blocks=2)
+    self.calls = 0
+    with Context(PROGRAM_DISKCACHE=1):
+      with patch.dict(os.environ, {"VISION_MIN_PIXELS": "1003520", "SPEC_K_COST": "1"}):
+        p1 = cg.to_program(s1, ren)
+      cg.to_program_cache.clear()
+      # serve-only env var change + llm-only ContextVar override both hit
+      import tinygrad.llm.model as llm_model
+      v_old = llm_model.PLE_MLOCK.value
+      with patch.dict(os.environ, {"VISION_MIN_PIXELS": "2007040", "SPEC_K_COST": "2"}), Context(PLE_MLOCK=1 - v_old):
+        p2 = cg.to_program(s1, ren)
+      self.assertEqual((self.calls, cg.program_diskcache_stats["hits"]), (1, 1))
+      self.assert_same_program(p1, p2)
+      cg.to_program_cache.clear()
+      # one-constant edit to kernel body misses
+      p3 = cg.to_program(s2, ren)
+      self.assertEqual(self.calls, 2)
+      self.assertNotEqual(p1.key, p3.key)
+      cg.to_program_cache.clear()
+      # KernelInfo field edit (min_blocks) also misses
+      p4 = cg.to_program(s3, ren)
+      self.assertEqual(self.calls, 3)
+      self.assertNotEqual(p1.key, p4.key)
 
 if __name__ == "__main__":
   unittest.main()

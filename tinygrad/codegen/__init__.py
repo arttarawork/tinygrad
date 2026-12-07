@@ -498,11 +498,13 @@ def to_program_key(ast:UOp, renderer:Renderer) -> tuple:
 
 # *** Q4.20: warm-restart disk cache for lowered programs (PROGRAM_DISKCACHE=1) ***
 # Key = sha256 over: the RAM key made process-independent (ast.key, renderer class by qualified name, repr(target), the config values),
-# the compiler class + cachekey, the python version, and the salt: a sha256 of every tinygrad/*.py file, every environment variable whose
-# name appears as a string literal in tinygrad's source (every ContextVar's starting value, and getenv knobs such as BEAM_CACHE_ONLY_DEVS),
-# and every registered ContextVar whose value at lookup time differs from that starting value (Context overrides). Not the plain set of
-# registered ContextVars: modules imported during the first lowering (codegen/opt/search.py) register more, so the key would depend on
-# whether this process had lowered anything yet.
+# the compiler class + cachekey, the python version, and the salt: a sha256 of every non-llm tinygrad/*.py file, every environment variable
+# whose name appears as a string literal in core tinygrad (every ContextVar's starting value, and getenv knobs such as BEAM_CACHE_ONLY_DEVS),
+# and every registered non-llm-only ContextVar whose value at lookup time differs from that starting value (Context overrides). Not the plain
+# set of registered ContextVars: modules imported during the first lowering (codegen/opt/search.py) register more, so the key would depend on
+# whether this process had lowered anything yet. Q4.31: tinygrad/llm/ is excluded from the source hash and salt -- do_to_program never imports
+# tinygrad.llm and every llm custom kernel passes its whole body, Ops.CUSTOM strings, KernelInfo (name/opts/estimates/min_blocks) and tag via
+# ast/ast.tag, which are already in the key; serve-only knobs (VISION_MIN_PIXELS, SPEC_K_COST, ...) and unrelated llm edits keep cache hits.
 # BEAM and the compile cache: lowering reads the disk cache (beam_search winners, compile_cached binaries). Every read and write a
 # lowering makes is recorded with a digest of the value (helpers.diskcache_deps); a stored program is served only while every one of
 # those entries still holds the same bytes, so a new, changed or purged BEAM winner (or compile entry) relowers.
@@ -512,22 +514,30 @@ _SALT_EXCLUDE = {"PROGRAM_DISKCACHE", "ALLOW_DEVICE_USAGE", "TRACK_MATCH_STATS",
 program_diskcache_stats: dict[str, int] = {"hits": 0, "misses": 0, "stale": 0, "stores": 0, "errors": 0}
 
 @functools.cache
-def _source_salt() -> tuple[str, frozenset[str]]:
+def _source_salt() -> tuple[str, frozenset[str], frozenset[str]]:
   h, root = hashlib.sha256(), pathlib.Path(__file__).parent.parent
-  names: set[str] = set()
+  core_names: set[str] = set()
+  llm_names: set[str] = set()
   for p in sorted(root.rglob("*.py")):
-    h.update(p.relative_to(root).as_posix().encode() + b"\0" + (b:=p.read_bytes()) + b"\0")
-    names.update(m.decode() for m in re.findall(rb"[\"']([A-Z][A-Z0-9_]+)[\"']", b))
-  return h.hexdigest(), frozenset(names)
+    rel = p.relative_to(root)
+    b = p.read_bytes()
+    found = (m.decode() for m in re.findall(rb"[\"']([A-Z][A-Z0-9_]+)[\"']", b))
+    if rel.parts and rel.parts[0] == "llm":
+      llm_names.update(found)
+      continue
+    h.update(rel.as_posix().encode() + b"\0" + b + b"\0")
+    core_names.update(found)
+  return h.hexdigest(), frozenset(core_names), frozenset(llm_names - core_names)
 
 def _program_disk_key(ast:UOp, renderer:Renderer) -> dict:
-  src_hash, names = _source_salt()
+  src_hash, names, llm_only = _source_salt()
   ren, comp = type(renderer), type(getattr(renderer, "compiler", None))
   # ast.tag is not part of UOp.key, and do_to_program skips the optimizer for a tagged sink
   parts = (ast.key.hex(), ast.tag is None, f"{ren.__module__}.{ren.__qualname__}", repr(renderer.target), f"{comp.__module__}.{comp.__qualname__}",
            getattr(getattr(renderer, "compiler", None), "cachekey", None), sys.version, src_hash,
            sorted((k, v) for k, v in os.environ.items() if k in names and k not in _SALT_EXCLUDE),
-           sorted((k, repr(v.value)) for k, v in ContextVar._cache.items() if k not in _SALT_EXCLUDE and v.value != v.initial))
+           sorted((k, repr(v.value)) for k, v in ContextVar._cache.items()
+                  if k not in _SALT_EXCLUDE and k not in llm_only and v.value != v.initial))
   return {"key": hashlib.sha256(repr(parts).encode()).hexdigest()}
 
 def _dep_holds(table:str, key:tuple, digest:bytes|None) -> bool:
