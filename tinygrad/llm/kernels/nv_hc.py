@@ -10,9 +10,9 @@ from tinygrad import Tensor, UOp
 from tinygrad.dtype import AddrSpace, dtypes
 from tinygrad.helpers import ContextVar
 from tinygrad.uop.ops import AxisType, KernelInfo, Ops
-from tinygrad.llm.kernels.amd import Q8_GROUP_SIZE, Linear, IQ_GRID_SIZES, Q4_0, IQ4_NL, Q6_K
+from tinygrad.llm.kernels.amd import Q8_GROUP_SIZE, Linear, IQ_GRID_SIZES
 from tinygrad.llm.kernels.nv import warp_reduce
-from tinygrad.llm.kernels.nv_quant import Q8_WORD_LANES, NV_QUANT_TYPES, _q8_pack, _fifo_put, _make_group_dot
+from tinygrad.llm.kernels.nv_quant import Q8_WORD_LANES, NV_QUANT_TYPES, _q8_pack, _fifo_put, _make_group_dot, _decode_weight
 
 NV_HC_MIX = ContextVar("NV_HC_MIX", 1)  # 0 = the generic HCMixer graph
 NV_HC_FP16 = ContextVar("NV_HC_FP16", 1)  # Q4.6a: hc_ffn's kernel also writes the router's fp16 input; 0 = a generic cast kernel
@@ -199,7 +199,7 @@ def hc_up_mix(down_partials:Tensor, up:Linear, res:Tensor, inv:Tensor, weight:Te
   tokens, rows, C = cast(tuple[int, int, int], down_partials.shape)
   n_inject, d = rows - UP_MIX_RANK, res.device
   dim = cast(int, res.shape[1]) // hc
-  w = cast(Tensor, up.packed_u16) if up.ggml_type in (Q4_0, IQ4_NL, Q6_K) else up.weight  # nv_q8_linear's views
+  w = _decode_weight(up)  # nv_q8_linear's views
   outs = [Tensor.empty(tokens, dim, dtype=dtypes.float32, device=d), Tensor.empty(tokens, dim // 32, 8, dtype=dtypes.uint32, device=d),
           Tensor.empty(tokens, dim // 32, dtype=dtypes.float32, device=d)]
   fp16 = want_fp16 or keep_fp16

@@ -57,7 +57,14 @@ NV_EXPERT_IQ4_LUT = ContextVar("NV_EXPERT_IQ4_LUT", 1)
 # Q4.22 #1 (Option B): fuse decode routed experts ffn_gate_exps + ffn_up_exps + ffn_act_q8 into ONE 8-warp kernel outputting (q, scale)
 # directly for ffn_down_exps (0 = today's 3-kernel path).
 NV_EXPERT_GATE_UP_FOLD = ContextVar("NV_EXPERT_GATE_UP_FOLD", 1)
+# Q4.24 #1: read Q8_0 decode weights through set_quantized's uint16 view (17 u16s per 34-byte block instead of 34 byte loads;
+# bit-identical int8 words, half the load instructions and 3x fewer bit-packing ops). 0 = today's uint8 byte view.
+NV_Q8_0_U16 = ContextVar("NV_Q8_0_U16", 1)
 def _iq4_lut_knob(ggml_type:int) -> int: return int(bool(NV_EXPERT_IQ4_LUT.value)) if ggml_type in (IQ4_XS, IQ4_NL) else 0
+def _decode_weight(layer:Linear) -> Tensor:
+  if layer.ggml_type in (Q4_0, IQ4_NL, Q6_K) or (layer.ggml_type == Q8_0 and NV_Q8_0_U16.value and layer.packed_u16 is not None):
+    return cast(Tensor, layer.packed_u16)
+  return layer.weight
 
 def nv_quant_supported(device:str|tuple[str, ...]|None) -> bool:
   if isinstance(device, tuple): device = device[0]
@@ -729,6 +736,15 @@ def _make_group_dot(raw:UOp, grid:UOp|None, ggml_type:int, in_features:int, iq4_
         word = sum((((words[word_idx % 4] >> (i*8 + shift)) & 0x0f).cast(dtypes.uint32) << (i*8) for i in range(4)), UOp.const(0, dtypes.uint32))
         dot, qsum = _nv_dp4a(word, xwords[word_idx], dot), _nv_dp4a(UOp.const(0x01010101, dtypes.uint32), xwords[word_idx], qsum)
       return (dot.float() - 8*qsum.float()) * d * xs
+    if ggml_type == Q8_0 and raw.dtype == dtypes.uint16:
+      # Q4.24 #1: 32-weight blocks, 34 bytes = 17 uint16s (d f16 + 16 uint16s of signed int8 qs); _word32_u16
+      # reconstructs the exact same little-endian 32-bit word as 4 byte loads, halving global load instructions.
+      base16 = (output * group_count + group) * 17
+      d = _half(raw[base16])
+      dot = UOp.const(0, dtypes.int32)
+      for word_idx in range(8):
+        dot = _nv_dp4a(_word32_u16(base16 + 1 + word_idx*2), xwords[word_idx], dot)
+      return dot.float() * d * xs
     if ggml_type in (Q8_0, Q4_1):
       # 32-weight blocks, byte view (34/20-byte blocks; Q4_1's 20 bytes ARE 4-byte aligned but kept on the byte
       # view for kernel-structure parity with Q4_0 -- T4.98i). Only Q4_0/IQ4_NL/Q6_K moved to the u16 view (T4.125a)
@@ -970,8 +986,7 @@ def nv_expert_gate_up_act(gate_probe:Linear, up_probe:Linear, experts:int, sel:T
   assert gate_probe.out_features == up_probe.out_features and gate_probe.in_features == up_probe.in_features
   O, I, fmt = gate_probe.out_features, gate_probe.in_features, gate_probe.ggml_type
   assert O % Q8_GROUP_SIZE == 0, f"out_features={O} must be a multiple of {Q8_GROUP_SIZE}"
-  w_gate = cast(Tensor, gate_probe.packed_u16) if fmt in (Q4_0, IQ4_NL, Q6_K) else gate_probe.weight
-  w_up = cast(Tensor, up_probe.packed_u16) if fmt in (Q4_0, IQ4_NL, Q6_K) else up_probe.weight
+  w_gate, w_up = _decode_weight(gate_probe), _decode_weight(up_probe)
   S = cast(int, sel.shape[0])
   q = Tensor.empty(S, O // Q8_GROUP_SIZE, 8, dtype=dtypes.uint32, device=xq.device).uop
   scale = Tensor.empty(S, O // Q8_GROUP_SIZE, dtype=dtypes.float32, device=xq.device).uop
@@ -987,7 +1002,7 @@ def nv_expert_linear(probe:Linear, experts:int, sel:Tensor, xq:Tensor, xd:Tensor
   out_features/in_features are per expert) times q8 activation row s // act_div. Returns the split-K partials (S, out, C) fp32 (C = in/1024
   chunks, as nv_q8_linear's); sum(-1) is the (S, out) result, or hand them to ffn_act_q8 / a consumer that sums in-kernel."""
   assert probe.ggml_type in NV_QUANT_TYPES and probe.ggml_type not in IQ_GRID_SIZES, probe.ggml_type
-  weight = cast(Tensor, probe.packed_u16) if probe.ggml_type in (Q4_0, IQ4_NL, Q6_K) else probe.weight
+  weight = _decode_weight(probe)
   S, O, I = cast(int, sel.shape[0]), probe.out_features, probe.in_features
   out = Tensor.empty(S, O, (I+1023)//1024, dtype=dtypes.float32, device=xq.device).uop
   # Q4.6a: an int32 kernel output (moe_route_nv's sel) is read as it is -- .contiguous() copies a reshaped AFTER (one E_2_4 per block)
@@ -1057,7 +1072,7 @@ def nv_expert_grouped_linear(probe:Linear, experts:int, order:Tensor, start:Tens
   """Q4.5a: nv_expert_linear for a prefill chunk -- the same (S, out, C) split-K partials for every pair slot in `order` (expert_order), from
   an expert-grouped kernel that reads each routed expert's weights once per chunk. Slots in no expert's run are left unwritten."""
   assert probe.ggml_type in NV_QUANT_TYPES and probe.ggml_type not in IQ_GRID_SIZES, probe.ggml_type
-  weight = cast(Tensor, probe.packed_u16) if probe.ggml_type in (Q4_0, IQ4_NL, Q6_K) else probe.weight
+  weight = _decode_weight(probe)
   S, O, I = cast(int, order.shape[0]), probe.out_features, probe.in_features
   out = Tensor.empty(S, O, (I+1023)//1024, dtype=dtypes.float32, device=xq.device).uop
   srcs = (out, weight.uop.buf_uop, xq.uop, xd.uop, order.uop, start.uop)
@@ -1076,9 +1091,8 @@ def nv_q8_linear(layer:Linear, x:Tensor) -> Tensor|None:
   if not isinstance(numel, int): return None  # symbolic token count: no padded-chunk path ported yet (T4.98f)
   tokens = numel // layer.in_features
   if tokens > 4: return None  # decode-only for now
-  # T4.125a: Q4_0/IQ4_NL/Q6_K read their packed weight through set_quantized's uint16 view (half the load
-  # instructions _quant_decode_kernel's group_dot issued through the byte view) -- every other format unchanged
-  weight = cast(Tensor, layer.packed_u16) if layer.ggml_type in (Q4_0, IQ4_NL, Q6_K) else layer.weight
+  # T4.125a / Q4.24 #1: Q4_0/IQ4_NL/Q6_K (and Q8_0 under NV_Q8_0_U16=1) read their packed weight through set_quantized's uint16 view
+  weight = _decode_weight(layer)
   raw, out_features, in_features = weight.uop.buf_uop, layer.out_features, layer.in_features
   def run(fxn:Callable[..., UOp], out:UOp, *srcs:UOp) -> Tensor:
     all_srcs = (out,)+srcs
