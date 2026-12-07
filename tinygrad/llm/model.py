@@ -21,8 +21,9 @@ from tinygrad.llm.kernels.nv_attn import MAX_PREFILL_ROWS, nv_decode_attention, 
 from tinygrad.llm.kernels.nv_qsa import NV_QSA_ATTN, NV_QSA_PROJ, qsa_attn_partials
 from tinygrad.llm.kernels.nv_gdn_prep import gdn_prefill as nv_gdn_prefill, gdn_post as nv_gdn_post, GDN_NV_PREP
 from tinygrad.llm.kernels.nv_attn_prep import NV_ATTN_PREP, attn_prep, attn_prep_geometry_ok
-from tinygrad.llm.kernels.nv_hc import NV_HC_MIX, NV_HC_COMBINE, NV_HC_FP16, NV_MOE_ROUTE, hc_mix_geometry_ok, hc_norm_q8, hc_lo_q8, hc_mix_q8, \
-  hc_combine_norm_q8, register_fp16_copy, fp16_copy, moe_route, moe_route_ok, hc_up_mix, hc_up_mix_ok
+from tinygrad.llm.kernels.nv_hc import NV_HC_MIX, NV_HC_COMBINE, NV_HC_FFN_COMBINE, NV_HC_FP16, NV_MOE_ROUTE, hc_mix_geometry_ok, \
+  hc_norm_q8, hc_lo_q8, hc_mix_q8, hc_combine_norm_q8, hc_ffn_combine_norm_q8, register_fp16_copy, fp16_copy, moe_route, moe_route_ok, \
+  hc_up_mix, hc_up_mix_ok
 from tinygrad.llm.kernels.nv_sample import nv_sample, nv_sample_ok, nv_sample_filtered, NV_SAMPLE_FILTER, nv_spec_accept, nv_lookup_accept, \
   NV_SPEC_ACCEPT
 from tinygrad.llm.kernels.nv_gemm import nv_wmma_linear, nv_wmma_f16, f16_weight
@@ -839,7 +840,7 @@ class FFNBlock:
         # SOFTMAX_WEIGHT applies softmax after top-k selection
         if gating == ExpertGating.SOFTMAX_WEIGHT: probs = probs.softmax(-1)
         if normalize_topk: probs = probs / probs.sum(axis=-1, keepdim=True)
-      probs = probs * self.config.routed_scaling_factor
+      if self.config.routed_scaling_factor != 1.0: probs = probs * self.config.routed_scaling_factor
       # routed experts may live on a different device than attention/router (device_map "experts:<dev>"); the
       # weights never move (placed once at load), only these activations hop, around the three ExpertWeights
       # calls. sel must travel with h: self.weight[sel] indexes the (now-remote) weight buffer with it, so both
@@ -976,6 +977,19 @@ class FFNBlock:
     sel, probs, sg = moe_route(logits.reshape(tokens, E), x.reshape(tokens, D).float(), self.nv_shexp_gate_w, k)
     return sel.reshape(B, T, k), probs.reshape(B, T, k), sg.reshape(B, T, 1)
 
+  def _nv_experts_partials(self, x:Tensor, sel:Tensor) -> Tensor|None:
+    """Q4.22: the decode routed-expert down partials (B*T*k, D, Cd) fp32 (before .sum(-1)), shared by _nv_experts and _nv_ffn_parts."""
+    T, ws = x.shape[1], (self.ffn_gate_exps, self.ffn_up_exps, self.ffn_down_exps)
+    if not (NV_EXPERT_GEMV.value and isinstance(T, int) and T <= NV_SMALL_T and all(w.nv_probe is not None for w in ws)
+            and self.ffn_gate_exps.weight.device == x.device and nv_quant_supported(x.device)): return None
+    gp, up, dp = (cast(Linear, w.nv_probe) for w in ws)
+    B, k, D = cast(int, x.shape[0]), self.config.num_experts_per_tok, cast(int, x.shape[-1])
+    slots = sel.reshape(B * T * k)
+    xq, xd = q8_quantize(x, B * T, D)
+    E = self.config.num_experts
+    q, scale = ffn_act_q8(nv_expert_linear(gp, E, slots, xq, xd, k), nv_expert_linear(up, E, slots, xq, xd, k), B * T * k, gp.out_features)
+    return nv_expert_linear(dp, E, slots, q, scale, 1)
+
   def _nv_experts(self, x:Tensor, sel:Tensor) -> Tensor|None:
     """Q4.4c: the routed experts of a decode step (concrete T <= NV_SMALL_T) on the card as three sel-indexed q8 gemvs (nv_quant's
     nv_expert_linear) and one ffn_act_q8 between them, instead of three generic gather + dequant + matmul kernels and the activation:
@@ -985,14 +999,40 @@ class FFNBlock:
     T, ws = x.shape[1], (self.ffn_gate_exps, self.ffn_up_exps, self.ffn_down_exps)
     if not (all(w.nv_probe is not None for w in ws) and self.ffn_gate_exps.weight.device == x.device and nv_quant_supported(x.device)): return None
     if not (isinstance(T, int) and T <= NV_SMALL_T): return self._nv_experts_prefill(x, sel) if NV_EXPERT_PREFILL.value and x.shape[0] == 1 else None
-    if not NV_EXPERT_GEMV.value: return None
-    gp, up, dp = (cast(Linear, w.nv_probe) for w in ws)
-    B, k, D = cast(int, x.shape[0]), self.config.num_experts_per_tok, cast(int, x.shape[-1])
-    slots = sel.reshape(B * T * k)
-    xq, xd = q8_quantize(x, B * T, D)
-    E = self.config.num_experts
-    q, scale = ffn_act_q8(nv_expert_linear(gp, E, slots, xq, xd, k), nv_expert_linear(up, E, slots, xq, xd, k), B * T * k, gp.out_features)
-    return nv_expert_linear(dp, E, slots, q, scale, 1).sum(-1).reshape(B, T, k, dp.out_features)
+    if (p := self._nv_experts_partials(x, sel)) is None: return None
+    B, k = cast(int, x.shape[0]), self.config.num_experts_per_tok
+    return p.sum(-1).reshape(B, T, k, cast(Linear, self.ffn_down_exps.nv_probe).out_features)
+
+  def _nv_ffn_parts(self, x:Tensor) -> tuple[Tensor, Tensor, Tensor|None, Tensor|None]|None:
+    """Q4.22 #5: decode MoE FFN outputs as un-reduced split-K partials (x_down (B*T*k, D, Cd), probs (B*T, k), shexp (B*T, D, Cs)|None,
+    sg (B*T, 1)|None) for hc_ffn_combine_norm_q8 to reduce and fold straight into the next mixer's norm+q8. None = fallback to _feed_forward."""
+    if not hasattr(self, 'ffn_gate_exps') or hasattr(self, 'exp_probs_b'): return None
+    gating, normalize_topk = self.config.expert_gating_func, self.config.norm_topk_prob
+    if gating == ExpertGating.SOFTMAX and normalize_topk: gating, normalize_topk = ExpertGating.SOFTMAX_WEIGHT, False
+    if not (gating == ExpertGating.SOFTMAX_WEIGHT and not normalize_topk): return None
+    if self.ffn_gate_exps.weight.device != x.device: return None
+    B, T, D = x.shape
+    if not (isinstance(T, int) and isinstance(D, int) and cast(int, B) * T <= NV_SMALL_T): return None
+    tokens = cast(int, B) * T
+    logits = self._router_logits(x)
+    if (route := self._nv_route(x, logits)) is None: return None
+    sel, probs, sg = route
+    if self.config.routed_scaling_factor != 1.0: probs = probs * self.config.routed_scaling_factor
+    if (x_down_p := self._nv_experts_partials(x, sel)) is None: return None
+    shexp_p: Tensor|None = None
+    sg_2d: Tensor|None = None
+    if hasattr(self, 'ffn_gate_shexp'):
+      if (act := self._shexp_act_decode(x)) is None:
+        sg_t, su_t = self.ffn_gate_shexp(x), self.ffn_up_shexp(x)
+        act = sg_t.silu().contiguous() * su_t
+        if (NV_SHEXP_ACT.value and self.ffn_down_shexp.ggml_type in NV_QUANT_TYPES
+            and (sgp := split_k_partials(sg_t)) is not None and (sup := split_k_partials(su_t)) is not None):
+          q, scale = ffn_act_q8(sgp, sup, tokens, cast(int, sgp.shape[1]))
+          register_fused_q8(act, tokens, cast(int, sgp.shape[1]), q, scale)
+      shexp = self.ffn_down_shexp(act)
+      shexp_p = sp if (sp := split_k_partials(shexp)) is not None else shexp.reshape(tokens, D, 1).float().contiguous()
+      if hasattr(self, 'ffn_gate_inp_shexp'): sg_2d = sg.reshape(tokens, 1)
+    return x_down_p, probs.reshape(tokens, self.config.num_experts_per_tok), shexp_p, sg_2d
 
   def _nv_experts_prefill(self, x:Tensor, sel:Tensor) -> Tensor:
     """Q4.5a: the routed experts of a prefill chunk (1, T, D), T symbolic (the jit's bound `toks`) or concrete, at the chunk's padded width
@@ -1086,14 +1126,32 @@ class FFNBlock:
     if isinstance(rope, Tensor): return mrope_freqs_cis(rope, self.config)
     return self.freqs_cis[rope:rope+T]
 
-  def __call__(self, x: Tensor, start_pos: int|UOp, rope:int|UOp|Tensor|None=None):
-    self._init_state(x)
+  def __call__(self, x: Tensor, start_pos: int|UOp, rope:int|UOp|Tensor|None=None,
+               pre_hc:tuple[Tensor, Tensor, Tensor]|None=None, chain_next:bool=False,
+               x_shape:tuple[int, int, int]|None=None):
+    x3d_shape = x.shape if x.ndim == 3 else (
+      x_shape or (1, cast(int, x.shape[0]) // (self.config.hc * self.config.dim), self.config.hc * self.config.dim))
+    self._init_state(x if x.ndim == 3 else x.reshape(*x3d_shape))
     if rope is None: rope = start_pos  # text: rope position == cache position (the pre-T5.3 graph, same UOp in both slots)
-    # we pass in the weights implicitly so we unpack the GGUF on the fly
+    if pre_hc is None and not chain_next:
+      # we pass in the weights implicitly so we unpack the GGUF on the fly
+      @function(precompile=True, allow_implicit=True)
+      def _run(x:Tensor, start_pos:int|UOp, rope:int|UOp|Tensor):
+        return self._ffn_output(x, self._attention(self._normed_for_attention(x), start_pos, rope)).contiguous()
+      return _run(x, start_pos, rope)
     @function(precompile=True, allow_implicit=True)
-    def _run(x:Tensor, start_pos:int|UOp, rope:int|UOp|Tensor):
-      return self._ffn_output(x, self._attention(self._normed_for_attention(x), start_pos, rope)).contiguous()
-    return _run(x, start_pos, rope)
+    def _run_hc(x:Tensor, start_pos:int|UOp, rope:int|UOp|Tensor, *pre:Tensor):
+      if x.ndim == 1: x = x.reshape(*x3d_shape)
+      self._hc_attn_pre = cast(tuple[Tensor, Tensor, Tensor], pre) if pre else None
+      self._hc_chain_next = chain_next
+      self._hc_next_pre = None
+      try: out = self._ffn_output(x, self._attention(self._normed_for_attention(x), start_pos, rope))
+      finally:
+        self._hc_attn_pre = None
+        self._hc_chain_next = False
+      nxt, self._hc_next_pre = self._hc_next_pre, None
+      return nxt if nxt is not None else out.contiguous()
+    return _run_hc(x, start_pos, rope, *(pre_hc or ()))
 
 # --- attention-override hook (T1.8) -----------------------------------------------------------
 # Pluggable seam for a fused/tuned attention kernel to replace the standard (multi-kernel) SDPA
@@ -1703,19 +1761,39 @@ class GatedDeltaNetBlock(FFNBlock):
     return sliced
 
   spec_track: tuple[Tensor, Tensor]|None = None  # T4.132: (conv (S,B,K-1,C), recurrent (S,B,H,V,K)) -- a VERIFY run's per-token states
-  def __call__(self, x:Tensor, start_pos:int|UOp, rope:int|UOp|Tensor|None=None, spec:int=0) -> Tensor:
+  def __call__(self, x:Tensor, start_pos:int|UOp, rope:int|UOp|Tensor|None=None, spec:int=0,
+               pre_hc:tuple[Tensor, Tensor, Tensor]|None=None, chain_next:bool=False,
+               x_shape:tuple[int, int, int]|None=None):
     # rope (T5.3): passed positionally by Transformer.forward to every block; GDN has no positions, so it is ignored here -- it must
     # still be a named parameter, or forward()'s third argument would land in `spec`.
     # T4.132: spec=True (Transformer.forward's concrete multi-token spec call, i.e. VERIFY) also fills spec_track through _attention's
     # `capture` -- stores into buffers made here, before the precompiled trace (nothing in it may touch a device), on first use (a model
     # that never speculates never pays for them). spec = the slot count (Transformer.spec_slots: spec_k_clamped(k)); True = the most.
-    self._init_state(x)
+    x3d_shape = x.shape if x.ndim == 3 else (
+      x_shape or (1, cast(int, x.shape[0]) // (self.config.hc * self.config.dim), self.config.hc * self.config.dim))
+    self._init_state(x if x.ndim == 3 else x.reshape(*x3d_shape))
     if spec: self._init_spec_track(GDN_DECODE_TOKENS - 1 if spec is True else spec)
+    if pre_hc is None and not chain_next:
+      @function(precompile=True, allow_implicit=True)
+      def _run(x:Tensor, start_pos:int|UOp) -> Tensor:
+        attn_out = self._attention(self._normed_for_attention(x), start_pos, capture=bool(spec))
+        return self._ffn_output(x, attn_out).contiguous()
+      return _run(x, start_pos)
     @function(precompile=True, allow_implicit=True)
-    def _run(x:Tensor, start_pos:int|UOp) -> Tensor:
-      attn_out = self._attention(self._normed_for_attention(x), start_pos, capture=bool(spec))
-      return self._ffn_output(x, attn_out).contiguous()
-    return _run(x, start_pos)
+    def _run_hc(x:Tensor, start_pos:int|UOp, *pre:Tensor):
+      if x.ndim == 1: x = x.reshape(*x3d_shape)
+      self._hc_attn_pre = cast(tuple[Tensor, Tensor, Tensor], pre) if pre else None
+      self._hc_chain_next = chain_next
+      self._hc_next_pre = None
+      try:
+        attn_out = self._attention(self._normed_for_attention(x), start_pos, capture=bool(spec))
+        out = self._ffn_output(x, attn_out)
+      finally:
+        self._hc_attn_pre = None
+        self._hc_chain_next = False
+      nxt, self._hc_next_pre = self._hc_next_pre, None
+      return nxt if nxt is not None else out.contiguous()
+    return _run_hc(x, start_pos, *(pre_hc or ()))
 
   def _init_spec_track(self, S:int=GDN_DECODE_TOKENS - 1) -> None:
     if self.spec_track is None:
@@ -1833,7 +1911,10 @@ class HCMixer:
     if nv:
       tokens = cast(int, B * T)
       flat = res.reshape(tokens, C).float()
-      q, scale, inv = hc_norm_q8(flat, cast(Tensor, self.nv_weight), self.hc, self.eps) if pre is None else pre
+      if pre is None: q, scale, inv = hc_norm_q8(flat, cast(Tensor, self.nv_weight), self.hc, self.eps)
+      else:
+        q, scale, inv = (pre[0].reshape(tokens, cast(int, C) // 32, 8), pre[1].reshape(tokens, cast(int, C) // 32),
+                         pre[2].reshape(tokens, self.hc))
       register_fused_q8(xn, tokens, cast(int, C), q, scale)
     if (rows := self.nv_down_rows) is not None and NV_HC_PREFILL.value and not nv and B == 1 and (isinstance(T, UOp) or T > NV_SMALL_T):
       def down(lin:Linear, tiles:int) -> Tensor:
@@ -1897,12 +1978,17 @@ class HCBlockMixin(FFNBlock):
     if hasattr(self, 'ffn_gate_inp_shexp') and nv_quant_supported((w := self.ffn_gate_inp_shexp["weight"]).device):
       self.nv_shexp_gate_w = w.float().contiguous().realize()
   _hc_attn_last: tuple[Tensor, Tensor|None]|None = None
+  _hc_attn_pre: tuple[Tensor, Tensor, Tensor]|None = None
+  _hc_next_pre: tuple[Tensor, Tensor, Tensor, Tensor]|None = None
+  _hc_chain_next: bool = False
+  nv_next_hc_weight: Tensor|None = None  # Q4.22 #5: next mixer's fp32 norm weight (set by Transformer.prepare_nv_hc_links)
   _attn_fp16 = False  # Q4.4c: HCGatedDeltaNetBlock reads x.half(): the NV mixer hands it its fp16 copy
   def _normed_for_attention(self, x:Tensor) -> Tensor:
     # Q4.4c: keep this call's inject logits for _ffn_output -- calling hc_attn(x) twice dedups the generic graph but not the NV gemv
     # (its Tensor.empty output is a new buffer per call): one extra down gemv + its sums per block per step on the card
     # Q4.6a: the QSA indexer's fp16 projection (NV_QSA_PROJ) reads the mixer kernel's fp16 copy of its output
-    mixed, inject = self.hc_attn(x, self._attn_fp16, keep_fp16=bool(NV_QSA_PROJ.value and hasattr(self, "indexer")))
+    pre, self._hc_attn_pre = self._hc_attn_pre, None
+    mixed, inject = self.hc_attn(x, self._attn_fp16, pre=pre, keep_fp16=bool(NV_QSA_PROJ.value and hasattr(self, "indexer")))
     self._hc_attn_last = (x, inject)
     return mixed
   def _ffn_output(self, x:Tensor, attn_out:Tensor) -> Tensor:
@@ -1920,6 +2006,19 @@ class HCBlockMixin(FFNBlock):
     else:
       h = hc_combine(x, attn_out, cast(Tensor, inject))
       mixed, inject = self.hc_ffn(h, keep_fp16=True)
+    # Q4.22 #5: fold FFN hc_combine into the next mixer's hc_norm_q8_nv when linked (same device, no PLE in between, decode/VERIFY widths)
+    if (self._hc_chain_next and NV_HC_FFN_COMBINE.value and self.nv_next_hc_weight is not None and self.hc_ffn.nv_ok(x)
+        and h.dtype == dtypes.float32 and (parts := self._nv_ffn_parts(mixed)) is not None):
+      tokens = cast(int, B * T)
+      x_down_p, probs_2d, shexp_p, sg_2d = parts
+      # use 1D Tensor.invalids when inside @function(precompile=True) so _precompiled_output_redirect rebinds all 4 outputs with zero copies
+      from tinygrad.function import _function
+      flat = _function.depth > 0
+      new_res, q, scale, inv = hc_ffn_combine_norm_q8(h.reshape(tokens, C), x_down_p, probs_2d, cast(Tensor, inject).reshape(tokens, -1),
+                                                      self.nv_next_hc_weight, self.config.hc, self.config.norm_eps, shexp=shexp_p, sg=sg_2d,
+                                                      flat_invalids=flat)
+      self._hc_next_pre = (new_res, q, scale, inv)
+      return new_res.reshape(B, T, C)
     # Q4.6a: at a decode/VERIFY step the expert sum, the shared expert's add and this combine are one kernel (NV_HC_FFN_FOLD=0: two)
     if (NV_HC_FFN_FOLD.value and hasattr(self, 'ffn_gate_exps') and isinstance(T, int) and B * T <= NV_SMALL_T
         and nv_quant_supported(mixed.device)):
@@ -2485,9 +2584,11 @@ class Qwen4MTPHead(MTPHead):
     self.hc_head = HCMixer(config.dim, config.hc, config.hc_rank, config.norm_eps, inject=False)
 
   def draft_step(self, owner:Transformer, h:Tensor, tok_ids:Tensor, start_pos:int|UOp) -> tuple[Tensor, Tensor]:
-    x = self.block(self._block_in(owner, h, tok_ids), start_pos)
+    bin_x = self._block_in(owner, h, tok_ids)
+    out = self.block(bin_x, start_pos, chain_next=True)
+    x, pre = (out[0].reshape(bin_x.shape), (out[1], out[2], out[3])) if isinstance(out, tuple) else (cast(Tensor, out), None)
     head = owner.output if self.draft_output is None else self.draft_output
-    return head(self.hc_head(x)[0].to(owner.output.weight.device)), x
+    return head(self.hc_head(x, pre=pre)[0].to(owner.output.weight.device)), x
 
   def _block_in(self, owner:Transformer, h:Tensor, tok_ids:Tensor) -> Tensor:
     dev = self.block.device
@@ -2825,47 +2926,34 @@ class Transformer:
     # activations hop devices at block boundaries (.to is a no-op when the device matches)
     # Q4.1a: an hc-stream model's residual starts as hc copies of the embedding, stream-major (B, T, hc*D) (qwen4exp.cpp:500-503)
     if self.hc: x = x.repeat(1, 1, self.hc)
+    x_shape = (cast(int, x.shape[0]), cast(int, x.shape[1]), cast(int, x.shape[2])) if self.hc and isinstance(x.shape[1], int) else None
+    chain_last = spec or (isinstance(tokens.shape[1], int) and tokens.shape[1] == 1)
+    pre_hc: tuple[Tensor, Tensor, Tensor]|None = None
     for i, block in enumerate(self.blk):
       xin, r = x.to(block.device), rope.to(block.device) if isinstance(rope, Tensor) else rope
       if self.ple is not None and i == self.ple.cfg.layer:  # Q4.1a: ple_e = generate()'s host lookup, (1, chunk max, n_heads*head_dim)
         assert ple_e is not None, "a PLE model's forward needs ple_e (Transformer.generate makes it)"
+        if xin.ndim == 1: xin = xin.reshape(*cast(tuple[int, int, int], x_shape))
         xin = self.ple(xin, ple_e.to(block.device)[:, :tokens.shape[1]], start_pos, slots if track else 0)
-      x = cast(Tensor, block(xin, start_pos, r, slots) if track and isinstance(block, GatedDeltaNetBlock) else block(xin, start_pos, r))
+        pre_hc = None
+      if pre_hc is not None and pre_hc[0].device != block.device:
+        if xin.ndim == 1: xin = xin.reshape(*cast(tuple[int, int, int], x_shape))
+        pre_hc = None
+      if self.hc:
+        cn = (i + 1 < len(self.blk)) or chain_last
+        out = block(xin, start_pos, r, slots, pre_hc=pre_hc, chain_next=cn, x_shape=x_shape) if track and isinstance(block, GatedDeltaNetBlock) \
+          else block(xin, start_pos, r, pre_hc=pre_hc, chain_next=cn, x_shape=x_shape)
+        x, pre_hc = (out[0], (out[1], out[2], out[3])) if isinstance(out, tuple) else (cast(Tensor, out), None)
+      else:
+        x = cast(Tensor, block(xin, start_pos, r, slots) if track and isinstance(block, GatedDeltaNetBlock) else block(xin, start_pos, r))
+    x_ret = x.contiguous().reshape(*cast(tuple[int, int, int], x_shape)) if x.ndim == 1 else x.contiguous()
+    if x.ndim == 1: x = x.reshape(*cast(tuple[int, int, int], x_shape))
     if spec:
-      # T4.64: speculative_generate's verify/prefill-tail path needs (a) the model's per-position output (to
-      # check a chained MTP draft against what the main model actually says there) and (b) the pre-output_norm
-      # hidden state (to seed the next draft chain -- the same `x` the default path below slices before
-      # norm+head). Applying output_norm+output to every position instead of just the last is strictly more
-      # work, never less, and this whole branch is behind a flag every EXISTING caller leaves False -- so the
-      # default path below stays byte-for-byte what it was.
-      # T4.65: this used to return the per-position ARGMAX id (greedy-only). It now returns the raw per-position
-      # LOGITS instead -- speculative_generate derives the greedy id from them (argmax, moved to the caller,
-      # same value either way) and, for its sampled-acceptance path (temperature>0), the full softmax
-      # distributions Leviathan et al.'s accept/resample test needs (see spec_accept below, SPEC_NOTES.md §6).
-      # forward() itself still never samples here: it always traces greedy (enforced by the assert below), since
-      # sampled acceptance is pure host-side numpy math over these logits -- no RNG kernel to capture either way.
       assert temperature is None, "spec=True always traces greedy -- speculative_generate's sampled path (T4.65) " \
         "computes acceptance host-side from these logits, it never needs forward() itself to sample"
-      # no .contiguous() on the logits (unlike x below): self.output(...) is a fresh matmul over the whole
-      # (unsliced) x, real computed output that owns its buffer, not a view into a larger scratch buffer --
-      # same reasoning SPEC_NOTES.md §3 already gives for why the old argmax result never needed this either.
-      # .contiguous(): x is a zero-copy VIEW into its own buffer (an offset/width depending on the bound
-      # `toks` variable) -- fine for the default path below, which consumes it inline in the SAME jit call
-      # that produced it, but this hidden state is carried OUT of this call (into speculative_generate's next-
-      # iteration draft, or its ACCEPT step's position-m slice) and read back only after further replays of
-      # this same jit graph have reused x's buffer for a new chunk. Without materializing it into its own
-      # buffer here (same as the logits already are, being real computed output rather than a view), that
-      # later read sees whatever the intervening replays overwrote instead of this call's own hidden state --
-      # confirmed by a byte-level cache_kv diff between with/without .contiguous() on this line (SPEC_NOTES.md).
-      # T4.66b: returns the FULL per-position hidden (B,T,D), not just x[:, -1:] (B,1,D) -- speculative_generate's
-      # full-accept ACCEPT step needs the hidden state at whichever position m turns out to be the accept length
-      # (m==k_eff there, so this is just the last position, but the slice-by-m expression is shared with T4.66b's
-      # since-reverted partial-accept path -- see SPEC_NOTES.md/SPEC_FIXES_NOTES.md); T4.132's accept replay gathers
-      # row m on device. Callers that only ever wanted the last position (the prefill tail) slice `[:, -1:]` themselves.
-      # T4.132: the head's norm fused with its q8 quantize at a concrete small width (nv_fused_norm gates; symbolic T = plain norm)
-      return self.output(self._head_norm(x)), x.contiguous()  # (B,T,vocab), (B,T,D)
+      return self.output(self._head_norm(x, pre=pre_hc)), x_ret  # (B,T,vocab), (B,T,D)
     # only run the output projection on the last token
-    out = self.output(self._head_norm(x[:, -1:]))  # T4.125b
+    out = self.output(self._head_norm(x[:, -1:], pre=pre_hc))  # T4.125b
     logits = out[:, -1, :]
     # T4.92: presence penalty -- self.penalty_mask is a (1,vocab) 0/1 buffer, reset in place at the start of generate() and
     # updated in its eager decode loop (never inside this jit'd graph -- see generate()'s own comment); a plain READ here is
@@ -2894,12 +2982,31 @@ class Transformer:
     # memory path; at a 1-token chunk width, CPU's, the decode family) instead of keeping two more 128-wide spec families. The token is
     # unchanged; x is already the last block's materialized output, so the cost is that buffer staying a held jit output (2.6 MB per
     # 128-token chunk at 27B geometry, 20 KB per decode step).
-    return (tok, x.contiguous()) if self.mtp_head is not None else tok
+    return (tok, x_ret) if self.mtp_head is not None else tok
 
-  def _head_norm(self, x:Tensor) -> Tensor:
+  def _head_norm(self, x:Tensor, pre:tuple[Tensor, Tensor, Tensor]|None=None) -> Tensor:
     # T4.125b: the head's norm fused with its q8 quantize where nv_fused_norm's gates hold; Q4.1a: an hc-stream model's final mixer
-    if isinstance(self.output_norm, HCMixer): return self.output_norm(x)[0]
+    if isinstance(self.output_norm, HCMixer):
+      use_pre = pre if (pre is not None and isinstance(x.shape[1], int)
+                        and cast(int, x.shape[0]) * x.shape[1] * self.output_norm.hc == pre[2].numel()) else None
+      return self.output_norm(x, pre=use_pre)[0]
     return nv_fused_norm(self.output_norm, self.nv_output_norm_weight, x, self.output)
+
+  def prepare_nv_hc_links(self) -> None:
+    """Q4.22 #5: link each HC MoE block to the next mixer's fp32 norm weight (same device, no PLE between them) so FFN hc_combine folds into
+    the next mixer's hc_norm_q8_nv at decode/VERIFY widths."""
+    for i, blk in enumerate(self.blk):
+      if not isinstance(blk, HCBlockMixin) or not hasattr(blk, "ffn_gate_exps"): continue
+      if i + 1 < len(self.blk):
+        if self.ple is not None and i + 1 == self.ple.cfg.layer: continue
+        nxt = self.blk[i + 1]
+        if isinstance(nxt, HCBlockMixin) and nxt.device == blk.device and nxt.hc_attn.nv_weight is not None:
+          blk.nv_next_hc_weight = nxt.hc_attn.nv_weight
+      elif isinstance(self.output_norm, HCMixer) and self.output_norm.nv_weight is not None and self.output_norm.norm["weight"].device == blk.device:
+        blk.nv_next_hc_weight = self.output_norm.nv_weight
+    if (isinstance(self.mtp_head, Qwen4MTPHead) and isinstance(mb := self.mtp_head.block, HCBlockMixin) and hasattr(mb, "ffn_gate_exps")
+        and self.mtp_head.hc_head.nv_weight is not None and self.mtp_head.hc_head.norm["weight"].device == mb.device):
+      mb.nv_next_hc_weight = self.mtp_head.hc_head.nv_weight
 
   def __call__(self, tokens:Tensor, start_pos:int|UOp, temperature:Tensor|None, spec:bool=False, rope_start:int|UOp|None=None,
                vis_e:Tensor|None=None, vis_m:Tensor|None=None, vis_pos:Tensor|None=None,
@@ -3164,6 +3271,7 @@ class Transformer:
       if hasattr(blk, "indexer") and nv_quant_supported(blk.indexer.q_proj.weight.device): blk.indexer.prepare_nv()
     for m in (model.output_norm, getattr(model.mtp_head, "hc_head", None)):  # Q4.4c: the final mixers (HCMixer.prepare_nv)
       if isinstance(m, HCMixer): m.prepare_nv()
+    if config.hc: model.prepare_nv_hc_links()  # Q4.22 #5: link FFN combine to next mixer's norm weight
     if isinstance(model.output_norm, nn.RMSNorm) and model.output_norm.weight is not None and nv_quant_supported(model.output_norm.weight.device):
       model.nv_output_norm_weight = model.output_norm.weight.float().contiguous().realize()  # T4.125b: as prepare_nv_norms
     return model, kv

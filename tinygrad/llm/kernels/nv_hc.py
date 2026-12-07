@@ -17,6 +17,9 @@ from tinygrad.llm.kernels.nv_quant import Q8_WORD_LANES, NV_QUANT_TYPES, _q8_pac
 NV_HC_MIX = ContextVar("NV_HC_MIX", 1)  # 0 = the generic HCMixer graph
 NV_HC_FP16 = ContextVar("NV_HC_FP16", 1)  # Q4.6a: hc_ffn's kernel also writes the router's fp16 input; 0 = a generic cast kernel
 NV_HC_COMBINE = ContextVar("NV_HC_COMBINE", 1)  # Q4.6a: the attention-side combine folded into hc_ffn's norm kernel; 0 = two generic kernels
+# Q4.22 #5: the FFN-side combine (routed expert sum + shared expert + hc_combine) folded into the next block's (or output_norm's) hc_norm_q8_nv;
+# 0 = today's generic combine reduce + separate hc_norm_q8_nv at the start of the next block.
+NV_HC_FFN_COMBINE = ContextVar("NV_HC_FFN_COMBINE", 1)
 
 def hc_mix_geometry_ok(dim:int, hc:int, rank:int) -> bool:
   """whole warps per stream (128 | dim), whole q8 groups in the rank (32 | rank), the inject logits inside one group's 8 lanes"""
@@ -229,6 +232,84 @@ def hc_combine_norm_q8(res:Tensor, y_partials:Tensor, inject:Tensor, weight:Tens
   got = Tensor.custom_kernel(*outs, res, weight, Tensor.empty(tokens, C, dtype=dtypes.float32, device=d), y_partials, inject,
                              fxn=functools.partial(_hc_norm_q8_kernel, tokens=tokens, hc=hc, dim=C // hc, eps=eps))
   return got[5], got[0], got[1], got[2]
+
+@functools.cache
+def _hc_ffn_combine_norm_q8_kernel(new_res:UOp, q:UOp, scale:UOp, inv:UOp, res:UOp, x_down:UOp, probs:UOp, inject:UOp, weight:UOp,
+                                   *rest:UOp, tokens:int, hc:int, dim:int, k:int, Cd:int, Cs:int, has_sg:bool, eps:float) -> UOp:
+  """Q4.22 #5: FFN hc_combine (sum_ki (sum_c x_down[ki, c]) * probs[ki] + (sum_c shexp[c]) * sg, added to each hc stream scaled by
+  2*sigmoid(inject_s)) fused with the next mixer's hc_norm_q8_nv. Phase 0 cooperatively computes ffn_y[0..dim-1] once across the block into
+  shared memory so the hc streams reuse it instead of repeating k+1 global reads per stream; phases 1-2 match _hc_norm_q8_kernel bit-for-bit."""
+  C = hc * dim
+  new_res, q, scale, inv = new_res.reshape(tokens, C), q.reshape(tokens, C // 32, 8), scale.reshape(tokens, C // 32), inv.reshape(tokens, hc)
+  shexp = rest[0] if Cs else None
+  sg = rest[1] if (Cs and has_sg) else None
+  wps = dim // 128
+  V = hc * wps
+  warps = next(w for w in range(min(32, V), 0, -1) if V % w == 0)
+  tok, warp, lane = UOp.range(tokens, 0, AxisType.GLOBAL), UOp.range(warps, 1, AxisType.LOCAL), UOp.range(32, -1, AxisType.WARP)
+  fy_buf = UOp.placeholder((dim,), dtypes.float32, slot=49, addrspace=AddrSpace.LOCAL)
+  wsum_buf = UOp.placeholder((V,), dtypes.float32, slot=50, addrspace=AddrSpace.LOCAL)
+  steps = -(-dim // (warps * 32))
+  def ffn_elem(e:UOp) -> UOp:
+    routed = sum((sum((x_down[tok * k + ki, e, c].load() for c in range(Cd)), UOp.const(0, dtypes.float32)) * probs[tok, ki].load()
+                  for ki in range(k)), UOp.const(0, dtypes.float32))
+    if shexp is None: return routed
+    sh = sum((shexp[tok, e, c].load() for c in range(Cs)), UOp.const(0, dtypes.float32))
+    if sg is not None: sh = sh * sg[tok, 0].load()
+    return routed + sh
+  fy_stores = []
+  for r in range(steps):
+    e = (r * warps + warp) * 32 + lane
+    if steps * warps * 32 > dim: e = e.minimum(dim - 1)
+    fy_stores.append(fy_buf[e].store(ffn_elem(e)))
+  fy = fy_buf.after(UOp.group(*fy_stores).barrier())
+  vws = [j * warps + warp for j in range(V // warps)]
+  def load(vw:UOp, i:int) -> UOp:
+    idx = (vw * 32 + lane) * 4 + i
+    s = vw // wps
+    return res[tok, idx].load().float() + fy[idx - s * dim].load() * (inject[tok, s].load().sigmoid() * 2)
+  vals = [tuple(load(vw, i) for i in range(4)) for vw in vws]
+  res_stores = [new_res[tok, (vw * 32 + lane) * 4 + i].store(x) for vw, v in zip(vws, vals) for i, x in enumerate(v)]
+  phase1 = UOp.group(*(wsum_buf[vw.valid(lane.eq(0))].store(warp_reduce(sum((x*x for x in v), UOp.const(0, dtypes.float32)), full_wave=True))
+                       for vw, v in zip(vws, vals)))
+  wsum = wsum_buf.after(phase1)
+  def inv_of(s:UOp) -> UOp:
+    total = sum((wsum[s * wps + j].load() for j in range(wps)), UOp.const(0, dtypes.float32))
+    return ((total * (1.0 / dim)) + eps).sqrt().reciprocal()
+  stores = [inv[tok, lane.valid(warp.eq(0) & (lane < hc))].store(inv_of(lane.minimum(hc - 1))), *res_stores]
+  for vw, v in zip(vws, vals):
+    word = vw * 32 + lane
+    r = inv_of(vw // wps)
+    stores += _q8_stores(q, scale, tok, word // 8, lane % 8, tuple(x * r * weight[word * 4 + i].load() for i, x in enumerate(v)))
+  return UOp.group(*stores).end(lane, warp, tok).sink(arg=KernelInfo(name="hc_ffn_combine_norm_q8_nv", opts_to_apply=()))
+
+def hc_ffn_combine_norm_q8(res:Tensor, x_down:Tensor, probs:Tensor, inject:Tensor, weight:Tensor, hc:int, eps:float,
+                           shexp:Tensor|None=None, sg:Tensor|None=None, flat_invalids:bool=False) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+  """Q4.22 #5: FFN hc_combine + next mixer's hc_norm_q8 in one kernel. res (tokens, hc*dim) fp32, x_down (tokens*k, dim, Cd) fp32,
+  probs (tokens, k) fp32, inject (tokens, hc) fp32, weight (hc*dim,) fp32, optional shexp (tokens, dim, Cs) and sg (tokens, 1) ->
+  (new_res, q, scale, inv). flat_invalids=True (inside @function(precompile=True)): allocate the four outputs as 1D Tensor.invalids so
+  tensor.py's _precompiled_output_redirect rebinds them directly to the @function's output buffers with zero copy kernels."""
+  tokens, C = cast(tuple[int, int], res.shape)
+  dim, k, Cd = C // hc, cast(int, probs.shape[1]), cast(int, x_down.shape[-1])
+  d = res.device
+  if flat_invalids:
+    outs = [Tensor.invalids(tokens * C, dtype=dtypes.float32, device=d), Tensor.invalids(tokens * (C // 32) * 8, dtype=dtypes.uint32, device=d),
+            Tensor.invalids(tokens * (C // 32), dtype=dtypes.float32, device=d), Tensor.invalids(tokens * hc, dtype=dtypes.float32, device=d)]
+  else:
+    outs = [Tensor.empty(tokens, C, dtype=dtypes.float32, device=d), Tensor.empty(tokens, C // 32, 8, dtype=dtypes.uint32, device=d),
+            Tensor.empty(tokens, C // 32, dtype=dtypes.float32, device=d), Tensor.empty(tokens, hc, dtype=dtypes.float32, device=d)]
+  probs_b = probs if probs.dtype == dtypes.float32 and probs.uop.has_buffer_identity(after_ok=True) else probs.float().contiguous()
+  extra: list[Tensor] = []
+  Cs, has_sg = 0, False
+  if shexp is not None:
+    Cs = cast(int, shexp.shape[-1])
+    extra.append(shexp)
+    if sg is not None:
+      has_sg = True
+      extra.append(sg if sg.dtype == dtypes.float32 and sg.uop.has_buffer_identity(after_ok=True) else sg.float().contiguous())
+  fxn = functools.partial(_hc_ffn_combine_norm_q8_kernel, tokens=tokens, hc=hc, dim=dim, k=k, Cd=Cd, Cs=Cs, has_sg=has_sg, eps=eps)
+  got = Tensor.custom_kernel(*outs, res, x_down, probs_b, inject, weight, *extra, fxn=fxn)
+  return got[0], got[1], got[2], got[3]
 
 def hc_lo_q8(partials:Tensor, rank:int, hc:int) -> tuple[Tensor, Tensor, Tensor|None]:
   """the down gemv's partials (tokens, rank + n_inject, C) -> (q, scale) of silu(lo[:rank]), inject (tokens, n_inject) or None"""
