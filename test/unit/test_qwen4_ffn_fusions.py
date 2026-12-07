@@ -16,7 +16,7 @@ from test.unit.test_llm_nv_quant import _decode_census, _nv_gates_open
 from test.unit.test_llm_nv_gemm import _emulated_lane_reduce
 from test.unit.test_llm_nv_norm import _emulated_warp_reduce
 from test.unit.test_qwen4_decode_glue import _raw, _bound_globals, _ph, Q8_0
-from test.unit.test_qwen4_decode_glue import TestHCUpMix as _HCUpMix  # not under a Test* name: pytest would collect its tests here again
+from test.unit import test_qwen4_decode_glue as _glue  # TestHCUpMix by module: imported by name, pytest collects its tests here again
 
 def _emu_dp4a(a:UOp, b:UOp, c:UOp) -> UOp:
   def sbytes(x:UOp) -> list[UOp]: return [(((x.cast(dtypes.uint32) >> (8*i)) & 0xff).cast(dtypes.int32) ^ 0x80) - 0x80 for i in range(4)]
@@ -46,7 +46,7 @@ def _emulated_hc():
        mock.patch.object(nv_hc, "_hc_ffn_combine_norm_q8_kernel", nv_hc._hc_ffn_combine_norm_q8_kernel.__wrapped__), \
        mock.patch.object(nv_hc, "_hc_up_mix_kernel", nv_hc._hc_up_mix_kernel.__wrapped__), \
        mock.patch.object(nv_hc, "_moe_route_kernel", nv_hc._moe_route_kernel.__wrapped__), \
-       mock.patch.object(nv_hc, "_sum8", _HCUpMix._emulated_sum8), \
+       mock.patch.object(nv_hc, "_sum8", _glue.TestHCUpMix._emulated_sum8), \
        mock.patch.object(nv_quant, "warp_reduce", _emu_warp_or_lane_reduce), mock.patch.object(nv_quant, "_nv_dp4a", _emu_dp4a), \
        mock.patch.object(nv_quant, "_nv_prmt", _emu_prmt), mock.patch.object(nv_quant, "_nv_byte_perm", _emu_byte_perm), \
        mock.patch.object(nv_dense, "warp_reduce", _emulated_lane_reduce), \
