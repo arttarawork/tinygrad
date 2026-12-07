@@ -279,8 +279,8 @@ def _hc_ffn_combine_norm_q8_kernel(new_res:UOp, q:UOp, scale:UOp, inv:UOp, res:U
   stores = [inv[tok, lane.valid(warp.eq(0) & (lane < hc))].store(inv_of(lane.minimum(hc - 1))), *res_stores]
   for vw, v in zip(vws, vals):
     word = vw * 32 + lane
-    r = inv_of(vw // wps)
-    stores += _q8_stores(q, scale, tok, word // 8, lane % 8, tuple(x * r * weight[word * 4 + i].load() for i, x in enumerate(v)))
+    rinv = inv_of(vw // wps)
+    stores += _q8_stores(q, scale, tok, word // 8, lane % 8, tuple(x * rinv * weight[word * 4 + i].load() for i, x in enumerate(v)))
   return UOp.group(*stores).end(lane, warp, tok).sink(arg=KernelInfo(name="hc_ffn_combine_norm_q8_nv", opts_to_apply=()))
 
 def hc_ffn_combine_norm_q8(res:Tensor, x_down:Tensor, probs:Tensor, inject:Tensor, weight:Tensor, hc:int, eps:float,

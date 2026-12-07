@@ -1131,7 +1131,8 @@ class FFNBlock:
     if isinstance(rope, Tensor): return mrope_freqs_cis(rope, self.config)
     return self.freqs_cis[rope:rope+T]
 
-  def __call__(self, x: Tensor, start_pos: int|UOp, rope:int|UOp|Tensor|None=None,
+  _hc_next_pre: tuple[Tensor, Tensor, Tensor, Tensor]|None = None  # Q4.22 #5: set by HCBlockMixin._ffn_output inside _run_hc
+  def __call__(self, x: Tensor, start_pos: int|UOp, rope:int|UOp|Tensor|None=None, *,
                pre_hc:tuple[Tensor, Tensor, Tensor]|None=None, chain_next:bool=False,
                x_shape:tuple[int, int, int]|None=None):
     x3d_shape = x.shape if x.ndim == 3 else (
@@ -1766,7 +1767,7 @@ class GatedDeltaNetBlock(FFNBlock):
     return sliced
 
   spec_track: tuple[Tensor, Tensor]|None = None  # T4.132: (conv (S,B,K-1,C), recurrent (S,B,H,V,K)) -- a VERIFY run's per-token states
-  def __call__(self, x:Tensor, start_pos:int|UOp, rope:int|UOp|Tensor|None=None, spec:int=0,
+  def __call__(self, x:Tensor, start_pos:int|UOp, rope:int|UOp|Tensor|None=None, spec:int=0, *,
                pre_hc:tuple[Tensor, Tensor, Tensor]|None=None, chain_next:bool=False,
                x_shape:tuple[int, int, int]|None=None):
     # rope (T5.3): passed positionally by Transformer.forward to every block; GDN has no positions, so it is ignored here -- it must
@@ -2931,7 +2932,7 @@ class Transformer:
     # activations hop devices at block boundaries (.to is a no-op when the device matches)
     # Q4.1a: an hc-stream model's residual starts as hc copies of the embedding, stream-major (B, T, hc*D) (qwen4exp.cpp:500-503)
     if self.hc: x = x.repeat(1, 1, self.hc)
-    x_shape = (cast(int, x.shape[0]), cast(int, x.shape[1]), cast(int, x.shape[2])) if self.hc and isinstance(x.shape[1], int) else None
+    x_shape = (cast(int, x.shape[0]), x.shape[1], cast(int, x.shape[2])) if self.hc and isinstance(x.shape[1], int) else None
     chain_last = spec or (isinstance(tokens.shape[1], int) and tokens.shape[1] == 1)
     pre_hc: tuple[Tensor, Tensor, Tensor]|None = None
     for i, block in enumerate(self.blk):
