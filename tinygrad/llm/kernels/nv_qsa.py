@@ -37,11 +37,22 @@ from tinygrad.llm.kernels.nv_attn import _shfl, WARP_SIZE
 from tinygrad.llm.kernels.nv_quant import nv_quant_supported
 
 NV_QSA_SELECT = ContextVar("NV_QSA_SELECT", 1)  # 0 = the generic select graph (A/B); read in qsa.py at trace time
+# Q4.29: fast multi-bit, multi-pool qsa_pick_nv / qsa_bitmap_nv (4 bits/pass = 8 sweeps instead of 16, COUNT_PER coalesced loads/thread,
+# int32 inner counters; 100% bit-identical including ties at tau). 0 = original 2-bit / 1-pool kernel.
+NV_QSA_PICK_FAST = ContextVar("NV_QSA_PICK_FAST", 1)
+NV_QSA_PICK_BITS = ContextVar("NV_QSA_PICK_BITS", 4)  # bits per pass when FAST=1 (2, 3, or 4; 4 = 8 sweeps, 3 = 11 sweeps)
+NV_QSA_PICK_PER = ContextVar("NV_QSA_PICK_PER", 4)    # coalesced loads per thread per count_ge step (1, 2, 4, or 8)
 SCORE_THREADS = 128                             # qsa_score_nv: pools per block
 SEL_WARPS = 16                                  # qsa_pick_nv: 512 threads per query row
 SEL_THREADS = SEL_WARPS * WARP_SIZE
 PER = 4                                         # qsa_pick_nv's compaction: consecutive pools per thread per step
 PACK = 4096                                     # e + PACK*g per thread / warp / step: both < SEL_THREADS*PER = 2048 < PACK
+
+def _pick_knobs(allow_per8:bool=True) -> tuple[int, int]:
+  if not NV_QSA_PICK_FAST.value: return 2, 1
+  b = NV_QSA_PICK_BITS.value if NV_QSA_PICK_BITS.value in (2, 3, 4) else 4
+  p = NV_QSA_PICK_PER.value if NV_QSA_PICK_PER.value in ((1, 2, 4, 8) if allow_per8 else (1, 2, 4)) else 4
+  return b, p
 
 def nv_qsa_select_ok(device:str|tuple[str, ...]|None) -> bool: return bool(NV_QSA_SELECT.value) and nv_quant_supported(device)
 
@@ -88,18 +99,20 @@ def _qsa_score_kernel(bits:UOp, q:UOp, k_pool:UOp, *bound:UOp, start_pos:int|UOp
   return sink.sink(arg=KernelInfo(name="qsa_score_nv", opts_to_apply=()))
 
 @functools.cache
-def _qsa_pick_kernel(cells:UOp, valid:UOp, bits:UOp, *bound:UOp, start_pos:int|UOp, pool:int, n_top:int) -> UOp:
+def _qsa_pick_kernel(cells:UOp, valid:UOp, bits:UOp, *bound:UOp, start_pos:int|UOp, pool:int, n_top:int,
+                     bits_per_pass:int=2, count_per:int=1) -> UOp:
   """cells (T, n_top*pool + pool-1) int32 / valid (same) bool out: update_and_gather's table from qsa_score_nv's bits (T, NPpad)"""
-  return _qsa_pick(cells, valid, bits, start_pos, pool, n_top)
+  return _qsa_pick(cells, valid, bits, start_pos, pool, n_top, bits_per_pass=bits_per_pass, count_per=count_per)
 
 @functools.cache
-def _qsa_bitmap_kernel(words:UOp, bits:UOp, *bound:UOp, start_pos:int|UOp, pool:int, n_top:int, rows:int|UOp, end:int|UOp) -> UOp:
+def _qsa_bitmap_kernel(words:UOp, bits:UOp, *bound:UOp, start_pos:int|UOp, pool:int, n_top:int, rows:int|UOp, end:int|UOp,
+                       bits_per_pass:int=2, count_per:int=1) -> UOp:
   """Q4.6b: words (Tm, n_words) uint32 out: update_and_bitmap's table (bit j%32 of word j//32 = pool j picked or j >= n_vis) for the
   first `rows` query rows (the chunk's live tokens), from qsa_score_nv's bits; `end` = start_pos + rows"""
-  return _qsa_pick(words, None, bits, start_pos, pool, n_top, rows, end)
+  return _qsa_pick(words, None, bits, start_pos, pool, n_top, rows, end, bits_per_pass=bits_per_pass, count_per=count_per)
 
 def _qsa_pick(cells:UOp, valid:UOp|None, bits:UOp, start_pos:int|UOp, pool:int, n_top:int, rows:int|UOp|None=None,
-              end:int|UOp|None=None) -> UOp:
+              end:int|UOp|None=None, bits_per_pass:int=2, count_per:int=1) -> UOp:
   """the pick kernel's body. valid None (Q4.6b): `cells` is the prefill bitmap (Tm, n_words) uint32: the ordered sweep's 4 pools per
   thread become a nibble, 8 lanes one word (two 16-bit quads summed by xor shuffles in fp32: exact, then the other quad's half from lane
   ^ 4; all 8 lanes store the same word: no lane gate), and the words past the sweep are all ones (incomplete pools)"""
@@ -125,19 +138,40 @@ def _qsa_pick(cells:UOp, valid:UOp|None, bits:UOp, start_pos:int|UOp, pool:int, 
     sm = sm.after(UOp.group(*(sm[warp * len(vals) + i].store(v) for i, v in enumerate(vals))).barrier())
     return [sum((sm[w * len(vals) + i].load() for w in range(SEL_WARPS)), UOp.const(0.0, dtypes.float32)) for i in range(len(vals))]
   def count_ge(cands:list[UOp]) -> list[UOp]:  # #(score >= c) over the row, per candidate c; coalesced: pool it*512 + tid
-    acc = _reg(len(cands), next(slots), dtypes.float32, t)
-    it = UOp.range(steps(SEL_THREADS), next(slots) + 100, AxisType.REDUCE)
-    b = score(it * SEL_THREADS + tid)
-    acc = acc.after(UOp.group(*(acc[i].store(acc.after(it)[i].load() + (b >= c).where(1.0, 0.0)) for i, c in enumerate(cands))).end(it))
-    return block_sum([acc[i].load() for i in range(len(cands))])
-  # 1. tau = the largest v with #(score >= v) >= n_top (0 if none), bits 30..1 two at a time, then bit 0
+    if count_per == 1 and bits_per_pass == 2:
+      acc = _reg(len(cands), next(slots), dtypes.float32, t)
+      it = UOp.range(steps(SEL_THREADS), next(slots) + 100, AxisType.REDUCE)
+      b = score(it * SEL_THREADS + tid)
+      acc = acc.after(UOp.group(*(acc[i].store(acc.after(it)[i].load() + (b >= c).where(1.0, 0.0)) for i, c in enumerate(cands))).end(it))
+      return block_sum([acc[i].load() for i in range(len(cands))])
+    # Q4.29: multi-pool coalesced loads + int32 inner counters (hides L2 RTT on 1 SM; exact for any n_vis < 2^31)
+    acc = _reg(len(cands), next(slots), dtypes.int32, t)
+    it = UOp.range(steps(SEL_THREADS * count_per), next(slots) + 100, AxisType.REDUCE)
+    bs_c = [score((it * count_per + u) * SEL_THREADS + tid) for u in range(count_per)]
+    adds = [acc.after(it)[i].load() + sum(((bv >= c).cast(dtypes.int32) for bv in bs_c), UOp.const(0, dtypes.int32))
+            for i, c in enumerate(cands)]
+    acc = acc.after(UOp.group(*(acc[i].store(a) for i, a in enumerate(adds))).end(it))
+    return block_sum([acc[i].load().cast(dtypes.float32) for i in range(len(cands))])
+  # 1. tau = the largest v with #(score >= v) >= n_top (0 if none)
   v = UOp.const(0, dtypes.int32)
-  for lo in range(29, 0, -2):
-    tot = count_ge([v + (i << lo) for i in (1, 2, 3)])
-    v = v + sum(((x >= n_top).cast(dtypes.int32) for x in tot), UOp.const(0, dtypes.int32)) * (1 << lo)
-  c1, c2 = count_ge([v + 1, v + 2])  # v + 2 cannot overflow: bit 0 of v is clear and finite scores stay below 0x7f800000
-  up = c1 >= n_top
-  tau, G = v + up.cast(dtypes.int32), up.where(c2, c1).cast(dtypes.int32)
+  if bits_per_pass == 2 and count_per == 1:
+    for lo in range(29, 0, -2):
+      tot = count_ge([v + (i << lo) for i in (1, 2, 3)])
+      v = v + sum(((x >= n_top).cast(dtypes.int32) for x in tot), UOp.const(0, dtypes.int32)) * (1 << lo)
+    c1, c2 = count_ge([v + 1, v + 2])  # v + 2 cannot overflow: bit 0 of v is clear and finite scores stay below 0x7f800000
+    up = c1 >= n_top
+    tau, G = v + up.cast(dtypes.int32), up.where(c2, c1).cast(dtypes.int32)
+  else:
+    step_sz = 1 << bits_per_pass
+    los = list(range(31 - bits_per_pass, 0, -bits_per_pass))
+    for lo in los:
+      tot = count_ge([v + (i << lo) for i in range(1, step_sz)])
+      v = v + sum(((x >= n_top).cast(dtypes.int32) for x in tot), UOp.const(0, dtypes.int32)) * (1 << lo)
+    rem_sz = 1 << los[-1]  # remaining low bits (1 for b=2,3; 3 for b=4); v + rem_sz <= 0x7f800000 for all finite scores
+    tot = count_ge([v + i for i in range(1, rem_sz + 1)])
+    d_rem = sum(((tot[k] >= n_top).cast(dtypes.int32) for k in range(rem_sz - 1)), UOp.const(0, dtypes.int32))
+    tau = v + d_rem
+    G = functools.reduce(lambda a, k: d_rem.eq(k).where(tot[k], a), range(1, rem_sz), tot[0]).cast(dtypes.int32)
   need = n_top - G  # ties to take, >= 1
   # 2. the ordered sweep: thread tid owns pools j0..j0+PER-1 of each 2048-pool step
   carry = _reg(2, next(slots), dtypes.int32, t)  # (G, E) before this step
@@ -208,8 +242,10 @@ def qsa_select(q:Tensor, k_pool:Tensor, start_pos:int|UOp, pool:int, n_top:int, 
   T, H, Dk = cast(tuple[int, int, int], q.shape)
   # the score row padded to whole compaction steps: every pool index either kernel forms is below the width by vmin/vmax alone, so
   # CHECK_OOB never needs z3 for the symbolic loop counts (the loads/stores past the visible pools are gated off)
+  b_pass, c_per = _pick_knobs(allow_per8=True)
+  align = SEL_THREADS * max(PER, c_per)
   NP = cast(int, k_pool.shape[0]) // (1 if compact else pool)
-  NPpad = -(-NP // (SEL_THREADS * PER)) * SEL_THREADS * PER
+  NPpad = -(-NP // align) * align
   dev = q.device
   binds = [Tensor(u) for u in dict.fromkeys(u for u in start_pos.toposort() if u.is_bound_var)] if isinstance(start_pos, UOp) else []
   sp = _unbind(start_pos)
@@ -217,7 +253,8 @@ def qsa_select(q:Tensor, k_pool:Tensor, start_pos:int|UOp, pool:int, n_top:int, 
                               fxn=functools.partial(_qsa_score_kernel, start_pos=sp, T=T, H=H, pool=pool, compact=compact))[0]
   S = n_top * pool + pool - 1
   cells, valid = Tensor.custom_kernel(Tensor.empty(T, S, dtype=dtypes.int32, device=dev), Tensor.empty(T, S, dtype=dtypes.bool, device=dev),
-                                      bits, *binds, fxn=functools.partial(_qsa_pick_kernel, start_pos=sp, pool=pool, n_top=n_top))[:2]
+                                      bits, *binds, fxn=functools.partial(_qsa_pick_kernel, start_pos=sp, pool=pool, n_top=n_top,
+                                                                          bits_per_pass=b_pass, count_per=c_per))[:2]
   return cells, valid
 
 NV_QSA_PREFILL_SELECT = ContextVar("NV_QSA_PREFILL_SELECT", 1)  # Q4.6b: 0 = update_and_bitmap's generic select graph (read in qsa.py)
@@ -232,8 +269,10 @@ def qsa_bitmap(q:Tensor, k_pool:Tensor, start_pos:int|UOp, pool:int, n_top:int, 
   assert qsa_bitmap_ok(n_keys, pool)
   T, Tm = q.shape[0], q.max_shape[0]
   H, Dk = cast(tuple[int, int], q.shape[1:])
+  b_pass, c_per = _pick_knobs(allow_per8=((n_keys // (32 * pool)) % (SEL_THREADS * 8 // 32) == 0))
+  align = SEL_THREADS * max(PER, c_per)
   NP = cast(int, k_pool.shape[0]) // (1 if compact else pool)
-  NPpad = -(-NP // (SEL_THREADS * PER)) * SEL_THREADS * PER
+  NPpad = -(-NP // align) * align
   Tp = -(-Tm // SCORE_TILE) * SCORE_TILE
   dev = q.device
   sym = [u for u in (start_pos, T) if isinstance(u, UOp)]
@@ -246,7 +285,8 @@ def qsa_bitmap(q:Tensor, k_pool:Tensor, start_pos:int|UOp, pool:int, n_top:int, 
                               fxn=functools.partial(_qsa_score_kernel, start_pos=sp, T=SCORE_TILE, H=H, pool=pool, tiles=tiles, end=end,
                                                                 compact=compact))[0]
   words = Tensor.custom_kernel(Tensor.empty(Tm, n_keys // (32 * pool), dtype=dtypes.uint32, device=dev), bits, *binds,
-                               fxn=functools.partial(_qsa_bitmap_kernel, start_pos=sp, pool=pool, n_top=n_top, rows=rows, end=end))[0]
+                               fxn=functools.partial(_qsa_bitmap_kernel, start_pos=sp, pool=pool, n_top=n_top, rows=rows, end=end,
+                                                     bits_per_pass=b_pass, count_per=c_per))[0]
   return words[:T] if isinstance(T, UOp) else words
 # ******** Q4.6a: attention over the gathered rows of a decode / VERIFY step ********
 # The generic gather form (model.py HCTransformerBlock._sparse_attention) ran 8 kernels per attention layer (k/v scale gathers, k/v
