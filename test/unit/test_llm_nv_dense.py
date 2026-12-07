@@ -134,11 +134,16 @@ class TestTiledPrefillGemv(unittest.TestCase):
   def test_decode_render_unchanged_and_tile_selection(self):
     import hashlib
     from test.unit.test_llm_nv_scan import _render_cuda
-    for tokens, digest in ((1, "c54f88f5be5d2faebb0db55f9960fec0"), (4, "8b2e12c90f2d6a4ec751aaf5ed4f1811")):
-      with self.subTest(tokens=tokens):
-        self.assertEqual(nv_dense._gemv_tile(tokens, 48), {})
-        sink = TestKernelGraphAndRender._build(5120, 48, tokens)
-        self.assertEqual(hashlib.md5(_render_cuda(sink).encode()).hexdigest(), digest)
+    # Q4.24 #2: tokens=1 is untouched; tokens 2..4 default to token-tiled (NV_F16_GEMV_VERIFY_TILE=1), and =0 restores the exact 1x1 render
+    self.assertEqual(nv_dense._gemv_tile(1, 48), {})
+    self.assertEqual(hashlib.md5(_render_cuda(TestKernelGraphAndRender._build(5120, 48, 1)).encode()).hexdigest(),
+                     "c54f88f5be5d2faebb0db55f9960fec0")
+    for tokens in (2, 3, 4):
+      self.assertEqual(nv_dense._gemv_tile(tokens, 48), {"tile_tokens": tokens, "tile_rows": 1})
+    with Context(NV_F16_GEMV_VERIFY_TILE=0):
+      self.assertEqual(nv_dense._gemv_tile(4, 48), {})
+      self.assertEqual(hashlib.md5(_render_cuda(TestKernelGraphAndRender._build(5120, 48, 4)).encode()).hexdigest(),
+                       "8b2e12c90f2d6a4ec751aaf5ed4f1811")
     self.assertEqual(nv_dense._gemv_tile(128, 96), {"tile_tokens": 8, "tile_rows": 8})
     self.assertEqual(nv_dense._gemv_tile(12, 48), {"tile_tokens": 1, "tile_rows": 8})  # 8 doesn't divide 12 tokens
     with Context(NV_F16_GEMV_TOKENS=1, NV_F16_GEMV_ROWS=1): self.assertEqual(nv_dense._gemv_tile(128, 96), {"tile_tokens": 1, "tile_rows": 1})

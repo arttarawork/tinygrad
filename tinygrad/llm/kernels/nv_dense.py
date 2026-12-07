@@ -27,7 +27,7 @@ from typing import cast
 from tinygrad import Tensor, UOp
 from tinygrad.helpers import ALLOW_DEVICE_USAGE, ContextVar
 from tinygrad.engine.realize import capturing
-from tinygrad.dtype import AddrSpace, dtypes, least_upper_dtype
+from tinygrad.dtype import AddrSpace, DType, dtypes, least_upper_dtype
 from tinygrad.uop.ops import AxisType, KernelInfo
 from tinygrad.llm.kernels.amd import Linear, IQ_GRID_SIZES
 from tinygrad.llm.kernels.nv import warp_reduce, iq_grid, f16_dot_lane
@@ -40,9 +40,13 @@ WARP_SIZE, VAL_CHUNK = 32, 4
 # so the outputs are bit-identical to the 1 x 1 kernel. Card knobs, read in the dispatchers (uncached) and passed into the cache key;
 # a value that doesn't divide the call's tokens/rows falls back to 1. Decode (tokens <= 4) keeps its kernel byte for byte.
 NV_F16_GEMV_TOKENS, NV_F16_GEMV_ROWS = ContextVar("NV_F16_GEMV_TOKENS", 8), ContextVar("NV_F16_GEMV_ROWS", 8)
+# Q4.24 #2: tile speculative VERIFY calls (1 < tokens <= 4) across tokens in one warp (tile_tokens=tokens, tile_rows=1) so every
+# weight row streams from DRAM once instead of `tokens` times (bit-identical FMA order to 1x1). 0 = 1x1 decode kernel.
+NV_F16_GEMV_VERIFY_TILE = ContextVar("NV_F16_GEMV_VERIFY_TILE", 1)
 
 def _gemv_tile(tokens:int, out_features:int) -> dict[str, int]:
-  if tokens <= 4: return {}
+  if tokens <= 1: return {}
+  if tokens <= 4: return {"tile_tokens": tokens, "tile_rows": 1} if NV_F16_GEMV_VERIFY_TILE.value else {}
   t, r = NV_F16_GEMV_TOKENS.value, NV_F16_GEMV_ROWS.value
   return {"tile_tokens": t if t > 1 and tokens % t == 0 else 1, "tile_rows": r if r > 1 and out_features % r == 0 else 1}
 
@@ -147,13 +151,16 @@ def nv_f16_gemv(layer:Linear, x:Tensor) -> Tensor|None:
   if symbolic: result = result.shrink(tuple((0, s) for s in (*x.shape[:-1], layer.out_features)))
   return result if layer.bias is None else result + layer.bias
 
-def nv_f16_gemv_raw(weight:Tensor, x:Tensor, out_features:int) -> Tensor:
+def nv_f16_gemv_raw(weight:Tensor, x:Tensor, out_features:int, out_dtype:DType=dtypes.float16) -> Tensor:
   """T4.127b: _nv_f16_gemv_kernel called directly on a weight that isn't one Linear's own dense_weight -- no
   ggml/bias/eligibility checks, for a caller that already has its own prepared fp16 weight and knows this is a
-  small bias=False dense gemv (GatedDeltaNetBlock's ssm_beta+ssm_alpha concatenated weight, prepare_nv_decode).
-  x must already be fp16, 2D (tokens, in_features); weight 2D (out_features, in_features)."""
-  tokens, in_features = cast(int, x.shape[0]), cast(int, x.shape[1])
-  xh = x if x.uop.has_buffer_identity(after_ok=True) else x.contiguous()  # T4.125b: nv_f16_gemv's own dance, fp16-only here
-  out = Tensor.empty(tokens, out_features, dtype=dtypes.float16, device=x.device)
-  fxn = functools.partial(_nv_f16_gemv_kernel, in_features=in_features, out_features=out_features, tokens=tokens, **_gemv_tile(tokens, out_features))
+  small bias=False dense gemv (GatedDeltaNetBlock's ssm_beta+ssm_alpha concatenated weight, PLEModule.key at decode).
+  x may be any (*lead, in_features) shape (cast to fp16 if needed); weight 2D (out_features, in_features)."""
+  in_features = cast(int, x.shape[-1])
+  tokens = cast(int, x.numel()) // in_features
+  xh = x if x.dtype == dtypes.float16 and x.uop.has_buffer_identity(after_ok=True) else \
+    x.contiguous() if x.dtype == dtypes.float16 else x.cast(dtypes.float16).contiguous()
+  out = Tensor.empty(tokens, out_features, dtype=out_dtype, device=x.device)
+  fxn = functools.partial(_nv_f16_gemv_kernel, in_features=in_features, out_features=out_features, tokens=tokens,
+                          **_gemv_tile(tokens, out_features))
   return Tensor.custom_kernel(out, weight.reshape(-1), xh.reshape(tokens, in_features), fxn=fxn)[0]

@@ -1873,6 +1873,8 @@ NV_HC_DOWN_ONE = ContextVar("NV_HC_DOWN_ONE", 1)
 PLE_EMBED_BUF = ContextVar("PLE_EMBED_BUF", 1)  # Q4.7: PLEModule.embed writes a persistent realized buffer; 0 = a fresh Tensor per call
 PLE_PRETOUCH = ContextVar("PLE_PRETOUCH", 1)  # Q4.12: PLETable.from_ref reads the whole table once at load; 0 = pages fault in on first use
 PLE_MLOCK = ContextVar("PLE_MLOCK", 1)  # Q4.27: the pre-load thread also pins the table in RAM (needs PLE_PRETOUCH); 0 = pageable
+# Q4.24 #2: decode/VERIFY PLEModule.key (2048 -> 8192 BF16) on nv_f16_gemv_raw via self.nv_key_w instead of generic matmul; 0 = generic
+NV_PLE_KEY_GEMV = ContextVar("NV_PLE_KEY_GEMV", 1)
 NV_HC_FFN_FOLD = ContextVar("NV_HC_FFN_FOLD", 1)  # Q4.6a: decode/VERIFY expert sum + shared expert + hc combine in one reduce; 0 = two kernels
 HC_GDN_PREP = ContextVar("HC_GDN_PREP", 1)  # Q4.5b: HCGatedDeltaNetBlock's prefill chunk on nv_gdn_prep's kernels; 0 = the generic glue
 
@@ -2240,6 +2242,14 @@ class PLEModule:
 
   nv_key_w: Tensor|None = None  # Q4.5b: key's fp16 copy for the prefill WMMA gemm (prepare_nv; 2048 -> 8192 is past the f16 gemv's 2048 rows)
   def prepare_nv(self) -> None: self.nv_key_w = f16_weight(self.key.weight)
+  def _nv_key_decode(self, emb:Tensor) -> Tensor:
+    if (NV_PLE_KEY_GEMV.value and self.nv_key_w is not None and isinstance(emb.numel(), int)
+        and cast(int, emb.shape[-1]) % 128 == 0 and nv_quant_supported(emb.device)):
+      tokens = cast(int, emb.numel()) // cast(int, emb.shape[-1])
+      if tokens <= NV_SMALL_T:
+        out = nv_f16_gemv_raw(self.nv_key_w, emb, self.key.out_features, out_dtype=dtypes.float32)
+        return out.reshape(*emb.shape[:-1], self.key.out_features)
+    return self.key(emb)
 
   spec_track: Tensor|None = None  # Q4.2: (S,B,H,C) -- a VERIFY run's conv history after each of its first T-1 tokens (GDN's spec_track)
   def __call__(self, res:Tensor, emb:Tensor, start_pos:int|UOp, track:int=0) -> Tensor:
@@ -2250,7 +2260,7 @@ class PLEModule:
     if not hasattr(self, "conv_state"): self.conv_state = Tensor.zeros(B, H, C, dtype=dtypes.float32, device=res.device).clone()
     track = track if isinstance(T, int) and T > 1 else 0
     if track and self.spec_track is None: self.spec_track = Tensor.empty(track, B, H, C, dtype=dtypes.float32, device=res.device)
-    key = k if (k := nv_wmma_f16(self.nv_key_w, emb)) is not None else self.key(emb)
+    key = k if (k := nv_wmma_f16(self.nv_key_w, emb)) is not None else self._nv_key_decode(emb)
     s = (hc_rms(key, self.norm_key["weight"], hc, self.eps) * hc_rms(res, self.norm_query["weight"], hc, self.eps)).sum(-1) / math.sqrt(E)
     gate = (s.sign() * s.abs().maximum(1e-6).sqrt()).sigmoid()                                   # (B,T,hc)
     gated = (self.value(emb).unsqueeze(2) * gate.unsqueeze(-1)).reshape(B, T, C)

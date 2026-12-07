@@ -1,14 +1,16 @@
 """Q4.24 (Lever D): NV decode wins on Qwen4-35B-A3B (CPU / PYTHON emulator / sm_86 render; comparison helpers accept device='NV'):
 (1) NV_Q8_0_U16: read Q8_0 decode weights through set_quantized's uint16 view (17 u16s/block vs 34 byte loads).
+(2) NV_PLE_KEY_GEMV + NV_F16_GEMV_VERIFY_TILE: PLEModule.key on nv_f16_gemv_raw + token-tiled VERIFY gemv (1x weight read).
 """
 import contextlib, re, sys, unittest
 import numpy as np
 from tinygrad import Tensor, Context, dtypes
 from tinygrad.device import Buffer
 from tinygrad.llm.gguf import ggml_data_to_tensor
-from tinygrad.llm.kernels import nv_quant, nv_hc
+from tinygrad.llm.kernels import nv_quant, nv_dense, nv_hc
 from tinygrad.llm.kernels.amd import Linear, Q8_0
-from test.unit.test_llm_nv_quant import _nv_gates_open
+from tinygrad.llm.model import TransformerConfig, PLEConfig, PLEModule
+from test.unit.test_llm_nv_quant import _decode_census, _nv_gates_open
 from test.unit.test_qwen4_decode_glue import _bound_globals, _ph
 from test.unit.test_qwen4_ffn_fusions import _emulated_hc, _raw_any
 
@@ -35,6 +37,40 @@ def compare_q8_0_u16(device:str="PYTHON", T:int=3, O:int=260, I:int=256, seed:in
     with Context(NV_Q8_0_U16=0): want = nv_quant.nv_q8_linear(lin, x)
     assert got is not None and want is not None
     return got.numpy(), want.numpy()
+
+def compare_verify_tile_gemv(device:str="PYTHON", T:int=3, I:int=256, O:int=512, out_dtype=dtypes.float32,
+                             seed:int=0) -> tuple[np.ndarray, np.ndarray]:
+  """Lever #2a: NV_F16_GEMV_VERIFY_TILE=1 (tile_tokens=T, tile_rows=1) vs 0 (1x1) on nv_f16_gemv_raw (bit-identical)."""
+  rng = np.random.default_rng(seed)
+  w_np = rng.standard_normal((O, I)).astype(np.float16)
+  x_np = rng.standard_normal((1, T, I)).astype(np.float32)
+  ctx = _emulated_hc() if device == "PYTHON" else contextlib.nullcontext()
+  with Context(DEV=device), ctx:
+    w = Tensor(w_np, device=device).realize()
+    x = Tensor(x_np, device=device).realize()
+    with Context(NV_F16_GEMV_VERIFY_TILE=1): got = nv_dense.nv_f16_gemv_raw(w, x, O, out_dtype=out_dtype).numpy()
+    with Context(NV_F16_GEMV_VERIFY_TILE=0): want = nv_dense.nv_f16_gemv_raw(w, x, O, out_dtype=out_dtype).numpy()
+    return got, want
+
+def compare_ple_key_gemv(device:str="PYTHON", T:int=3, dim:int=640, hc:int=4, din:int=128, seed:int=0) -> tuple[np.ndarray, np.ndarray]:
+  """Lever #2b: PLEModule._nv_key_decode under NV_PLE_KEY_GEMV=1 vs 0 (fp16 gemv vs generic matmul; hc*dim > 2048)."""
+  rng = np.random.default_rng(seed)
+  cfg = TransformerConfig(num_blocks=1, dim=dim, hidden_dim=dim, n_heads=2, n_kv_heads=1, norm_eps=1e-6, vocab_size=32,
+                          head_dim=64, rope_theta=1e4, rope_dim=64, v_head_dim=64, max_context=32, hc=hc, hc_rank=64)
+  ple_cfg = PLEConfig(layer=0, ngram=2, heads_per_ngram=2, conv_kernel=2, head_dim=din // 2, eos_id=0,
+                      multipliers=(1, 3), offsets=(0, 0), vocab_sizes=(32, 32))
+  w_np = rng.standard_normal((hc * dim, din)).astype(np.float16)
+  emb_np = rng.standard_normal((1, T, din)).astype(np.float32)
+  ctx = _emulated_hc() if device == "PYTHON" else contextlib.nullcontext()
+  gate = _nv_gates_open() if device == "PYTHON" else Context(NV_CUSTOM_QUANT=1)
+  with Context(DEV=device), gate, ctx:
+    ple = PLEModule(cfg, ple_cfg)
+    ple.key.weight = Tensor(w_np, device=device).realize()
+    ple.prepare_nv()
+    emb = Tensor(emb_np, device=device).realize()
+    with Context(NV_PLE_KEY_GEMV=1): got = ple._nv_key_decode(emb).numpy()
+    with Context(NV_PLE_KEY_GEMV=0): want = ple._nv_key_decode(emb).numpy()
+    return got, want
 
 # ******** Unit tests ********
 
@@ -92,5 +128,76 @@ class TestQ80U16(unittest.TestCase):
         # 4 rows * 17 u16 loads = 68 vs 4 rows * 34 u8 loads = 136
         self.assertEqual(len(re.findall(r"\*\(data1_\d+", src16)), 68)
         self.assertEqual(len(re.findall(r"\*\(data1_\d+", src8)), 136)
+
+class TestPLEKeyAndVerifyGemv(unittest.TestCase):
+  """Lever #2 (NV_PLE_KEY_GEMV + NV_F16_GEMV_VERIFY_TILE): PLE key decode gemv + 1x weight read at VERIFY."""
+  @unittest.skipIf(sys.version_info < (3, 12), "PYTHON emulator float16 needs 3.12+")
+  def test_verify_tile_bit_identical_on_emulator(self):
+    for T in (2, 3, 4):
+      for dt in (dtypes.float16, dtypes.float32):
+        with self.subTest(T=T, dtype=dt):
+          got, want = compare_verify_tile_gemv("PYTHON", T=T, I=256, O=64, out_dtype=dt, seed=T)
+          np.testing.assert_array_equal(got, want)
+          self.assertTrue(np.isfinite(got).all() and np.abs(got).max() > 0)
+
+  @unittest.skipIf(sys.version_info < (3, 12), "PYTHON emulator float16 needs 3.12+")
+  def test_ple_key_decode_matches_on_emulator(self):
+    for T in (1, 3):
+      with self.subTest(T=T):
+        got, want = compare_ple_key_gemv("PYTHON", T=T, dim=640, hc=4, din=128, seed=T)
+        self.assertEqual(got.dtype, np.float32)
+        np.testing.assert_allclose(got, want, rtol=2e-3, atol=2e-2)
+        self.assertTrue(np.isfinite(got).all() and np.abs(got).max() > 0)
+
+  def test_ple_launch_census_replaces_generic_matmul(self):
+    rng = np.random.default_rng(9)
+    dim, hc, din = 640, 4, 128  # key.out_features = 2560 > 2048 (past nv_dense_eligible), value = 640 <= 2048
+    cfg = TransformerConfig(num_blocks=1, dim=dim, hidden_dim=dim, n_heads=2, n_kv_heads=1, norm_eps=1e-6, vocab_size=32,
+                            head_dim=64, rope_theta=1e4, rope_dim=64, v_head_dim=64, max_context=32, hc=hc, hc_rank=64)
+    ple_cfg = PLEConfig(layer=0, ngram=2, heads_per_ngram=2, conv_kernel=2, head_dim=din // 2, eos_id=0,
+                      multipliers=(1, 3), offsets=(0, 0), vocab_sizes=(32, 32))
+    for T in (1, 3):
+      with self.subTest(T=T):
+        def census(on:int) -> list[str]:
+          ple = PLEModule(cfg, ple_cfg)
+          ple.key.weight = Tensor(rng.standard_normal((hc * dim, din)).astype(np.float16)).realize()
+          ple.value.weight = Tensor(rng.standard_normal((dim, din)).astype(np.float16)).realize()
+          ple.value.dense_weight = ple.value.weight
+          for d in (ple.norm_key, ple.norm_query, ple.norm_conv): d["weight"] = d["weight"].contiguous().realize()
+          ple.conv1d["weight"] = ple.conv1d["weight"].contiguous().realize()
+          ple.conv_state = Tensor.zeros(1, ple.hist, hc * dim, dtype=dtypes.float32).contiguous().realize()
+          ple.prepare_nv()
+          res = Tensor.empty(1, T, hc * dim, dtype=dtypes.float32)
+          emb = Tensor.empty(1, T, din, dtype=dtypes.float32)
+          with _nv_gates_open(), Context(NV_PLE_KEY_GEMV=on):
+            return _decode_census(ple(res, emb, 1))
+        on, off = census(1), census(0)
+        self.assertEqual(on.count("linear_f16_gemv_nv"), 2, on)
+        self.assertEqual(off.count("linear_f16_gemv_nv"), 1, off)
+        self.assertLessEqual(len(on), len(off), (on, off))
+
+  def test_renders_sm86_ple_key_and_binds_globals(self):
+    from tinygrad.codegen import to_program
+    from tinygrad.renderer.cstyle import CUDARenderer
+    from tinygrad.helpers import DEV
+    from test.unit.test_llm_nv_scan import _render_cuda
+    O, I = 8192, 2048
+    renderer = CUDARenderer(DEV.target("NV", arch="sm_86"))
+    w = _ph((O * I,), dtypes.float16, 1)
+    s1 = nv_dense._nv_f16_gemv_kernel(_ph((1, O), dtypes.float32, 0), w, _ph((1, I), dtypes.float16, 2),
+                                      in_features=I, out_features=O, tokens=1, **nv_dense._gemv_tile(1, O))
+    s3 = nv_dense._nv_f16_gemv_kernel(_ph((3, O), dtypes.float32, 0), w, _ph((3, I), dtypes.float16, 2),
+                                      in_features=I, out_features=O, tokens=3, **nv_dense._gemv_tile(3, O))
+    self.assertEqual(_bound_globals(s1), (0, 1, 2))
+    self.assertEqual(_bound_globals(s3), (0, 1, 2))
+    p3 = to_program(s3, renderer)
+    self.assertEqual(p3.arg.global_size, (O, 1, 1))
+    self.assertEqual(p3.arg.local_size, (32, 1, 1))
+    s2 = nv_dense._nv_f16_gemv_kernel(_ph((2, O), dtypes.float32, 0), w, _ph((2, I), dtypes.float16, 2),
+                                      in_features=I, out_features=O, tokens=2, **nv_dense._gemv_tile(2, O))
+    src1, src2, src3 = _render_cuda(s1), _render_cuda(s2), _render_cuda(s3)
+    self.assertEqual(src3.count("data1_"), src2.count("data1_"))  # T=3 loads weights the same 1x per K-step as T=2 (vectorized half4)
+    self.assertTrue(1 <= src3.count("data1_") - 1 <= 4, src3)
+    self.assertEqual(src3.count("__shfl_xor_sync(0xffffffff"), 3 * src1.count("__shfl_xor_sync(0xffffffff"))
 
 if __name__ == "__main__": unittest.main()
