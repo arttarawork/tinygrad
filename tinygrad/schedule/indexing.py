@@ -5,7 +5,7 @@ from tinygrad.dtype import dtypes, AddrSpace
 from tinygrad.uop.ops import PatternMatcher, UPat, Ops, UOp, resolve, GroupOp, graph_rewrite, sint, AxisType, rewrite_group, broadcast_axes
 from tinygrad.uop.ops import gate_kernel_sink
 from tinygrad.uop.symbolic import symbolic, pm_simplify_valid, pm_drop_and_clauses
-from tinygrad.helpers import argsort, all_same, cpu_profile, PCONTIG, colored, Context, SPEC
+from tinygrad.helpers import argsort, all_same, cpu_profile, PCONTIG, colored, Context, ContextVar, SPEC
 
 @dataclass
 class IndexingContext:
@@ -31,9 +31,23 @@ def realize_srcs(ctx:IndexingContext, rb:UOp) -> None:
   for s in rb.src:
     if s.base.op not in ALWAYS_CONTIGUOUS: ctx.realize_map[s] = None
 
+# Q4.28 #2: debug switch (0 = off) that runs the old unbounded toposort side-by-side with the kernel-boundary-gated walk
+# in fix_store_hazard and realize_store_after_src and asserts identical decisions on every STORE.
+CHECK_STORE_HAZARD_GATE = ContextVar("CHECK_STORE_HAZARD_GATE", 0)
+STORE_BOUNDARY: set[Ops] = {Ops.CONTIGUOUS, Ops.CALL, Ops.FUNCTION}
+_store_hazard_checked = [0, 0]  # [fix_store_hazard, realize_store_after_src] counts while CHECK_STORE_HAZARD_GATE=1
+
+_REALIZE_SKIP: set[Ops] = {Ops.CONTIGUOUS, Ops.AFTER, Ops.CALL, Ops.FUNCTION, Ops.LINEAR, Ops.MSTACK, Ops.MSELECT}
+
 def realize_store_after_src(ctx:IndexingContext, dest:UOp, src:UOp):
   # you don't usually have to do this for assign unless there's a WAR hazard like TestAssign.test_assign_double_diamond_reduce
-  if dest.base in src.toposort(enter_calls=False): ctx.realize_map[src] = None
+  # Q4.28 #2: a WAR hazard only exists within the current unfused kernel (before materialized kernel boundaries).
+  hit = src.op not in _REALIZE_SKIP and dest.base in src.toposort(gate=lambda s: s.op not in STORE_BOUNDARY)
+  if CHECK_STORE_HAZARD_GATE.value:
+    _store_hazard_checked[1] += 1
+    old_hit = src.op not in _REALIZE_SKIP and dest.base in src.toposort(enter_calls=False)
+    assert hit == old_hit, f"realize_store_after_src gate mismatch: new={hit} old={old_hit} src={src.op}"
+  if hit: ctx.realize_map[src] = None
 
 def realize_custom_kernel_srcs(ctx:IndexingContext, c:UOp) -> None:
   for s in c.src[1:]:

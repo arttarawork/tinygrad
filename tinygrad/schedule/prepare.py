@@ -4,7 +4,7 @@ from tinygrad.uop.ops import PatternMatcher, UPat, Ops, UOp, resolve, GroupOp
 from tinygrad.uop.ops import graph_rewrite, rewrite_group, shape_to_shape_arg, ParamArg, identity_element
 from tinygrad.uop.movement import mop_cleanup
 from tinygrad.helpers import prod, getenv, all_int, DEBUG, SPLIT_REDUCEOP, OPENPILOT_HACKS, FLOAT16, argsort
-from tinygrad.schedule.indexing import apply_movement_op
+from tinygrad.schedule.indexing import apply_movement_op, CHECK_STORE_HAZARD_GATE, STORE_BOUNDARY, _store_hazard_checked
 from tinygrad.schedule.allreduce import create_allreduce_function
 from tinygrad.schedule.multi import multi_pm
 
@@ -49,14 +49,35 @@ pm_mops = PatternMatcher([
 # *****************
 # 0. do some cleanup rewrites, mostly copied from the old stuff
 
-def fix_store_hazard(target:UOp, src:UOp):
+def _fix_store_hazard_old(target:UOp, src:UOp) -> UOp|None:
   if (base:=target.base) not in src.toposort(enter_calls=False): return None
-  # PERMUTE and FLIP reorder indices, SHRINK can have overlapping regions when dest is also shrunk
   unsafe = {Ops.PERMUTE, Ops.FLIP} | ({Ops.SHRINK} if target.op_in_backward_slice_with_self(Ops.SHRINK) else set())
   reaches_base: dict[UOp, bool] = {}
   for s in src.toposort(gate=lambda s: s.op is not Ops.CONTIGUOUS):
     reaches_base[s] = s is base or any(reaches_base.get(c) for c in s.src)
     if reaches_base[s] and s.op in unsafe and not (s is target and s.op is Ops.SHRINK): return target.store(src.contiguous())
+  return None
+
+def fix_store_hazard(target:UOp, src:UOp):
+  # Q4.28 #2: no in-place movement-op hazard of this STORE can cross a materialized kernel boundary (CONTIGUOUS/CALL/STORE/FUNCTION).
+  # AFTER(buf, dep) still visits buf=src[0] (catching hazards on target itself) while pruning dep's multi-block dependency history.
+  base = target.base
+  topo = src.toposort(gate=lambda s: s.op not in STORE_BOUNDARY)
+  ret: UOp|None = None
+  if base in topo:
+    # PERMUTE and FLIP reorder indices, SHRINK can have overlapping regions when dest is also shrunk
+    unsafe = {Ops.PERMUTE, Ops.FLIP} | ({Ops.SHRINK} if target.op_in_backward_slice_with_self(Ops.SHRINK) else set())
+    reaches_base: dict[UOp, bool] = {}
+    for s in topo:
+      reaches_base[s] = s is base or any(reaches_base.get(c) for c in s.src)
+      if reaches_base[s] and s.op in unsafe and not (s is target and s.op is Ops.SHRINK):
+        ret = target.store(src.contiguous())
+        break
+  if CHECK_STORE_HAZARD_GATE.value:
+    _store_hazard_checked[0] += 1
+    old = _fix_store_hazard_old(target, src)
+    assert ret is old, f"fix_store_hazard gate mismatch: new={ret is not None} old={old is not None}"
+  return ret
 
 def split_reduceop(reduce:UOp, x:UOp):
   if prod(reduce.shape) == 0: return None
