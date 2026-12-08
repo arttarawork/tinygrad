@@ -12,6 +12,7 @@ from tinygrad.llm.model import TransformerConfig, FFNBlock, ExpertGating
 from tinygrad.llm import model as nv_model
 from test.unit.test_llm_nv_quant import TestKernelGraphAndRender, _decode_census, _nv_gates_open
 from test.unit.test_llm_nv_gemm import _emulated_lane_reduce
+from test.unit.test_qwen4_expert_subwarp import _emu_subwarp_sum
 
 def _emu_dp4a(a:UOp, b:UOp, c:UOp) -> UOp:
   def sbytes(x:UOp) -> list[UOp]: return [(((x.cast(dtypes.uint32) >> (8*i)) & 0xff).cast(dtypes.int32) ^ 0x80) - 0x80 for i in range(4)]
@@ -38,6 +39,7 @@ def _emulated():
   # the shuffles as shared exchanges (one-warp and WARP+LOCAL layouts), dp4a in plain ops, the cached kernel builders bypassed
   with mock.patch.object(nv_quant, "warp_reduce", _emulated_lane_reduce), mock.patch.object(nv_quant, "_nv_dp4a", _emu_dp4a), \
        mock.patch.object(nv_quant, "_nv_byte_perm", _emu_byte_perm), mock.patch.object(nv_quant, "_nv_prmt", _emu_prmt), \
+       mock.patch.object(nv_quant, "_subwarp_sum", _emu_subwarp_sum), \
        mock.patch.object(nv_quant, "_quant_decode_kernel", nv_quant._quant_decode_kernel.__wrapped__), \
        mock.patch.object(nv_quant, "_ffn_act_q8_kernel", nv_quant._ffn_act_q8_kernel.__wrapped__), \
        mock.patch.object(nv_quant, "_q8_quantize_kernel", nv_quant._q8_quantize_kernel.__wrapped__):
