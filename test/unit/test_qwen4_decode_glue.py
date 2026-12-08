@@ -174,6 +174,7 @@ class TestExpertRouting(unittest.TestCase):
 
   @unittest.skipIf(__import__("sys").version_info < (3, 12), "PYTHON emulator float16 needs 3.12+")
   def test_matches_generic_on_emulator(self):
+    from test.unit.test_qwen4_expert_subwarp import _emu_subwarp_sum
     """the whole routed-expert branch (2 tokens = VERIFY-shaped, k=2) on the PYTHON emulator vs NV_EXPERT_GEMV=0: q8 activations, so ~1%"""
     from tinygrad import Context
     from tinygrad.llm.kernels import nv_quant, nv_dense
@@ -189,7 +190,8 @@ class TestExpertRouting(unittest.TestCase):
       want = b._feed_forward(x).numpy()
       with _nv_gates_open(), Context(NV_ACT_DECODE_WARPS=0), mock.patch.object(nv_quant, "warp_reduce", _emulated_lane_reduce), \
            mock.patch.object(nv_quant, "_expert_gate_up_act_kernel", nv_quant._expert_gate_up_act_kernel.__wrapped__), \
-           mock.patch.object(nv_dense, "warp_reduce", _emulated_warp_reduce_one_warp), mock.patch.object(nv_quant, "_nv_dp4a", emu_dp4a):
+           mock.patch.object(nv_dense, "warp_reduce", _emulated_warp_reduce_one_warp), mock.patch.object(nv_quant, "_nv_dp4a", emu_dp4a), \
+           mock.patch.object(nv_quant, "_subwarp_sum", _emu_subwarp_sum):  # Q4.36: the sub-warp expert decode is on by default
         got = b._feed_forward(x).numpy()
     self.assertFalse(np.array_equal(got, want), "the q8 expert path did not run")
     np.testing.assert_allclose(got, want, rtol=0.05, atol=0.05 * np.abs(want).max())
