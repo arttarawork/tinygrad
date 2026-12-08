@@ -20,6 +20,9 @@ NV_HC_COMBINE = ContextVar("NV_HC_COMBINE", 1)  # Q4.6a: the attention-side comb
 # Q4.22 #5: the FFN-side combine (routed expert sum + shared expert + hc_combine) folded into the next block's (or output_norm's) hc_norm_q8_nv;
 # 0 = today's generic combine reduce + separate hc_norm_q8_nv at the start of the next block.
 NV_HC_FFN_COMBINE = ContextVar("NV_HC_FFN_COMBINE", 1)
+# Q4.37a: parallelize hc_norm_q8_nv across (token, stream) blocks (tokens*hc blocks x 16 warps instead of tokens blocks x 32 warps; the hc
+# streams are independent, 100 % bit-identical). 0 = old tokens-block kernel.
+NV_HC_NORM_SPLIT_STREAM = ContextVar("NV_HC_NORM_SPLIT_STREAM", 1)
 
 def hc_mix_geometry_ok(dim:int, hc:int, rank:int) -> bool:
   """whole warps per stream (128 | dim), whole q8 groups in the rank (32 | rank), the inject logits inside one group's 8 lanes"""
@@ -39,15 +42,40 @@ def _q8_stores(q:UOp, scale:UOp, tok:UOp, grp:UOp, wl:UOp, vals:tuple[UOp, ...])
 
 @functools.cache
 def _hc_norm_q8_kernel(q:UOp, scale:UOp, inv:UOp, res:UOp, weight:UOp, new_res:UOp|None=None, y:UOp|None=None, inject:UOp|None=None, *,
-                       tokens:int, hc:int, dim:int, eps:float) -> UOp:
-  """one block per token; virtual warp v (of hc*dim/128) owns words v*32 .. v*32+31, i.e. stream v // (dim/128). Phase 1: each lane's 4
-  squares -> its virtual warp's butterfly sum in shared memory. Phase 2 (after the barrier the LOCAL store implies): a stream's sum of
+                       tokens:int, hc:int, dim:int, eps:float, split_stream:bool=False) -> UOp:
+  """one block per token (or per (token, stream) when split_stream=True and hc > 1: Q4.37a, 4x SM parallelism, bit-identical); virtual warp v
+  owns words v*32 .. v*32+31. Phase 1: each lane's 4 squares -> its virtual warp's butterfly sum in shared memory. Phase 2: a stream's sum of
   sums -> 1/sqrt(mean + eps) (hc_rms's rsqrt as sqrt then reciprocal) -> xn = res * inv * w quantized in place; inv per stream out for
   hc_mix_q8, which recomputes xn rather than reading an fp32 copy of it.
   Q4.6a (new_res, y, inject all given): the hyper-connection combine in front, in model.py hc_combine's order: the residual is
   res + (sum_c y[e, c]) * (2 * sigmoid(inject_s)) with y the producing gemv's split-K partials (tokens, dim, C); it is stored to new_res
   and normed. The partial sum and the combine were two generic kernels in front of this one."""
   wps = dim // 128
+  if split_stream and hc > 1:
+    warps = next(w for w in range(min(32, wps), 0, -1) if wps % w == 0)
+    blk, warp, lane = UOp.range(tokens * hc, 0, AxisType.GLOBAL), UOp.range(warps, 1, AxisType.LOCAL), UOp.range(32, -1, AxisType.WARP)
+    tok, s = blk // hc, blk % hc
+    wsum_buf = UOp.placeholder((wps,), dtypes.float32, slot=50, addrspace=AddrSpace.LOCAL)
+    vws = [j * warps + warp for j in range(wps // warps)]
+    def load_s(vw:UOp, i:int) -> UOp:
+      e_s = (vw * 32 + lane) * 4 + i
+      x = res[tok, s * dim + e_s].load().float()
+      if y is None or inject is None: return x
+      ysum = sum((y[tok, e_s, c].load() for c in range(cast(int, y.shape[-1]))), UOp.const(0, dtypes.float32))
+      return x + ysum * (inject[tok, s].load().sigmoid() * 2)
+    vals = [tuple(load_s(vw, i) for i in range(4)) for vw in vws]
+    res_stores = [] if new_res is None else [new_res[tok, s * dim + (vw * 32 + lane) * 4 + i].store(x)
+                                             for vw, v in zip(vws, vals) for i, x in enumerate(v)]
+    phase1 = UOp.group(*(wsum_buf[vw.valid(lane.eq(0))].store(warp_reduce(sum((x * x for x in v), UOp.const(0, dtypes.float32)), full_wave=True))
+                         for vw, v in zip(vws, vals)))
+    wsum = wsum_buf.after(phase1)
+    total = sum((wsum[j].load() for j in range(wps)), UOp.const(0, dtypes.float32))
+    r = ((total * (1.0 / dim)) + eps).sqrt().reciprocal()
+    stores = [inv[tok, s.valid(warp.eq(0) & lane.eq(0))].store(r), *res_stores]
+    for vw, v in zip(vws, vals):
+      word = (s * wps + vw) * 32 + lane
+      stores += _q8_stores(q, scale, tok, word // 8, lane % 8, tuple(x * r * weight[word * 4 + i].load() for i, x in enumerate(v)))
+    return UOp.group(*stores).end(lane, warp, blk).sink(arg=KernelInfo(name="hc_norm_q8_nv", opts_to_apply=()))
   V = hc * wps
   warps = next(w for w in range(min(32, V), 0, -1) if V % w == 0)
   tok, warp, lane = UOp.range(tokens, 0, AxisType.GLOBAL), UOp.range(warps, 1, AxisType.LOCAL), UOp.range(32, -1, AxisType.WARP)
@@ -119,6 +147,9 @@ NV_HC_UP_MIX_COOP = ContextVar("NV_HC_UP_MIX_COOP", 1)
 # Q4.30: tile tokens > 1 inside hc_up_mix_nv (blk = groups, loop tokens inside each stream) so up weights stream from DRAM once per call
 # instead of once per token (T4.132 / Q4.24 #2c). 0 = old tokens*groups grid.
 NV_HC_UP_MIX_TILE = ContextVar("NV_HC_UP_MIX_TILE", 1)
+# Q4.37b: gate hc_up_mix_nv's redundant per-subwarp stores (mixed, mixed16, sm on g == 0; sq on lane < 8; ss on lane == 0) instead of
+# all 8 lanes / 32 lanes writing identical values (100 % bit-identical). 0 = old ungated stores.
+NV_HC_UP_MIX_GATE = ContextVar("NV_HC_UP_MIX_GATE", 1)
 UP_MIX_RANK, UP_MIX_WARPS = 256, 8  # 8 q8 groups of act = 8 lanes per up row; 8 warps x 4 elements = one 32-element q8 group of mixed
 
 def hc_up_mix_ok(rank:int, dim:int, ggml_type:int|None) -> bool:
@@ -135,7 +166,8 @@ def _sum8(val:UOp) -> UOp:
 
 @functools.cache
 def _hc_up_mix_kernel(mixed:UOp, q:UOp, scale:UOp, partials:UOp, raw:UOp, res:UOp, inv:UOp, weight:UOp, *rest:UOp, tokens:int, hc:int,
-                      dim:int, C:int, ggml_type:int, n_inject:int, fp16:bool, coop:bool=True, tile:bool=True) -> UOp:
+                      dim:int, C:int, ggml_type:int, n_inject:int, fp16:bool, coop:bool=True, tile:bool=True,
+                      gate_stores:bool=False) -> UOp:
   """one block per 32-element group of mixed (or per (token, group) when tile=False / tokens==1), 8 warps. rest = [mixed16 if fp16] +
   [inject if n_inject] (inject LAST: see _hc_lo_q8_kernel). (1) thread t: act[t] = silu(sum_c partials[t, c] / hc) into shared memory
   (hc_lo_q8's values), and the inject logits; (2) Q4.16 (coop=True): each warp cooperatively quantizes its own 32-element group of act into
@@ -164,8 +196,10 @@ def _hc_up_mix_kernel(mixed:UOp, q:UOp, scale:UOp, partials:UOp, raw:UOp, res:UO
       pack_stores = []
       for t in range(tokens):
         wscale = (warp_reduce(act_vs[t].abs(), maximum=True, full_wave=True) / 127).maximum(1e-8)
-        pack_stores += [sq[t, warp, g].store(_q8_pack(tuple(sa[t, warp * 32 + g * 4 + i].load() for i in range(4)), wscale)),
-                        ss[t, warp].store(wscale)]
+        sq_g = lane.valid(lane < 8) if gate_stores else g
+        ss_w = warp.valid(lane.eq(0)) if gate_stores else warp
+        pack_stores += [sq[t, warp, sq_g].store(_q8_pack(tuple(sa[t, warp * 32 + g * 4 + i].load() for i in range(4)), wscale)),
+                        ss[t, ss_w].store(wscale)]
       pack_done = UOp.group(*pack_stores).barrier()
       sq, ss = sq.after(pack_done), ss.after(pack_done)
       xs_t = [ss[t, g].load() for t in range(tokens)]
@@ -188,11 +222,12 @@ def _hc_up_mix_kernel(mixed:UOp, q:UOp, scale:UOp, partials:UOp, raw:UOp, res:UO
         gate = sum((_sum8(group_dot(t, i, g, xwords_t[t], xs_t[t])),), UOp.const(0, dtypes.float32))
         accs[t] = accs[t] + res[t, i].load().float() * inv[t, s].load() * wi * gate.sigmoid()
     vals = [a / hc for a in accs]
+    e_st, el_st = (e.valid(g.eq(0)), el.valid(g.eq(0))) if gate_stores else (e, el)
     for t in range(tokens):
-      stores.append(mixed[t, e].store(vals[t]))
-      if mixed16 is not None: stores.append(mixed16[t, e].store(vals[t].cast(dtypes.float16)))
+      stores.append(mixed[t, e_st].store(vals[t]))
+      if mixed16 is not None: stores.append(mixed16[t, e_st].store(vals[t].cast(dtypes.float16)))
     sm = UOp.placeholder((tokens, 32), dtypes.float32, slot=41, addrspace=AddrSpace.LOCAL)
-    sm = sm.after(UOp.group(*(sm[t, el].store(vals[t]) for t in range(tokens))).barrier())
+    sm = sm.after(UOp.group(*(sm[t, el_st].store(vals[t]) for t in range(tokens))).barrier())
     if coop:
       wl = lane.minimum(7)
       for t in range(tokens):
@@ -221,8 +256,10 @@ def _hc_up_mix_kernel(mixed:UOp, q:UOp, scale:UOp, partials:UOp, raw:UOp, res:UO
     wscale = (warp_reduce(act_v.abs(), maximum=True, full_wave=True) / 127).maximum(1e-8)
     sq = UOp.placeholder((UP_MIX_WARPS, 8), dtypes.uint32, slot=42, addrspace=AddrSpace.LOCAL)
     ss = UOp.placeholder((UP_MIX_WARPS,), dtypes.float32, slot=43, addrspace=AddrSpace.LOCAL)
-    pack_done = UOp.group(sq[warp, g].store(_q8_pack(tuple(sa[warp * 32 + g * 4 + i].load() for i in range(4)), wscale)),
-                          ss[warp].store(wscale)).barrier()
+    sq_g = lane.valid(lane < 8) if gate_stores else g
+    ss_w = warp.valid(lane.eq(0)) if gate_stores else warp
+    pack_done = UOp.group(sq[warp, sq_g].store(_q8_pack(tuple(sa[warp * 32 + g * 4 + i].load() for i in range(4)), wscale)),
+                          ss[ss_w].store(wscale)).barrier()
     sq, ss = sq.after(pack_done), ss.after(pack_done)
     xs = ss[g].load()
     xwords = [sq[g, w].load() for w in range(8)]
@@ -238,10 +275,11 @@ def _hc_up_mix_kernel(mixed:UOp, q:UOp, scale:UOp, partials:UOp, raw:UOp, res:UO
     gate = sum((_sum8(group_dot(tok, i, g, xwords, xs)),), UOp.const(0, dtypes.float32))  # hc_mix_q8's split-K sum over C = 1
     return res[tok, i].load().float() * inv[tok, s].load() * weight[i].load() * gate.sigmoid()
   value = sum((stream(s) for s in range(hc)), UOp.const(0, dtypes.float32)) / hc
-  stores.append(mixed[tok, e].store(value))
-  if mixed16 is not None: stores.append(mixed16[tok, e].store(value.cast(dtypes.float16)))
+  e_st, el_st = (e.valid(g.eq(0)), el.valid(g.eq(0))) if gate_stores else (e, el)
+  stores.append(mixed[tok, e_st].store(value))
+  if mixed16 is not None: stores.append(mixed16[tok, e_st].store(value.cast(dtypes.float16)))
   sm = UOp.placeholder((32,), dtypes.float32, slot=41, addrspace=AddrSpace.LOCAL)
-  sm = sm.after(sm[el].store(value).barrier())
+  sm = sm.after(sm[el_st].store(value).barrier())
   if coop:
     gscale = (warp_reduce(sm[lane].load().abs(), maximum=True, full_wave=True) / 127).maximum(1e-8)
     wl = lane.minimum(7)
@@ -269,7 +307,8 @@ def hc_up_mix(down_partials:Tensor, up:Linear, res:Tensor, inv:Tensor, weight:Te
   extra = ([Tensor.empty(tokens, dim, dtype=dtypes.float16, device=d)] if fp16 else []) + \
           ([Tensor.empty(tokens, n_inject, dtype=dtypes.float32, device=d)] if n_inject else [])
   fxn = functools.partial(_hc_up_mix_kernel, tokens=tokens, hc=hc, dim=dim, C=C, ggml_type=cast(int, up.ggml_type), n_inject=n_inject,
-                          fp16=fp16, coop=bool(NV_HC_UP_MIX_COOP.value), tile=bool(NV_HC_UP_MIX_TILE.value))
+                          fp16=fp16, coop=bool(NV_HC_UP_MIX_COOP.value), tile=bool(NV_HC_UP_MIX_TILE.value),
+                          gate_stores=bool(NV_HC_UP_MIX_GATE.value))
   got = Tensor.custom_kernel(*outs, down_partials, Tensor(w.uop.buf_uop), res, inv, weight, *extra, fxn=fxn)
   m16 = got[8] if fp16 else None
   return (got[8] if want_fp16 else got[0]), got[1], got[2], (m16 if keep_fp16 and not want_fp16 else None), (got[-1] if n_inject else None)
@@ -282,7 +321,8 @@ def hc_norm_q8(res:Tensor, weight:Tensor, hc:int, eps:float) -> tuple[Tensor, Te
   d = res.device
   outs = [Tensor.empty(tokens, C // 32, 8, dtype=dtypes.uint32, device=d), Tensor.empty(tokens, C // 32, dtype=dtypes.float32, device=d),
           Tensor.empty(tokens, hc, dtype=dtypes.float32, device=d)]
-  q, scale, inv = _run(functools.partial(_hc_norm_q8_kernel, tokens=tokens, hc=hc, dim=C // hc, eps=eps), outs, res, weight)
+  q, scale, inv = _run(functools.partial(_hc_norm_q8_kernel, tokens=tokens, hc=hc, dim=C // hc, eps=eps,
+                                         split_stream=bool(NV_HC_NORM_SPLIT_STREAM.value)), outs, res, weight)
   return q, scale, inv
 
 def hc_combine_norm_q8(res:Tensor, y_partials:Tensor, inject:Tensor, weight:Tensor, hc:int, eps:float) -> tuple[Tensor, Tensor, Tensor, Tensor]:
@@ -293,7 +333,8 @@ def hc_combine_norm_q8(res:Tensor, y_partials:Tensor, inject:Tensor, weight:Tens
   outs = [Tensor.empty(tokens, C // 32, 8, dtype=dtypes.uint32, device=d), Tensor.empty(tokens, C // 32, dtype=dtypes.float32, device=d),
           Tensor.empty(tokens, hc, dtype=dtypes.float32, device=d)]
   got = Tensor.custom_kernel(*outs, res, weight, Tensor.empty(tokens, C, dtype=dtypes.float32, device=d), y_partials, inject,
-                             fxn=functools.partial(_hc_norm_q8_kernel, tokens=tokens, hc=hc, dim=C // hc, eps=eps))
+                             fxn=functools.partial(_hc_norm_q8_kernel, tokens=tokens, hc=hc, dim=C // hc, eps=eps,
+                                                   split_stream=bool(NV_HC_NORM_SPLIT_STREAM.value)))
   return got[5], got[0], got[1], got[2]
 
 @functools.cache
