@@ -214,7 +214,7 @@ def _qsa_pick(cells:UOp, valid:UOp|None, bits:UOp, start_pos:int|UOp, pool:int, 
       # the gates are `j < limit` only: a gate on in_smem itself lets the index simplifier (uop_given_valid) fold in_smem inside the loop
       # bound of `j`'s RANGE, which then renders as two loops with one id and unclosed braces
       n_sm, n_gl = in_smem.where(n_surv, 0), in_smem.where(0, n_vis)
-      def sample_smem(j:UOp) -> UOp: return (j < n_sm).where(sv_bits[(j & (cap - 1)).valid(j < n_sm)].load(), score(j, n_gl))
+      def sample_smem(j:UOp, lim:UOp|None=None) -> UOp: return (j < n_sm).where(sv_bits[(j & (cap - 1)).valid(j < n_sm)].load(), score(j, n_gl))
       def steps_smem(width:int) -> int|UOp: return in_smem.where(((n_surv - 1) & (cap - 1)) // width + 1, steps(width))
       sample, n_steps = sample_smem, steps_smem
     tot = count_ge([v + (i << lo) for i in (1, 2, 3)])
