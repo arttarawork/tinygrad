@@ -1,7 +1,8 @@
-"""Q4.35: qsa_pick_nv / qsa_bitmap_nv shared-memory survivor compaction (NV_QSA_PICK_SMEM=1) -- bit-identical vs NV_QSA_PICK_SMEM=0 across
-exact switch-over (4096 and 4097 survivors), tie groups straddling 4096, adversarial all-equal global fallback, pass-0 compaction (<= 4096),
-and prefill bitmap; sm_86 CUDA render at 262k/393k + reusable DEV=NV card check helpers."""
-import functools, re, unittest
+"""Q4.40: qsa_pick_nv / qsa_bitmap_nv shared-memory survivor compaction (NV_QSA_PICK_SMEM=1) -- bit-identical vs NV_QSA_PICK_SMEM=0 across
+exact switch-over (4096 and 4097 survivors), tie groups straddling 4096, adversarial all-equal global fallback, small fills (every visible
+pool survives the compaction), and prefill bitmap; sm_86 CUDA render + nvrtc compile at 262k/393k (bound and int start_pos) + reusable
+DEV=NV card check helpers."""
+import functools, os, re, shutil, unittest
 from unittest import mock
 import numpy as np
 from tinygrad import Context, Tensor, UOp, dtypes
@@ -108,18 +109,18 @@ class TestQSAPickSmemEmulator(unittest.TestCase):
     return emulated(warps)
 
   def test_decode_switchover_ties_and_pass0(self):
-    # Hits every edge case at full PICK_SMEM_CAP=4096: exact 4096 (compacts), 4097 (global), tie straddling 4096 (global), all-equal (global),
-    # realistic <4096 (compacts), pass-0 exact 4096, pass-0 2k (500 pools), pass-0 below budget (100 pools), pass-0 zero pools (0).
+    # Every edge case at full PICK_SMEM_CAP=4096: exact 4096 (compacts), 4097 (global), tie straddling 4096 (global), all-equal (global),
+    # realistic <4096 (compacts), small fills where every visible pool survives: 4096, 500, 100 (below budget), 0 pools.
     cases = [
       ("exact_4096",        4608, 18400, 1, 512),  # n_vis = 4600, c_surv == 4096 -> pass-6 smem compact
       ("exact_4097",        4608, 18400, 1, 512),  # n_vis = 4600, c_surv == 4097 -> global fallback
       ("straddle_tie",      4608, 18400, 1, 512),  # 300 strict + 4200 ties straddling 4096 -> global fallback
       ("all_equal",         4608, 18400, 1, 512),  # all 4600 equal -> global fallback
       ("realistic_compact", 4608, 18400, 2, 512),  # n_vis = 4600, 1200 survivors, T=2 -> pass-6 smem compact
-      ("pass0_ties",        4096, 16383, 1, 512),  # n_vis == 4096 exact -> pass-0 smem
-      ("pass0_ties",         512,  2000, 2, 512),  # n_vis == 500 (2k fill), T=2 -> pass-0 smem
-      ("pass0_ties",         256,   400, 2, 512),  # n_vis == 100 < n_top (below budget) -> pass-0 smem
-      ("zero_scores",        256,     0, 2, 512),  # n_vis == 0 (zero complete pools) -> pass-0 smem
+      ("pass0_ties",        4096, 16383, 1, 512),  # n_vis == 4096 exact -> smem
+      ("pass0_ties",         512,  2000, 2, 512),  # n_vis == 500 (2k fill), T=2 -> smem
+      ("pass0_ties",         256,   400, 2, 512),  # n_vis == 100 < n_top (below budget) -> smem
+      ("zero_scores",        256,     0, 2, 512),  # n_vis == 0 (zero complete pools) -> smem
       ("zero_scores",       4608, 18400, 1, 512),  # n_vis == 4600 all zeros -> global fallback
     ]
     with Context(DEV="PYTHON"), self._emu(2):
@@ -147,6 +148,11 @@ class TestQSAPickSmemEmulator(unittest.TestCase):
       for i, (mode, NP, sp, T) in enumerate(cases):
         with self.subTest(mode=mode, NP=NP, sp=sp, T=T):
           got, want = compare_qsa_bitmap_smem("PYTHON", T=T, NP=NP, sp=sp, pool=4, n_top=512, mode=mode, seed=200 + i)
+          np.testing.assert_array_equal(got, want)
+      # bound start_pos and token count Variables, as the model's qsa_bitmap passes them (compacts, then the global fallback)
+      for i, mode in enumerate(("exact_4096", "exact_4097")):
+        with self.subTest(bound=True, mode=mode):
+          got, want = compare_qsa_bitmap_smem("PYTHON", T=1, NP=4608, sp=18400, pool=4, n_top=512, mode=mode, seed=250 + i, max_ctx=18432, Tm=2)
           np.testing.assert_array_equal(got, want)
 
 
@@ -201,44 +207,56 @@ def _assert_valid_cuda_scopes(src:str) -> None:
     scopes[-1].update(lhs_decl)
 
 
+_CASES = [(kind, T, max_ctx, bound) for max_ctx in (262144, 393216) for bound in (True, False)
+          for kind, T in (("decode", 1), ("decode", 3), ("decode", 4), ("bitmap", 128))]
+
+@functools.cache
+def _render(kind:str, T:int, max_ctx:int, bound:bool) -> tuple[str, tuple[int, ...]]:
+  """sm_86 CUDA source + global slots of the smem kernel as the model builds it: start_pos the bound Variable (kernel_var) or an int, the
+  bitmap's token count a Variable 1..128 when bound (else T rows)"""
+  from tinygrad.codegen import full_rewrite_to_sink, pm_to_program
+  from tinygrad.helpers import DEV
+  from tinygrad.llm.kernels.amd import kernel_var
+  from tinygrad.renderer.cstyle import CUDARenderer
+  from tinygrad.uop.ops import Ops, PatternMatcher, graph_rewrite
+  with mock.patch("tinygrad.runtime.support.compiler_cuda._get_server", return_value=None):
+    ren = CUDARenderer(DEV.target("NV", arch="sm_86"))
+  NPpad = -(-((max_ctx + 128) // 4) // 2048) * 2048
+  sp = kernel_var(UOp.variable("start_pos", 0, max_ctx - 1)) if bound else 190000
+  if kind == "decode":
+    S = 512 * 4 + 3
+    sink = nv_qsa._qsa_pick_kernel(UOp.placeholder((T, S), dtypes.int32, slot=0), UOp.placeholder((T, S), dtypes.bool, slot=1),
+                                   UOp.placeholder((T, NPpad), dtypes.int32, slot=2), start_pos=sp, pool=4, n_top=512, smem=True)
+  else:
+    rows = kernel_var(UOp.variable("toks", 1, T)) if bound else T
+    sink = nv_qsa._qsa_bitmap_kernel(UOp.placeholder((T, NPpad // 32), dtypes.uint32, slot=0), UOp.placeholder((T, NPpad), dtypes.int32, slot=1),
+                                     start_pos=sp, pool=4, n_top=512, rows=rows, end=sp + rows, smem=True)
+  full = full_rewrite_to_sink(sink, ren)
+  pi = ProgramInfo.from_sink(full, ren.target)
+  prg = graph_rewrite(UOp(Ops.PROGRAM, src=(full,), arg=pi), PatternMatcher([p for p in pm_to_program.patterns if p[1].__name__ != "do_compile"]),
+                      ctx=ren)
+  return next(u.arg for u in prg.src if u.op is Ops.SOURCE), pi.globals
+
 class TestQSAPickSmemRender(unittest.TestCase):
   def test_sm86_render_262k_and_393k(self):
-    from tinygrad.codegen import full_rewrite_to_sink, pm_to_program
-    from tinygrad.helpers import DEV
-    from tinygrad.llm.kernels.amd import kernel_var
-    from tinygrad.renderer.cstyle import CUDARenderer
-    from tinygrad.uop.ops import Ops, PatternMatcher, graph_rewrite
-    with mock.patch("tinygrad.runtime.support.compiler_cuda._get_server", return_value=None):
-      ren = CUDARenderer(DEV.target("NV", arch="sm_86"))
-    pm_no_compile = PatternMatcher([pat for pat in pm_to_program.patterns if pat[1].__name__ != "do_compile"])
-    def render_and_globals(sink:UOp) -> tuple[str, tuple[int, ...]]:
-      full = full_rewrite_to_sink(sink, ren)
-      pi = ProgramInfo.from_sink(full, ren.target)
-      prg = graph_rewrite(UOp(Ops.PROGRAM, src=(full,), arg=pi), pm_no_compile, ctx=ren)
-      return next(u.arg for u in prg.src if u.op is Ops.SOURCE), pi.globals
-    for max_ctx, NP in ((262144, 65664), (393216, 98432)):
-      NPpad = -(-NP // 2048) * 2048
-      sp = kernel_var(UOp.variable("start_pos", 0, max_ctx - 1))
-      rows = kernel_var(UOp.variable("toks", 1, 128))
-      for T in (1, 3):
-        with self.subTest(kind="decode", T=T, max_ctx=max_ctx):
-          S = 512 * 4 + 3
-          sink = nv_qsa._qsa_pick_kernel(UOp.placeholder((T, S), dtypes.int32, slot=0), UOp.placeholder((T, S), dtypes.bool, slot=1),
-                                         UOp.placeholder((T, NPpad), dtypes.int32, slot=2), start_pos=sp, pool=4, n_top=512, smem=True)
-          src, globs = render_and_globals(sink)
-          self.assertEqual(globs, (0, 1, 2))
-          self.assertIn("__shared__ __align__(16) int", src)
-          self.assertIn(f"[{PICK_SMEM_CAP}]", src)
-          self.assertIn("__shfl_sync", src)
-          _assert_valid_cuda_scopes(src)
-      with self.subTest(kind="bitmap", max_ctx=max_ctx):
-        sink = nv_qsa._qsa_bitmap_kernel(UOp.placeholder((128, NPpad // 32), dtypes.uint32, slot=0),
-                                         UOp.placeholder((128, NPpad), dtypes.int32, slot=1),
-                                         start_pos=sp, pool=4, n_top=512, rows=rows, end=sp + rows, smem=True)
-        src, globs = render_and_globals(sink)
-        self.assertEqual(globs, (0, 1))
+    for kind, T, max_ctx, bound in _CASES:
+      with self.subTest(kind=kind, T=T, max_ctx=max_ctx, bound=bound):
+        src, globs = _render(kind, T, max_ctx, bound)
+        self.assertEqual(globs, (0, 1, 2) if kind == "decode" else (0, 1))
+        self.assertIn("__shared__ __align__(16) int", src)
         self.assertIn(f"[{PICK_SMEM_CAP}]", src)
+        self.assertIn("__shfl_sync", src)
         _assert_valid_cuda_scopes(src)
+
+@unittest.skipIf(shutil.which("docker") is None or os.environ.get("NVRTC_GATE", "1") == "0", "nvrtc runs in the docker compile lane")
+class TestQSAPickSmemCompile(unittest.TestCase):
+  def test_nvrtc_compiles(self):
+    from tinygrad.helpers import DEV
+    from tinygrad.renderer.cstyle import CUDARenderer
+    compiler = CUDARenderer(DEV.target("NV", arch="sm_86")).compiler
+    for kind, T, max_ctx, bound in _CASES:
+      with self.subTest(kind=kind, T=T, max_ctx=max_ctx, bound=bound):
+        self.assertGreater(len(compiler.compile(_render(kind, T, max_ctx, bound)[0])), 0)
 
 
 if __name__ == "__main__":
