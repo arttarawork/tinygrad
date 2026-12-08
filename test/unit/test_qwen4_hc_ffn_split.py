@@ -33,9 +33,9 @@ class TestHCFFNSplitEmulator(unittest.TestCase):
   def test_ffn_combine_split_bit_identical(self):
     from test.unit.test_llm_nv_norm import _emulated_warp_reduce
     cases = [
-      (1, 256, 4, 8, 1, 2, True,  False),
-      (3, 256, 4, 8, 1, 2, True,  False),
-      (4, 256, 4, 8, 1, 2, True,  True),
+      (1, 256, 4, 8, 1, 2, True, False),
+      (3, 256, 4, 8, 1, 2, True, False),
+      (4, 256, 4, 8, 1, 2, True, True),
       (3, 256, 4, 8, 2, 0, False, False),
       (3, 256, 4, 8, 1, 2, False, False),
     ]
