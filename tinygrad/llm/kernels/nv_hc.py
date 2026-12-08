@@ -24,6 +24,10 @@ NV_HC_FFN_COMBINE = ContextVar("NV_HC_FFN_COMBINE", 1)
 # streams are independent). 0 = old tokens-block kernel. Bit-identical without the combine; with it (hc_combine_norm_q8) the card's compiler
 # rounds a stream's sum of squares differently in rare cases: scale / inv differ by 1 ulp (round 44, logs/qwen4/round44/q437_grid.py).
 NV_HC_NORM_SPLIT_STREAM = ContextVar("NV_HC_NORM_SPLIT_STREAM", 1)
+# Q4.38: parallelize hc_ffn_combine_norm_q8_nv across (token, stream) blocks (tokens*hc blocks x 16 warps instead of tokens blocks x 32 warps).
+# Each thread computes its own 4 ffn_y elements directly in registers (no fy_buf[2048] smem or phase-0 barrier); 0 = old tokens-block kernel.
+# Same 1-ulp FMA caveat as NV_HC_NORM_SPLIT_STREAM when nvcc contracts res + ffn_y * inj_s differently.
+NV_HC_FFN_SPLIT_STREAM = ContextVar("NV_HC_FFN_SPLIT_STREAM", 1)
 
 def hc_mix_geometry_ok(dim:int, hc:int, rank:int) -> bool:
   """whole warps per stream (128 | dim), whole q8 groups in the rank (32 | rank), the inject logits inside one group's 8 lanes"""
@@ -340,15 +344,47 @@ def hc_combine_norm_q8(res:Tensor, y_partials:Tensor, inject:Tensor, weight:Tens
 
 @functools.cache
 def _hc_ffn_combine_norm_q8_kernel(new_res:UOp, q:UOp, scale:UOp, inv:UOp, res:UOp, x_down:UOp, probs:UOp, inject:UOp, weight:UOp,
-                                   *rest:UOp, tokens:int, hc:int, dim:int, k:int, Cd:int, Cs:int, has_sg:bool, eps:float) -> UOp:
+                                   *rest:UOp, tokens:int, hc:int, dim:int, k:int, Cd:int, Cs:int, has_sg:bool, eps:float,
+                                   split_stream:bool=False) -> UOp:
   """Q4.22 #5: FFN hc_combine (sum_ki (sum_c x_down[ki, c]) * probs[ki] + (sum_c shexp[c]) * sg, added to each hc stream scaled by
   2*sigmoid(inject_s)) fused with the next mixer's hc_norm_q8_nv. Phase 0 cooperatively computes ffn_y[0..dim-1] once across the block into
-  shared memory so the hc streams reuse it instead of repeating k+1 global reads per stream; phases 1-2 match _hc_norm_q8_kernel bit-for-bit."""
+  shared memory so the hc streams reuse it instead of repeating k+1 global reads per stream; phases 1-2 match _hc_norm_q8_kernel bit-for-bit.
+  Q4.38 split_stream: one block per (token, stream) (tokens*hc blocks x wps warps), computing each lane's 4 ffn_y elements directly in
+  registers (no fy_buf shared memory, 1 fewer barrier, 4x SM parallelism; bit-identical up to 1 ulp compiler FMA rounding on NV)."""
   C = hc * dim
-  new_res, q, scale, inv = new_res.reshape(tokens, C), q.reshape(tokens, C // 32, 8), scale.reshape(tokens, C // 32), inv.reshape(tokens, hc)
+  new_res, q, scale = new_res.reshape(tokens, C), q.reshape(tokens, C // 32, 8), scale.reshape(tokens, C // 32)
   shexp = rest[0] if Cs else None
   sg = rest[1] if (Cs and has_sg) else None
   wps = dim // 128
+  if split_stream:
+    warps = next(w for w in range(min(32, wps), 0, -1) if wps % w == 0)
+    blk, warp, lane = UOp.range(tokens * hc, 0, AxisType.GLOBAL), UOp.range(warps, 1, AxisType.LOCAL), UOp.range(32, -1, AxisType.WARP)
+    tok, s = blk // hc, blk % hc
+    wsum_buf = UOp.placeholder((wps,), dtypes.float32, slot=50, addrspace=AddrSpace.LOCAL)
+    def ffn_elem_s(e:UOp) -> UOp:
+      routed = sum((sum((x_down[tok * k + ki, e, c].load() for c in range(Cd)), UOp.const(0, dtypes.float32)) * probs[tok, ki].load()
+                    for ki in range(k)), UOp.const(0, dtypes.float32))
+      if shexp is None: return routed
+      sh = sum((shexp[tok, e, c].load() for c in range(Cs)), UOp.const(0, dtypes.float32))
+      if sg is not None: sh = sh * sg[tok, 0].load()
+      return routed + sh
+    inj_s = inject[tok, s].load().sigmoid() * 2
+    vws = [j * warps + warp for j in range(wps // warps)]
+    vals = [tuple(res[tok, s * dim + (vw * 32 + lane) * 4 + i].load().float() + ffn_elem_s((vw * 32 + lane) * 4 + i) * inj_s
+                  for i in range(4)) for vw in vws]
+    res_stores = [new_res[tok, s * dim + (vw * 32 + lane) * 4 + i].store(x) for vw, v in zip(vws, vals) for i, x in enumerate(v)]
+    phase1 = UOp.group(*(wsum_buf[vw.valid(lane.eq(0))].store(warp_reduce(sum((x*x for x in v), UOp.const(0, dtypes.float32)), full_wave=True))
+                         for vw, v in zip(vws, vals))).barrier()
+    wsum = wsum_buf.after(phase1)
+    total = sum((wsum[j].load() for j in range(wps)), UOp.const(0, dtypes.float32))
+    rinv = ((total * (1.0 / dim)) + eps).sqrt().reciprocal()
+    inv_flat = inv.reshape(tokens * hc)
+    stores = [inv_flat[blk.valid(warp.eq(0) & lane.eq(0))].store(rinv), *res_stores]
+    for vw, v in zip(vws, vals):
+      word = (s * wps + vw) * 32 + lane
+      stores += _q8_stores(q, scale, tok, word // 8, lane % 8, tuple(x * rinv * weight[word * 4 + i].load() for i, x in enumerate(v)))
+    return UOp.group(*stores).end(lane, warp, blk).sink(arg=KernelInfo(name="hc_ffn_combine_norm_q8_nv", opts_to_apply=()))
+  inv = inv.reshape(tokens, hc)
   V = hc * wps
   warps = next(w for w in range(min(32, V), 0, -1) if V % w == 0)
   tok, warp, lane = UOp.range(tokens, 0, AxisType.GLOBAL), UOp.range(warps, 1, AxisType.LOCAL), UOp.range(32, -1, AxisType.WARP)
@@ -412,7 +448,8 @@ def hc_ffn_combine_norm_q8(res:Tensor, x_down:Tensor, probs:Tensor, inject:Tenso
     if sg is not None:
       has_sg = True
       extra.append(sg if sg.dtype == dtypes.float32 and sg.uop.has_buffer_identity(after_ok=True) else sg.float().contiguous())
-  fxn = functools.partial(_hc_ffn_combine_norm_q8_kernel, tokens=tokens, hc=hc, dim=dim, k=k, Cd=Cd, Cs=Cs, has_sg=has_sg, eps=eps)
+  fxn = functools.partial(_hc_ffn_combine_norm_q8_kernel, tokens=tokens, hc=hc, dim=dim, k=k, Cd=Cd, Cs=Cs, has_sg=has_sg, eps=eps,
+                          split_stream=bool(NV_HC_FFN_SPLIT_STREAM.value))
   got = Tensor.custom_kernel(*outs, res, x_down, probs_b, inject, weight, *extra, fxn=fxn)
   return got[0], got[1], got[2], got[3]
 
