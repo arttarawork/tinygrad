@@ -21,7 +21,8 @@ NV_HC_COMBINE = ContextVar("NV_HC_COMBINE", 1)  # Q4.6a: the attention-side comb
 # 0 = today's generic combine reduce + separate hc_norm_q8_nv at the start of the next block.
 NV_HC_FFN_COMBINE = ContextVar("NV_HC_FFN_COMBINE", 1)
 # Q4.37a: parallelize hc_norm_q8_nv across (token, stream) blocks (tokens*hc blocks x 16 warps instead of tokens blocks x 32 warps; the hc
-# streams are independent, 100 % bit-identical). 0 = old tokens-block kernel.
+# streams are independent). 0 = old tokens-block kernel. Bit-identical without the combine; with it (hc_combine_norm_q8) the card's compiler
+# rounds a stream's sum of squares differently in rare cases: scale / inv differ by 1 ulp (round 44, logs/qwen4/round44/q437_grid.py).
 NV_HC_NORM_SPLIT_STREAM = ContextVar("NV_HC_NORM_SPLIT_STREAM", 1)
 
 def hc_mix_geometry_ok(dim:int, hc:int, rank:int) -> bool:
