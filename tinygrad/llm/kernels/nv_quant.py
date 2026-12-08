@@ -63,6 +63,9 @@ NV_Q8_0_U16 = ContextVar("NV_Q8_0_U16", 1)
 # Q4.24 #3: fuse attention q/k/v decode gemvs (same quant format, shared xq/xd) into one 3-pointer launch writing the 3 split-K
 # partials buffers directly (-2 launches per attention block = -20/step on Qwen4 QSA + -2/draft on MTP). 0 = 3 separate gemvs.
 NV_Q8_QKV_FOLD = ContextVar("NV_Q8_QKV_FOLD", 1)
+# Q4.36: sub-warp decode expert gemv when group_count < 32 (Qwen4 ffn_down_exps: in_features=512 = 16 groups -> 16-lane sub-warps, 2x rows
+# per warp, zero masked/wasted lanes; __fadd_rn on first butterfly step keeps outputs 100 % bit-identical). 0 = old 32-lane kernel.
+NV_EXPERT_DECODE_SUBWARP = ContextVar("NV_EXPERT_DECODE_SUBWARP", 1)
 _QKV_FOLD_TYPES = (Q8_0, Q5_K, Q4_K, Q4_0, IQ4_NL, Q6_K, IQ4_XS)
 def _iq4_lut_knob(ggml_type:int) -> int: return int(bool(NV_EXPERT_IQ4_LUT.value)) if ggml_type in (IQ4_XS, IQ4_NL) else 0
 def _decode_weight(layer:Linear) -> Tensor:
@@ -135,8 +138,16 @@ def _iq4_bytes(packed:UOp, shift:int) -> UOp:
 
 # ******** q8-activation quant linear (verbatim amd.py structure; warp_reduce is the only device-specific piece) ********
 
+def _subwarp_sum(val:UOp, offsets:tuple[int, ...]) -> UOp:
+  """Q4.36: sub-warp xor butterfly matching full-warp warp_reduce over zero-masked trailing lanes bit-for-bit: __fadd_rn on the first step
+  prevents nvcc from contracting it into an FMA with the dot's last multiply (nv_hc._sum8's idiom)."""
+  for i, off in enumerate(offsets):
+    other = UOp(Ops.CUSTOM, src=(val,), arg=(f"__shfl_xor_sync(0xffffffff, {{0}}, {off})", dtypes.float))
+    val = UOp(Ops.CUSTOM, src=(val, other), arg=("__fadd_rn({0}, {1})", dtypes.float)) if i == 0 else val + other
+  return val
+
 def _decode_linear(out:UOp, xq:UOp, xd:UOp, out_features:int, group_count:int, group_dot, name:str, rows_per_warp:int=1,
-                   sel:UOp|None=None, act_div:int=1, experts:int=0) -> UOp:
+                   sel:UOp|None=None, act_div:int=1, experts:int=0, subwarp:int=0) -> UOp:
   # T4.125d: R output rows per warp amortise the per-group activation load (xwords/xd) over R weight dots instead of
   # one -- a lane's 18-byte Q4_0 weight block is smaller than the 32 B of activation words + scale it loads to dot
   # it, so at R=1 the gemv moves more activation bytes than weight bytes per dot (llama.cpp's mmvq does the same
@@ -149,6 +160,31 @@ def _decode_linear(out:UOp, xq:UOp, xd:UOp, out_features:int, group_count:int, g
   # act row; sel is clamped to [0, experts): an out-of-range id reads a real expert, never past the weight). The R rows of a warp stay
   # inside one slot (R | out_features), so the hoisted activation load still serves all R.
   slots = cast(int, out.shape[0]) if sel is not None else 1
+  if sel is not None and subwarp and 1 <= group_count < 32:
+    L = 1 << (group_count - 1).bit_length()
+    sub = 32 // L
+    R = rows_per_warp if out_features % (rows_per_warp * sub) == 0 else (1 if out_features % sub == 0 else 0)
+    if sub > 1 and R > 0:
+      per_slot = out_features // (R * sub)
+      output = UOp.range(slots * per_slot, 0, AxisType.GLOBAL)
+      lane = UOp.range(32, -1, AxisType.WARP)  # never split: % and // on lane stay aligned to hardware sub-warps
+      glane, sub_id = lane % L, lane // L
+      safe_group = glane if group_count % L == 0 else glane.minimum(group_count - 1)
+      slot, out_in_slot = output // per_slot, output % per_slot
+      tok = slot // act_div
+      exp_base = sel[slot].cast(dtypes.weakint).maximum(0).minimum(experts - 1) * out_features
+      row_base = (out_in_slot * sub + sub_id) * R
+      xwords, xs = _nv_load(xq[tok, safe_group, 0], 8), xd[tok, safe_group]
+      offsets = tuple(1 << i for i in reversed(range(L.bit_length() - 1)))
+      out_flat = out.reshape(slots * out_features)
+      stores = []
+      for r in range(R):
+        row_o = row_base + r
+        dot = group_dot(tok, exp_base + row_o, safe_group, xwords, xs)
+        if group_count % L: dot = (glane < group_count).where(dot, UOp.const(0, dtypes.float32))
+        total = _subwarp_sum(dot, offsets) if offsets else dot
+        stores.append(out_flat[(slot * out_features + row_o).valid(glane.eq(0))].store(total.cast(out.dtype)))
+      return UOp.group(*stores).end(output, lane).sink(arg=KernelInfo(name=name, opts_to_apply=()))
   R = rows_per_warp if out_features % rows_per_warp == 0 else 1  # fall back when R doesn't divide out_features
   row_groups = slots * out_features // R
   chunks = (group_count+31)//32
@@ -934,12 +970,12 @@ def _quant_decode_kernel(out:UOp, raw:UOp, xq:UOp, xd:UOp, grid:UOp|None=None, *
                            act_div, experts, warps, subwarp)
   if sel is None: return _decode_linear(out, xq, xd, out_features, group_count, group_dot, names[ggml_type], rows_per_warp=rows_per_warp)
   return _decode_linear(out, xq, xd, out_features, group_count, group_dot, names[ggml_type] + "_exp", rows_per_warp=rows_per_warp, sel=sel,
-                        act_div=act_div, experts=experts)
+                        act_div=act_div, experts=experts, subwarp=subwarp)
 
 def _expert_decode_kernel(out:UOp, raw:UOp, xq:UOp, xd:UOp, sel:UOp, *, out_features:int, in_features:int, ggml_type:int, rows_per_warp:int,
-                          act_div:int, experts:int, iq4_lut:int=0) -> UOp:
+                          act_div:int, experts:int, iq4_lut:int=0, subwarp:int=0) -> UOp:
   return _quant_decode_kernel(out, raw, xq, xd, out_features=out_features, in_features=in_features, ggml_type=ggml_type,
-                              rows_per_warp=rows_per_warp, sel=sel, act_div=act_div, experts=experts, iq4_lut=iq4_lut)
+                              rows_per_warp=rows_per_warp, sel=sel, act_div=act_div, experts=experts, iq4_lut=iq4_lut, subwarp=subwarp)
 
 _QUANT_NAMES = {Q4_K: "linear_q4_k_nv", Q5_K: "linear_q5_k_nv", IQ4_XS: "linear_iq4_xs_nv", Q6_K: "linear_q6_nv",
                 Q8_0: "linear_q8_0_nv", Q4_0: "linear_q4_0_nv", Q4_1: "linear_q4_1_nv", IQ4_NL: "linear_iq4_nl_nv",
@@ -1030,7 +1066,8 @@ def nv_expert_linear(probe:Linear, experts:int, sel:Tensor, xq:Tensor, xd:Tensor
   srcs = (out, weight.uop.buf_uop, xq.uop, xd.uop, sel.uop)
   params = tuple(UOp.placeholder_like(src, slot=i) for i, src in enumerate(srcs))
   kernel = _expert_decode_kernel(*params, out_features=O, in_features=I, ggml_type=probe.ggml_type, rows_per_warp=NV_GEMV_ROWS.value,
-                                 act_div=act_div, experts=experts, iq4_lut=_iq4_lut_knob(probe.ggml_type)).call(*srcs)
+                                 act_div=act_div, experts=experts, iq4_lut=_iq4_lut_knob(probe.ggml_type),
+                                 subwarp=int(bool(NV_EXPERT_DECODE_SUBWARP.value))).call(*srcs)
   return Tensor(out.after(kernel))
 
 def _grouped_expert_kernel(out:UOp, raw:UOp, xq:UOp, xd:UOp, order:UOp, start:UOp, *, out_features:int, in_features:int, ggml_type:int,
