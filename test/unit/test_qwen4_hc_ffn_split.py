@@ -72,7 +72,8 @@ class TestHCFFNSplitRender(unittest.TestCase):
         self.assertEqual(_bound_globals(s_on), tuple(range(11)))
         pi_on = ProgramInfo.from_sink(full_rewrite_to_sink(s_on, ren), ren.target)
         pi_off = ProgramInfo.from_sink(full_rewrite_to_sink(s_off, ren), ren.target)
-        self.assertEqual(pi_on.global_size, (T * hc, 1, 1))
+        # one block per (token, stream); the lowerer may split blk's div/mod into two grid axes ((hc, T, 1) for T > 1): same blocks
+        self.assertEqual(int(np.prod(pi_on.global_size)), T * hc)
         self.assertEqual(pi_on.local_size, (32, 16, 1))
         self.assertEqual(pi_off.global_size, (T, 1, 1))
         src = _render_cuda(s_on)
