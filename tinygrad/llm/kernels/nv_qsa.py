@@ -31,7 +31,7 @@ from typing import cast
 from tinygrad import Tensor, UOp
 from tinygrad.dtype import AddrSpace, dtypes
 from tinygrad.helpers import ContextVar
-from tinygrad.uop.ops import AxisType, KernelInfo
+from tinygrad.uop.ops import AxisType, KernelInfo, Ops
 from tinygrad.llm.kernels.amd import _unbind
 from tinygrad.llm.kernels.nv_attn import _shfl, WARP_SIZE
 from tinygrad.llm.kernels.nv_quant import nv_quant_supported
@@ -40,12 +40,17 @@ NV_QSA_SELECT = ContextVar("NV_QSA_SELECT", 1)  # 0 = the generic select graph (
 # Q4.33: stage k_pool through bank-padded shared memory in qsa_score_nv (Option B: coalesced half4/float4 loads + exact sequential d=0..Dk-1
 # dot order, 100 % bit-identical to the direct strided-load path). 0 = original strided loads.
 NV_QSA_SCORE_STAGE = ContextVar("NV_QSA_SCORE_STAGE", 1)
+# Q4.35: compact qsa_pick_nv / qsa_bitmap_nv survivors (score >= v) into shared memory once <= PICK_SMEM_CAP (pass 0 for fills <= 16k, or
+# after pass 6 / lo=19 for long context; global fallback if > 4096 ties). 100 % bit-identical. 0 = original 17-global-sweep kernel.
+NV_QSA_PICK_SMEM = ContextVar("NV_QSA_PICK_SMEM", 1)
 SCORE_THREADS = 128                             # qsa_score_nv: pools per block
 SCORE_STAGE_D = 32                              # qsa_score_nv: Dk tile staged into shared memory per pass (8 lanes x 4 elems = 1 row)
 SEL_WARPS = 16                                  # qsa_pick_nv: 512 threads per query row
 SEL_THREADS = SEL_WARPS * WARP_SIZE
 PER = 4                                         # qsa_pick_nv's compaction: consecutive pools per thread per step
 PACK = 4096                                     # e + PACK*g per thread / warp / step: both < SEL_THREADS*PER = 2048 < PACK
+PICK_SMEM_CAP = 4096                            # Q4.35: max survivors held in shared memory (16 KB bits + 16 KB indices = 32 KB)
+PICK_SMEM_LO = 19                               # Q4.35: compact after resolving bits 30..19 (8 exp + 4 mantissa bits = 16 bins/octave)
 
 def nv_qsa_select_ok(device:str|tuple[str, ...]|None) -> bool: return bool(NV_QSA_SELECT.value) and nv_quant_supported(device)
 
@@ -115,21 +120,24 @@ def _qsa_score_kernel(bits:UOp, q:UOp, k_pool:UOp, *bound:UOp, start_pos:int|UOp
   return sink.sink(arg=KernelInfo(name="qsa_score_nv", opts_to_apply=()))
 
 @functools.cache
-def _qsa_pick_kernel(cells:UOp, valid:UOp, bits:UOp, *bound:UOp, start_pos:int|UOp, pool:int, n_top:int) -> UOp:
+def _qsa_pick_kernel(cells:UOp, valid:UOp, bits:UOp, *bound:UOp, start_pos:int|UOp, pool:int, n_top:int, smem:bool=False) -> UOp:
   """cells (T, n_top*pool + pool-1) int32 / valid (same) bool out: update_and_gather's table from qsa_score_nv's bits (T, NPpad)"""
-  return _qsa_pick(cells, valid, bits, start_pos, pool, n_top)
+  return _qsa_pick(cells, valid, bits, start_pos, pool, n_top, smem=smem)
 
 @functools.cache
-def _qsa_bitmap_kernel(words:UOp, bits:UOp, *bound:UOp, start_pos:int|UOp, pool:int, n_top:int, rows:int|UOp, end:int|UOp) -> UOp:
+def _qsa_bitmap_kernel(words:UOp, bits:UOp, *bound:UOp, start_pos:int|UOp, pool:int, n_top:int, rows:int|UOp, end:int|UOp,
+                       smem:bool=False) -> UOp:
   """Q4.6b: words (Tm, n_words) uint32 out: update_and_bitmap's table (bit j%32 of word j//32 = pool j picked or j >= n_vis) for the
   first `rows` query rows (the chunk's live tokens), from qsa_score_nv's bits; `end` = start_pos + rows"""
-  return _qsa_pick(words, None, bits, start_pos, pool, n_top, rows, end)
+  return _qsa_pick(words, None, bits, start_pos, pool, n_top, rows, end, smem=smem)
 
 def _qsa_pick(cells:UOp, valid:UOp|None, bits:UOp, start_pos:int|UOp, pool:int, n_top:int, rows:int|UOp|None=None,
-              end:int|UOp|None=None) -> UOp:
+              end:int|UOp|None=None, smem:bool=False) -> UOp:
   """the pick kernel's body. valid None (Q4.6b): `cells` is the prefill bitmap (Tm, n_words) uint32: the ordered sweep's 4 pools per
   thread become a nibble, 8 lanes one word (two 16-bit quads summed by xor shuffles in fp32: exact, then the other quad's half from lane
-  ^ 4; all 8 lanes store the same word: no lane gate), and the words past the sweep are all ones (incomplete pools)"""
+  ^ 4; all 8 lanes store the same word: no lane gate), and the words past the sweep are all ones (incomplete pools).
+  Q4.35 smem: compact surviving pools (score >= v) into shared memory once <= PICK_SMEM_CAP (at pass 0 when n_vis <= PICK_SMEM_CAP, else
+  after resolving bits 30..PICK_SMEM_LO) so the remaining passes and decode output run out of shared memory; global fallback if > cap."""
   T = cast(int, cells.shape[0]) if rows is None else rows
   t = UOp.range(T, 0, AxisType.GLOBAL)
   warp, lane = UOp.range(SEL_WARPS, 1, AxisType.LOCAL), UOp.range(WARP_SIZE, -1, AxisType.WARP)
@@ -142,8 +150,8 @@ def _qsa_pick(cells:UOp, valid:UOp|None, bits:UOp, start_pos:int|UOp, pool:int, 
     if valid is None:  # the bitmap's sweep stops at its last word (n_words a multiple of a step's words: no word index past it)
       n = n.minimum(cast(int, cells.shape[1]) * 32 // width) if isinstance(n, UOp) else min(n, cast(int, cells.shape[1]) * 32 // width)
     return max(n, 1) if isinstance(n, int) else n.maximum(1)
-  def score(j:UOp) -> UOp:  # invisible pools: -1, below every candidate (>= 1) and every tau (>= 0)
-    ok = j < n_vis
+  def score(j:UOp, extra_ok:UOp|None=None) -> UOp:  # invisible pools: -1, below every candidate (>= 1) and every tau (>= 0)
+    ok = (j < n_vis) if extra_ok is None else ((j < n_vis) & extra_ok)
     return ok.where(bits[t, j.valid(ok)].load(), -1)
   def block_sum(vals:list[UOp]) -> list[UOp]:  # the sum over the block, the same in every thread
     for off in (16, 8, 4, 2, 1): vals = [v + _shfl(v, lane ^ off) for v in vals]
@@ -157,21 +165,202 @@ def _qsa_pick(cells:UOp, valid:UOp|None, bits:UOp, start_pos:int|UOp, pool:int, 
     b = score(it * SEL_THREADS + tid)
     acc = acc.after(UOp.group(*(acc[i].store(acc.after(it)[i].load() + (b >= c).where(1.0, 0.0)) for i, c in enumerate(cands))).end(it))
     return block_sum([acc[i].load() for i in range(len(cands))])
-  # 1. tau = the largest v with #(score >= v) >= n_top (0 if none), bits 30..1 two at a time, then bit 0
-  v = UOp.const(0, dtypes.int32)
-  for lo in range(29, 0, -2):
-    tot = count_ge([v + (i << lo) for i in (1, 2, 3)])
-    v = v + sum(((x >= n_top).cast(dtypes.int32) for x in tot), UOp.const(0, dtypes.int32)) * (1 << lo)
-  c1, c2 = count_ge([v + 1, v + 2])  # v + 2 cannot overflow: bit 0 of v is clear and finite scores stay below 0x7f800000
+  use_dyn = False
+  if smem:
+    # Q4.35: shared-memory survivor buffer (16 KB bits; + 16 KB indices for decode Phase 2).
+    # sm_cap is min(PICK_SMEM_CAP, NP) — always a power of 2 (2048 or 4096) since NP is a multiple of SEL_THREADS*PER=2048 — so bitwise
+    # `& (sm_cap - 1)` bounds every smem index and loop count by vmin/vmax alone without minimum()->XOR losing range bounds under CHECK_OOB.
+    NP = cast(int, bits.shape[1])
+    sm_cap = 1 << (min(PICK_SMEM_CAP, NP).bit_length() - 1)
+    assert sm_cap >= SEL_THREADS * PER and (sm_cap & (sm_cap - 1)) == 0
+    sm_mask = sm_cap - 1
+    sv_bits = UOp.placeholder((sm_cap,), dtypes.int32, slot=next(slots), addrspace=AddrSpace.LOCAL)
+    sv_idx = UOp.placeholder((sm_cap,), dtypes.int32, slot=next(slots), addrspace=AddrSpace.LOCAL) if valid is not None else None
+    at_pass0 = n_vis <= sm_cap
+    # Pass 0: when all visible pools already fit in shared memory (fills <= 16k), load once into sv_bits / sv_idx.
+    # Every UOp.range bound is >= 1: a 0-trip loop lets tinygrad's linearizer sink loop-invariant register inits into its skipped body.
+    p0_n = (n_vis > 0).where(((n_vis - 1) & sm_mask) // SEL_THREADS + 1, 1)
+    p0_steps = at_pass0.where(p0_n, 1)
+    it_p0 = UOp.range(p0_steps, next(slots) + 100, AxisType.REDUCE)
+    p0_j = it_p0 * SEL_THREADS + tid
+    p0_ok = p0_j < n_vis
+    p0_slot = (p0_j & sm_mask).valid(p0_ok)
+    p0_stores = [sv_bits[p0_slot].store(bits[t, p0_j.valid(p0_ok)].load())]
+    if sv_idx is not None: p0_stores.append(sv_idx[p0_slot].store(p0_j.cast(dtypes.int32)))
+    p0_done = UOp.group(*p0_stores).end(it_p0).barrier()
+    sv_bits = sv_bits.after(p0_done)
+    if sv_idx is not None: sv_idx = sv_idx.after(p0_done)
+    def _u32(x:int|UOp) -> UOp: return x.cast(dtypes.uint32) if isinstance(x, UOp) else UOp.const(x, dtypes.uint32)
+    def _reg_vals(vals:list[UOp], dtype, dep:UOp) -> tuple[UOp, UOp]:
+      buf = UOp.placeholder((len(vals),), dtype, slot=next(slots), addrspace=AddrSpace.REG)
+      done = UOp.group(*(buf.after(dep)[i].store(val) for i, val in enumerate(vals)))
+      return buf.after(done), done
+    def count_ge_smem(offs:tuple[int, ...], v_cur:UOp, in_smem:UOp, n_smem:UOp, sbuf:UOp) -> list[UOp]:
+      cands = [v_cur + o for o in offs]
+      acc = _reg(len(cands), next(slots), dtypes.float32, t)
+      sm_lim = (n_smem > 0).where(((n_smem - 1) & sm_mask) // SEL_THREADS + 1, 1)
+      it_s = UOp.range(in_smem.where(sm_lim, 1), next(slots) + 100, AxisType.REDUCE)
+      idx_s = it_s * SEL_THREADS + tid
+      b_s = (in_smem & (idx_s < n_smem)).where(sbuf[idx_s & sm_mask].load(), -1)
+      acc = acc.after(UOp.group(*(acc[i].store(acc.after(it_s)[i].load() + (b_s >= c).where(1.0, 0.0)) for i, c in enumerate(cands))).end(it_s))
+      it_g = UOp.range(in_smem.where(1, steps(SEL_THREADS)), next(slots) + 100, AxisType.REDUCE)
+      b_g = in_smem.where(-1, score(it_g * SEL_THREADS + tid))
+      acc = acc.after(UOp.group(*(acc[i].store(acc.after(it_g)[i].load() + (b_g >= c).where(1.0, 0.0)) for i, c in enumerate(cands))).end(it_g))
+      return block_sum([acc[i].load() for i in range(len(cands))])
+    def count_ge_dyn(offs:tuple[int, ...], rv:UOp, v_done:UOp, st:UOp, sbuf:UOp) -> tuple[list[UOp], UOp]:
+      # void RANGE loops have run_count=1 in linearizer.py, so every scalar crossing a loop boundary lives in REG and each void RANGE takes
+      # its init store group as src=(dep,) -- guaranteeing strict C++ brace scoping while keeping Ops.LOAD out of RANGE.src[0] for Estimates.
+      acc, acc_done = _reg_vals([UOp.const(0.0, dtypes.float32) for _ in offs], dtypes.float32, v_done)
+      ks, ks_done = _reg_vals([UOp.const(0, dtypes.uint32)], dtypes.uint32, acc_done)
+      rng_s = UOp(Ops.RANGE, dtypes.void, src=(ks_done,), arg=(next(slots) + 100, AxisType.LOOP))
+      kv_s = ks.after(rng_s)[0].load()
+      vs = rv.after(rng_s)[0].load()
+      in_s = st.after(rng_s)[0].load().ne(0)
+      ns = st.after(rng_s)[1].load().cast(dtypes.weakint)
+      lim_s = st.after(rng_s)[2].load().cast(dtypes.uint32)
+      idx_s = (kv_s & (sm_cap // SEL_THREADS - 1)).cast(dtypes.weakint) * SEL_THREADS + tid
+      b_s = (in_s & (idx_s < ns)).where(sbuf[idx_s & sm_mask].load(), -1)
+      next_ks = kv_s + 1
+      s_done = UOp.group(*(acc[i].store(acc.after(rng_s)[i].load() + (b_s >= vs + o).where(1.0, 0.0)) for i, o in enumerate(offs)),
+                         ks[0].store(next_ks)).end(rng_s, in_s & (next_ks < lim_s))
+      acc = acc.after(s_done)
+      kg, kg_done = _reg_vals([UOp.const(0, dtypes.uint32)], dtypes.uint32, s_done)
+      rng_g = UOp(Ops.RANGE, dtypes.void, src=(kg_done,), arg=(next(slots) + 100, AxisType.LOOP))
+      kv_g = kg.after(rng_g)[0].load()
+      vg = rv.after(rng_g)[0].load()
+      in_g = st.after(rng_g)[0].load().ne(0)
+      lim_g = st.after(rng_g)[4].load().cast(dtypes.uint32)
+      idx_g = (kv_g % (NP // SEL_THREADS)).cast(dtypes.weakint) * SEL_THREADS + tid
+      b_g = in_g.where(-1, score(idx_g))
+      next_kg = kv_g + 1
+      g_done = UOp.group(*(acc[i].store(acc.after(rng_g)[i].load() + (b_g >= vg + o).where(1.0, 0.0)) for i, o in enumerate(offs)),
+                         kg[0].store(next_kg)).end(rng_g, (~in_g) & (next_kg < lim_g))
+      acc = acc.after(g_done)
+      return block_sum([acc[i].load() for i in range(len(offs))]), g_done
+    v = UOp.const(0, dtypes.int32)
+    c_surv = n_vis.cast(dtypes.int32)
+    for lo in range(29, PICK_SMEM_LO - 1, -2):
+      tot = count_ge_smem((1 << lo, 2 << lo, 3 << lo), v, at_pass0, n_vis, sv_bits)
+      b1, b2, b3 = tot[0] >= n_top, tot[1] >= n_top, tot[2] >= n_top
+      d = b1.cast(dtypes.int32) + b2.cast(dtypes.int32) + b3.cast(dtypes.int32)
+      v = v + d * (1 << lo)
+      c_surv = b3.where(tot[2].cast(dtypes.int32), b2.where(tot[1].cast(dtypes.int32), b1.where(tot[0].cast(dtypes.int32), c_surv)))
+    # Compaction sweep after pass 6 (bits 30..19): skip entirely when at_pass0 is statically true (n_vis.vmax <= sm_cap), avoiding dead
+    # INVALID stores in memory_coalescing; otherwise pack survivors in ascending order when (~at_pass0) & (c_surv <= sm_cap).
+    use_dyn = not at_pass0.vmin
+    if not use_dyn:
+      in_smem, n_smem = UOp.const(True, dtypes.bool), n_vis
+      for lo in range(PICK_SMEM_LO - 2, 0, -2):
+        tot = count_ge_smem((1 << lo, 2 << lo, 3 << lo), v, in_smem, n_smem, sv_bits)
+        v = v + sum(((x >= n_top).cast(dtypes.int32) for x in tot), UOp.const(0, dtypes.int32)) * (1 << lo)
+      c1, c2 = count_ge_smem((1, 2), v, in_smem, n_smem, sv_bits)
+    else:
+      do_compact = (~at_pass0) & (c_surv <= sm_cap)
+      rc, rc_done = _reg_vals([do_compact.cast(dtypes.int32), v, _u32(steps(SEL_THREADS * PER)).cast(dtypes.int32)], dtypes.int32, p0_done)
+      carry_c, cc_done = _reg_vals([UOp.const(0, dtypes.int32)], dtypes.int32, rc_done)
+      kc, kc_done = _reg_vals([UOp.const(0, dtypes.uint32)], dtypes.uint32, cc_done)
+      rng_c = UOp(Ops.RANGE, dtypes.void, src=(kc_done,), arg=(next(slots) + 100, AxisType.LOOP))
+      kv_c = kc.after(rng_c)[0].load()
+      do_c = rc.after(rng_c)[0].load().ne(0)
+      v_c0 = rc.after(rng_c)[1].load()
+      lim_c = rc.after(rng_c)[2].load().cast(dtypes.uint32)
+      j0_c = (kv_c % (NP // (SEL_THREADS * PER))).cast(dtypes.weakint) * (SEL_THREADS * PER) + tid * PER
+      bs_c = [score(j0_c + u) for u in range(PER)]
+      # Sentinel threshold when ~do_c: all finite fp32 scores are < 0x7f800000, so keep is False without exposing do_c to uop_given_valid.
+      v_c = do_c.where(v_c0, UOp.const(0x7fffffff, dtypes.int32))
+      ks_c = [(b >= v_c).cast(dtypes.int32) for b in bs_c]
+      own_c = sum(ks_c[1:], ks_c[0]).cast(dtypes.float32)
+      incl_c = own_c
+      for off in (1, 2, 4, 8, 16): incl_c = incl_c + (lane >= off).where(_shfl(incl_c, lane - off), 0.0)
+      ws_c = UOp.placeholder((SEL_WARPS,), dtypes.float32, slot=next(slots), addrspace=AddrSpace.LOCAL)
+      ws_c = ws_c.after(ws_c[warp].store(_shfl(incl_c, UOp.const(WARP_SIZE - 1, dtypes.int32))).barrier())
+      wsum_c = [ws_c[w].load() for w in range(SEL_WARPS)]
+      before_c = sum(((warp > w).where(x, 0.0) for w, x in enumerate(wsum_c)), UOp.const(0.0, dtypes.float32)) + incl_c - own_c
+      total_c = sum(wsum_c, UOp.const(0.0, dtypes.float32)).cast(dtypes.int32)
+      pos_c = carry_c.after(rng_c)[0].load() + before_c.cast(dtypes.int32)
+      c_stores = []
+      for u in range(PER):
+        keep = ks_c[u].eq(1)
+        sl = (pos_c & sm_mask).valid(keep)
+        c_stores.append(sv_bits[sl].store(bs_c[u]))
+        if sv_idx is not None: c_stores.append(sv_idx[sl].store((j0_c + u).cast(dtypes.int32)))
+        pos_c = pos_c + ks_c[u]
+      next_kc = kv_c + 1
+      c_done = UOp.group(*c_stores, carry_c[0].store(carry_c.after(rng_c)[0].load() + total_c),
+                         kc[0].store(next_kc)).end(rng_c, do_c & (next_kc < lim_c)).barrier()
+      sv_bits = sv_bits.after(c_done)
+      if sv_idx is not None: sv_idx = sv_idx.after(c_done)
+      in_smem = at_pass0 | do_compact
+      n_smem = at_pass0.where(n_vis, c_surv.cast(dtypes.weakint))
+      sm_lim_d = (n_smem > 0).where(((n_smem - 1) & sm_mask) // SEL_THREADS + 1, 1)
+      p2_sm_d = (n_smem > 0).where(((n_smem - 1) & sm_mask) // (SEL_THREADS * PER) + 1, 1)
+      st, st_done = _reg_vals([in_smem.cast(dtypes.int32), n_smem.cast(dtypes.int32), sm_lim_d.cast(dtypes.int32), p2_sm_d.cast(dtypes.int32),
+                               _u32(steps(SEL_THREADS)).cast(dtypes.int32), _u32(steps(SEL_THREADS * PER)).cast(dtypes.int32)],
+                              dtypes.int32, c_done)
+      rv, v_done = _reg_vals([rc.after(c_done)[1].load()], dtypes.int32, st_done)
+      for lo in range(PICK_SMEM_LO - 2, 0, -2):
+        tot, g_done = count_ge_dyn((1 << lo, 2 << lo, 3 << lo), rv, v_done, st, sv_bits)
+        v_next = rv.after(g_done)[0].load() + sum(((x >= n_top).cast(dtypes.int32) for x in tot), UOp.const(0, dtypes.int32)) * (1 << lo)
+        v_done = rv[0].store(v_next)
+        rv = rv.after(v_done)
+      (c1, c2), last_g = count_ge_dyn((1, 2), rv, v_done, st, sv_bits)
+      v = rv.after(last_g)[0].load()
+  else:
+    # 1. tau = the largest v with #(score >= v) >= n_top (0 if none), bits 30..1 two at a time, then bit 0
+    v = UOp.const(0, dtypes.int32)
+    for lo in range(29, 0, -2):
+      tot = count_ge([v + (i << lo) for i in (1, 2, 3)])
+      v = v + sum(((x >= n_top).cast(dtypes.int32) for x in tot), UOp.const(0, dtypes.int32)) * (1 << lo)
+    c1, c2 = count_ge([v + 1, v + 2])  # v + 2 cannot overflow: bit 0 of v is clear and finite scores stay below 0x7f800000
   up = c1 >= n_top
   tau, G = v + up.cast(dtypes.int32), up.where(c2, c1).cast(dtypes.int32)
   need = n_top - G  # ties to take, >= 1
-  # 2. the ordered sweep: thread tid owns pools j0..j0+PER-1 of each 2048-pool step
-  carry = _reg(2, next(slots), dtypes.int32, t)  # (G, E) before this step
-  it = UOp.range(steps(SEL_THREADS * PER), next(slots) + 100, AxisType.REDUCE)
-  j0 = it * (SEL_THREADS * PER) + tid * PER
-  bs = [score(j0 + u) for u in range(PER)]
-  gs, es = [(b > tau).cast(dtypes.int32) for b in bs], [b.eq(tau).cast(dtypes.int32) for b in bs]
+  # 2. the ordered sweep: thread tid owns pools j0..j0+PER-1 of each 2048-pool step (or sv_bits/sv_idx entries for decode when in_smem)
+  use_smem_p2 = smem and valid is not None
+  use_dyn_p2 = use_smem_p2 and use_dyn
+  if use_dyn_p2:
+    assert sv_idx is not None
+    rp2, rp2_done = _reg_vals([tau, need], dtypes.int32, last_g)
+    carry, carry_done = _reg_vals([UOp.const(0, dtypes.int32), UOp.const(0, dtypes.int32)], dtypes.int32, rp2_done)
+    kp, kp_done = _reg_vals([UOp.const(0, dtypes.uint32)], dtypes.uint32, carry_done)
+    rng_p2 = UOp(Ops.RANGE, dtypes.void, src=(kp_done,), arg=(next(slots) + 100, AxisType.LOOP))
+    kv_p2 = kp.after(rng_p2)[0].load()
+    tau_loop, need_loop = rp2.after(rng_p2)[0].load(), rp2.after(rng_p2)[1].load()
+    in_p = st.after(rng_p2)[0].load().ne(0)
+    n_p = st.after(rng_p2)[1].load().cast(dtypes.weakint)
+    p2_lim_p = in_p.where(st.after(rng_p2)[3].load(), st.after(rng_p2)[5].load()).cast(dtypes.uint32)
+    it_val = (kv_p2 % (NP // (SEL_THREADS * PER))).cast(dtypes.weakint)
+    j0 = it_val * (SEL_THREADS * PER) + tid * PER
+    bs, js = [], []
+    for u in range(PER):
+      pu = j0 + u
+      sm_ok = pu < n_p
+      sl = pu & sm_mask
+      bs.append(in_p.where(sm_ok.where(sv_bits[sl].load(), -1), score(pu)))
+      js.append(in_p.where(sv_idx[sl].load(), pu.cast(dtypes.int32)))
+  elif use_smem_p2:
+    assert sv_idx is not None
+    carry = _reg(2, next(slots), dtypes.int32, t)
+    p2_sm = (n_smem > 0).where(((n_smem - 1) & sm_mask) // (SEL_THREADS * PER) + 1, 1)
+    rng_p2 = UOp.range(p2_sm, next(slots) + 100, AxisType.REDUCE)
+    tau_loop, need_loop = tau, need
+    it_val = rng_p2
+    j0 = it_val * (SEL_THREADS * PER) + tid * PER
+    bs, js = [], []
+    for u in range(PER):
+      pu = j0 + u
+      sl = pu & sm_mask
+      bs.append((pu < n_smem).where(sv_bits[sl].load(), -1))
+      js.append(sv_idx[sl].load())
+  else:
+    carry = _reg(2, next(slots), dtypes.int32, t)  # (G, E) before this step
+    rng_p2 = UOp.range(steps(SEL_THREADS * PER), next(slots) + 100, AxisType.REDUCE)
+    tau_loop, need_loop = tau, need
+    it_val = rng_p2
+    j0 = it_val * (SEL_THREADS * PER) + tid * PER
+    bs = [score(j0 + u) for u in range(PER)]
+    js = [(j0 + u).cast(dtypes.int32) for u in range(PER)]
+  gs, es = [(b > tau_loop).cast(dtypes.int32) for b in bs], [b.eq(tau_loop).cast(dtypes.int32) for b in bs]
   own = (sum(es[1:], es[0]) + sum(gs[1:], gs[0]) * PACK).cast(dtypes.float32)
   incl = own
   for off in (1, 2, 4, 8, 16): incl = incl + (lane >= off).where(_shfl(incl, lane - off), 0.0)
@@ -183,17 +372,17 @@ def _qsa_pick(cells:UOp, valid:UOp|None, bits:UOp, start_pos:int|UOp, pool:int, 
   before = sum(((warp > w).where(x, 0.0) for w, x in enumerate(wsum)), UOp.const(0.0, dtypes.float32)) + incl - own
   total = sum(wsum, UOp.const(0.0, dtypes.float32)).cast(dtypes.int32)
   ex = before.cast(dtypes.int32)
-  g_run, e_run = carry.after(it)[0].load() + ex // PACK, carry.after(it)[1].load() + ex % PACK
+  g_run, e_run = carry.after(rng_p2)[0].load() + ex // PACK, carry.after(rng_p2)[1].load() + ex % PACK
   stores = []
   nib = UOp.const(0.0, dtypes.float32)
   for u in range(PER):
-    picked = gs[u].eq(1) | (es[u].eq(1) & (e_run < need))
+    picked = gs[u].eq(1) | (es[u].eq(1) & (e_run < need_loop))
     if valid is None: nib = nib + (picked | (j0 + u >= n_vis)).where(float(1 << u), 0.0)
     else:
-      slot = (g_run + e_run.minimum(need)).maximum(0).minimum(n_top - 1)  # always < n_top when picked; the clamp bounds the index
+      slot = (g_run + e_run.minimum(need_loop)).maximum(0).minimum(n_top - 1)  # always < n_top when picked; the clamp bounds the index
       for i in range(pool):
         col = (slot * pool + i).valid(picked)
-        stores += [cells[t, col].store(((j0 + u) * pool + i).cast(dtypes.int32)), valid[t, col].store(UOp.const(True, dtypes.bool))]
+        stores += [cells[t, col].store((js[u] * pool + i).cast(dtypes.int32)), valid[t, col].store(UOp.const(True, dtypes.bool))]
     g_run, e_run = g_run + gs[u], e_run + es[u]
   n_words = cast(int, cells.shape[1])
   if valid is None:  # lane l of an 8-lane word group owns bits 4*(l%8)..+3: quads of lanes sum to 16-bit halves (exact in fp32)
@@ -203,10 +392,16 @@ def _qsa_pick(cells:UOp, valid:UOp|None, bits:UOp, start_pos:int|UOp, pool:int, 
     other = _shfl(half, lane ^ 4)
     lo, hi = ((lane % 8) < 4).where(half, other), ((lane % 8) < 4).where(other, half)
     word = lo.cast(dtypes.uint32) | (hi.cast(dtypes.uint32) << 16)
-    w = it * (SEL_THREADS * PER // 32) + tid // 8
+    w = it_val * (SEL_THREADS * PER // 32) + tid // 8
     stores.append(cells[t, w.minimum(n_words - 1)].store(word))  # w < n_words (steps); no gate: codegen's mark_gated asserts on it
-  swept = UOp.group(*stores, carry[0].store(carry.after(it)[0].load() + total // PACK),
-                    carry[1].store(carry.after(it)[1].load() + total % PACK)).end(it)
+  if use_dyn_p2:
+    next_kp = kv_p2 + 1
+    swept = UOp.group(*stores, carry[0].store(carry.after(rng_p2)[0].load() + total // PACK),
+                      carry[1].store(carry.after(rng_p2)[1].load() + total % PACK),
+                      kp[0].store(next_kp)).end(rng_p2, next_kp < p2_lim_p)
+  else:
+    swept = UOp.group(*stores, carry[0].store(carry.after(rng_p2)[0].load() + total // PACK),
+                      carry[1].store(carry.after(rng_p2)[1].load() + total % PACK)).end(rng_p2)
   carry = carry.after(swept)
   if valid is None:  # 3'. the words past the sweep: every pool incomplete (or past the cache), all ones
     covered = steps(SEL_THREADS * PER) * (SEL_THREADS * PER // 32)
@@ -214,9 +409,11 @@ def _qsa_pick(cells:UOp, valid:UOp|None, bits:UOp, start_pos:int|UOp, pool:int, 
     for r in range(-(-n_words // SEL_THREADS)):
       w = tid + r * SEL_THREADS
       ones.append(cells.after(swept)[t, w.minimum(n_words - 1).valid((w >= covered) & (w < n_words))].store(UOp.const(0xffffffff, dtypes.uint32)))
-    return UOp.group(swept, *ones).end(lane, warp, t).sink(arg=KernelInfo(name="qsa_bitmap_nv", opts_to_apply=()))
+    body = UOp.group(swept, *ones).end(lane, warp, t)
+    return (body.simplify() if smem else body).sink(arg=KernelInfo(name="qsa_bitmap_nv", opts_to_apply=()))
   # 3. the unused pool slots: row 0, invalid; then the incomplete tail (the same values from every thread)
-  npicked = carry[0].load() + carry[1].load().minimum(need)
+  need_tail = rp2.after(swept)[1].load() if use_dyn_p2 else need
+  npicked = carry[0].load() + carry[1].load().minimum(need_tail)
   rest = []
   for r in range(-(-n_top // SEL_THREADS)):
     s = tid + r * SEL_THREADS
@@ -227,7 +424,8 @@ def _qsa_pick(cells:UOp, valid:UOp|None, bits:UOp, start_pos:int|UOp, pool:int, 
     cell = n_vis * pool + i
     ok = cell <= qpos
     rest += [cells[t, n_top * pool + i].store(ok.where(cell, 0).cast(dtypes.int32)), valid[t, n_top * pool + i].store(ok)]
-  return UOp.group(*rest).end(lane, warp, t).sink(arg=KernelInfo(name="qsa_pick_nv", opts_to_apply=()))
+  body = UOp.group(*rest).end(lane, warp, t)
+  return (body.simplify() if smem else body).sink(arg=KernelInfo(name="qsa_pick_nv", opts_to_apply=()))
 
 def qsa_select(q:Tensor, k_pool:Tensor, start_pos:int|UOp, pool:int, n_top:int, compact:bool=False) -> tuple[Tensor, Tensor]:
   """q (T, H, Dk) fp32 indexer queries (normed, roped), k_pool (NP*pool, Dk) the pooled-key cache after this step's store (compact,
@@ -245,7 +443,8 @@ def qsa_select(q:Tensor, k_pool:Tensor, start_pos:int|UOp, pool:int, n_top:int, 
                                                     stage=bool(NV_QSA_SCORE_STAGE.value)))[0]
   S = n_top * pool + pool - 1
   cells, valid = Tensor.custom_kernel(Tensor.empty(T, S, dtype=dtypes.int32, device=dev), Tensor.empty(T, S, dtype=dtypes.bool, device=dev),
-                                      bits, *binds, fxn=functools.partial(_qsa_pick_kernel, start_pos=sp, pool=pool, n_top=n_top))[:2]
+                                      bits, *binds, fxn=functools.partial(_qsa_pick_kernel, start_pos=sp, pool=pool, n_top=n_top,
+                                                                          smem=bool(NV_QSA_PICK_SMEM.value)))[:2]
   return cells, valid
 
 NV_QSA_PREFILL_SELECT = ContextVar("NV_QSA_PREFILL_SELECT", 1)  # Q4.6b: 0 = update_and_bitmap's generic select graph (read in qsa.py)
@@ -274,7 +473,8 @@ def qsa_bitmap(q:Tensor, k_pool:Tensor, start_pos:int|UOp, pool:int, n_top:int, 
                               fxn=functools.partial(_qsa_score_kernel, start_pos=sp, T=SCORE_TILE, H=H, pool=pool, tiles=tiles, end=end,
                                                     compact=compact, stage=bool(NV_QSA_SCORE_STAGE.value)))[0]
   words = Tensor.custom_kernel(Tensor.empty(Tm, n_keys // (32 * pool), dtype=dtypes.uint32, device=dev), bits, *binds,
-                               fxn=functools.partial(_qsa_bitmap_kernel, start_pos=sp, pool=pool, n_top=n_top, rows=rows, end=end))[0]
+                               fxn=functools.partial(_qsa_bitmap_kernel, start_pos=sp, pool=pool, n_top=n_top, rows=rows, end=end,
+                                                     smem=bool(NV_QSA_PICK_SMEM.value)))[0]
   return words[:T] if isinstance(T, UOp) else words
 # ******** Q4.6a: attention over the gathered rows of a decode / VERIFY step ********
 # The generic gather form (model.py HCTransformerBlock._sparse_attention) ran 8 kernels per attention layer (k/v scale gathers, k/v
