@@ -2242,7 +2242,11 @@ class PLEModule:
     return t
 
   nv_key_w: Tensor|None = None  # Q4.5b: key's fp16 copy for the prefill WMMA gemm (prepare_nv; 2048 -> 8192 is past the f16 gemv's 2048 rows)
-  def prepare_nv(self) -> None: self.nv_key_w = f16_weight(self.key.weight)
+  def prepare_nv(self) -> None:
+    # Q4.42: a quantized key (Q8_0 in nokeepai's files; BF16 in Unsloth's) keeps Linear's own NV kernels -- the fp16 copy below would be a
+    # cast of its packed bytes (a 1-D view: nv_wmma_f16 raised on its shape)
+    if self.key.ggml_type is None and self.key.use_custom_quant: self.key.set_quantized(self.key.weight)  # Linear.__call__'s lazy probe
+    self.nv_key_w = f16_weight(self.key.weight) if self.key.ggml_type is None else None
   def _nv_key_decode(self, emb:Tensor) -> Tensor:
     if (NV_PLE_KEY_GEMV.value and self.nv_key_w is not None and isinstance(emb.numel(), int)
         and cast(int, emb.shape[-1]) % 128 == 0 and nv_quant_supported(emb.device)):
