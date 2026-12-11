@@ -938,7 +938,10 @@ class TestVerifyMMAKernel(unittest.TestCase):
     for T in (2, 3, 4):
       self.assertEqual(run(T), (["flash_decode_mma_nv"], (1, 12 * T, 256, D), (1, 12, T, D)))
     self.assertIsNone(run(1))
-    self.assertIsNone(run(5))
+    # Q4.43: a 5-token run (a fourth draft's VERIFY: G*T = 30 rows) takes the kernel too under NV_VERIFY_T5 (default); 0 and T = 6 do not
+    self.assertEqual(run(5), (["flash_decode_mma_nv"], (1, 60, 256, D), (1, 12, 5, D)))
+    with Context(NV_VERIFY_T5=0): self.assertIsNone(run(5))
+    self.assertIsNone(run(6))
     self.assertIsNone(run(UOp.variable("T", 1, 4).bind(3)))
     with Context(NV_ATTN_DEC_MMA_T=0): self.assertIsNone(run())
     self.assertIsNone(run(kv_dtype=dtypes.int8))

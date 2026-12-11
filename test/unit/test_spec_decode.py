@@ -617,10 +617,12 @@ class TestVerifyConcreteWidth(unittest.TestCase):
 
   def test_k_above_the_decode_kernels_is_clamped(self):
     # T4.132: k+1 > NV_SMALL_T would run VERIFY on the generic dequant+matmul path (k=4: ~1.4 s per iteration on the card)
-    self.assertEqual([spec_k_clamped(k) for k in (1, 3, 4, 7)], [1, 3, 3, 3])
+    # Q4.43: the decode kernels cover 5 tokens under NV_VERIFY_T5 (default): the cap is 4 drafts; NV_VERIFY_T5=0 keeps the cap of 3
+    self.assertEqual([spec_k_clamped(k) for k in (1, 3, 4, 7)], [1, 3, 4, 4])
+    with Context(NV_VERIFY_T5=0): self.assertEqual([spec_k_clamped(k) for k in (1, 3, 4, 7)], [1, 3, 3, 3])
     model = _load_gdn(seed=0, max_context=64)
     self.assertEqual(_run(model, [1, 2, 3], 8, spec=True, k=5), _run(_load_gdn(seed=0, max_context=64), [1, 2, 3], 8, spec=False))
-    self.assertTrue(all(key[2] is None or key[2] >= -4 for key in _spec_keys(model)), _spec_keys(model))
+    self.assertTrue(all(key[2] is None or key[2] >= -5 for key in _spec_keys(model)), _spec_keys(model))  # Q4.43: was -4
 
   def test_each_width_is_one_family_captured_once_and_replayed(self):
     # widths 1..k+1 driven directly: the second call of a width captures its family, every later call replays it (cnt grows,

@@ -20,6 +20,7 @@ from tinygrad.llm.kernels.amd import Linear, Q4_0, kernel_var
 from tinygrad.llm.kernels.nv import (
   nv_custom_kernels_supported, nv_decode_kernel_supported, GDN_NV_FUSED_DECODE, gated_delta_prefill, _gated_delta_prefill_kernel,
   _gdn_conv_decode_kernel, _gdn_decode_kernel, _split_k_partials, gdn_decode, GDN_DECODE_TOKENS,
+  NV_SMALL_T_MAX,
 )
 from tinygrad.llm.kernels import nv
 from tinygrad.llm.kernels.nv_quant import nv_q8_linear
@@ -894,7 +895,7 @@ class TestGDNDecodeGraph(unittest.TestCase):
     # call schedule exactly the kernels they did with nothing prepared, gate open
     x = Tensor.randn(1, 8, TINY_DIM).realize()
     chunk, sp = x[:, :UOp.variable("toks", 1, 8).bind(5)], UOp.variable("start_pos", 0, 63).bind(16)
-    for inp, pos in ((chunk, sp), (x[:, :GDN_DECODE_TOKENS + 1], 16)):
+    for inp, pos in ((chunk, sp), (x[:, :NV_SMALL_T_MAX + 1], 16)):  # Q4.43: the widest decode run is 5 (NV_VERIFY_T5), wider = 6
       with self.subTest(T=str(inp.shape[1])):
         self.assert_same_kernels(self._kernel_asts(False, True, inp, pos), self._kernel_asts(True, True, inp, pos))
 

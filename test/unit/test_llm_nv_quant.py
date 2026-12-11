@@ -683,7 +683,9 @@ class TestQ8QuantizeWarps(unittest.TestCase):
   @unittest.skipIf(sys.version_info < (3, 12), "PYTHON emulator float16 needs 3.12+")
   def test_multi_warp_runs_on_python_emulator(self):
     from test.unit.test_llm_nv_gemm import _emulated_lane_reduce  # handles the WARP lane + LOCAL warp ranges
-    tokens, in_features = 5, 96  # 15 (token, group)s: 8- and 4-warp blocks leave surplus warps in the last block
+    # 21 (token, group)s: 8- and 4-warp blocks leave surplus warps in the last block. Q4.43: 7 tokens (was 5): a 5-token run is a VERIFY
+    # under NV_VERIFY_T5 and keeps decode's one-warp blocks
+    tokens, in_features = 7, 96
     x = (np.random.default_rng(6).standard_normal((tokens, in_features)) * 3).astype(np.float32)
     x[2, :32] = 0
     ref_q, ref_scale, _ = np_q8_quantize(x)

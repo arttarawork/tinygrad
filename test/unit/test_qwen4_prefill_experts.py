@@ -243,7 +243,8 @@ class TestPrefillBranch(unittest.TestCase):
       np.testing.assert_allclose(got, want, rtol=0.05, atol=0.05 * np.abs(want).max())
 
   @unittest.skipIf(__import__("sys").version_info < (3, 12), "PYTHON emulator float16 needs 3.12+")
-  def test_concrete_chunk_equals_decode_steps(self): self._check(5, 5, sym=False, decode=True)
+  # Q4.43: 6 tokens (was 5): a concrete 5-token run is a VERIFY under NV_VERIFY_T5 and takes the decode gemvs itself
+  def test_concrete_chunk_equals_decode_steps(self): self._check(6, 6, sym=False, decode=True)
 
   @unittest.skipIf(__import__("sys").version_info < (3, 12), "PYTHON emulator float16 needs 3.12+")
   def test_symbolic_chunk_matches_generic(self): self._check(6, 8, sym=True, decode=False)
