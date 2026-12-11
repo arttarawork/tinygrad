@@ -577,7 +577,9 @@ class TestWidth5CompilesWithNvrtc(unittest.TestCase):
     print("\n" + "\n".join(rows))
 
 for _name, _fn in SCENARIOS.items():
-  setattr(TestWidth5CompilesWithNvrtc, f"test_{_name}", lambda self, fn=_fn, name=_name: self._compile(fn, name))
+  # spec_verify is left out: its model lives on CPU, where gdn_decode builds its one-lane form (nv._decode_lanes) -- 6.5 MB of CUDA source
+  # at T = 5 that nvrtc works on for tens of minutes and the card never runs; gdn_sinks compiles the card form (32 lanes) of that kernel
+  if _name != "spec_verify": setattr(TestWidth5CompilesWithNvrtc, f"test_{_name}", lambda self, fn=_fn, name=_name: self._compile(fn, name))
 
 if __name__ == "__main__" and "--dump" in sys.argv:
   print(json.dumps({name: [_digest(fn(T)) for T in range(1, 5)] for name, fn in SCENARIOS.items()}, indent=1))
