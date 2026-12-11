@@ -219,7 +219,7 @@ class TestRoutingAndCensus(unittest.TestCase):
 
   def test_generic_paths_unchanged(self):
     b = _block()
-    self.assertNotIn("attn_prep_nv", self._census(b, 5), "T > 4: a prefill-sized concrete chunk")
+    self.assertNotIn("attn_prep_nv", self._census(b, 6), "T > 5 (nv.nv_small_t, Q4.43): a prefill-sized concrete chunk")
     self.assertNotIn("attn_prep_nv", self._census(b, 3, symbolic=True), "symbolic prefill chunk")
     self.assertNotIn("attn_prep_nv", self._census(b, 1, kv_dtype=dtypes.float16), "fp16 cache")
     b2 = _block()
