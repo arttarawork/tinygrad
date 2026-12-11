@@ -10,7 +10,8 @@ from tinygrad.dtype import DType, least_upper_dtype
 from tinygrad.device import Buffer
 from tinygrad.llm.kernels.amd import Linear, gated_delta_prefill, flash_attention, amd_custom_kernels_supported, Q4_0, Q8_0
 from tinygrad.llm.kernels.nv import gated_delta_prefill as nv_gated_delta_prefill, nv_custom_kernels_supported, nv_decode_kernel_supported, \
-  gdn_decode as nv_gdn_decode, GDN_DECODE_TOKENS, GDN_DECODE_Q8, NV_ADOPT_BATCH, ADOPT_BATCH_BLOCKS, gdn_batch_copy as nv_gdn_batch_copy
+  gdn_decode as nv_gdn_decode, GDN_DECODE_TOKENS, GDN_DECODE_Q8, NV_ADOPT_BATCH, ADOPT_BATCH_BLOCKS, gdn_batch_copy as nv_gdn_batch_copy, \
+  NV_SMALL_T_MAX, nv_small_t  # Q4.43
 from tinygrad.llm.kernels.nv_quant import nv_quant_supported, NV_QUANT_TYPES, add_rmsnorm_q8, register_fused_q8, split_k_partials, ffn_act_q8, \
   clear_step_caches, _register_split_k, register_padded, padded_source, register_padded_toks, attn_merge_inputs, q8_quantize, nv_expert_linear, \
   nv_q8_linear, nv_q8_qkv_linear, NV_EXPERT_GATE_UP_FOLD, nv_expert_gate_up_act
@@ -714,7 +715,9 @@ class PLEConfig:
 # T4.132: the NV decode fusions below (the fused norm/residual/activation kernels, one block per token) serve a concrete run of up to
 # this many tokens -- nv_q8_linear's dp4a gemv batch cap (kernels/nv_quant.py: tokens > 4 take the gemm/generic path), the same
 # run the GDN decode kernels cover (GDN_DECODE_TOKENS) -- i.e. a decode step (1) or speculative decoding's VERIFY (<= k+1).
-NV_SMALL_T = 4
+# Q4.43: NV_SMALL_T is the widest such run (5: a fourth draft's VERIFY); the sites read nv_small_t() at call time -- 5 under NV_VERIFY_T5
+# (default), 4 with NV_VERIFY_T5=0 (kernels/nv.py). A run of <= 4 tokens takes exactly the kernels it took before either way.
+NV_SMALL_T = NV_SMALL_T_MAX
 NV_MTP_EH_GEMM = ContextVar("NV_MTP_EH_GEMM", 1)  # Q4.11: the Qwen4 MTP head's eh_proj on the prefill gemm (0 = generic matmul)
 # Q4.4c: qwen4exp's routed experts of a decode step as sel-indexed NV q8 gemvs (FFNBlock._nv_experts); 0 = the generic gather + matmul
 NV_EXPERT_GEMV = ContextVar("NV_EXPERT_GEMV", 1)
@@ -747,12 +750,16 @@ def nv_prefill_tokens(x:Tensor) -> int|None:
   tokens = x.max_shape[1]
   return tokens if NV_PREFILL_FUSED_NORM.value and x.shape[0] == 1 and tokens > NV_SMALL_T and tokens % 16 == 0 else None
 
-@functools.cache
 def spec_k_clamped(k:int) -> int:
-  """T4.132: speculative_generate's draft count, capped so VERIFY (k+1 tokens) stays on the NV_SMALL_T-token decode kernels -- at k=4 the
-  width-5 VERIFY fell to the generic dequant+matmul path (~1.4 s per iteration on the card). Warns once per k."""
-  if k > NV_SMALL_T - 1: print(f"warning: speculative k={k} clamped to {NV_SMALL_T - 1} (VERIFY = k+1 tokens; decode kernels cover {NV_SMALL_T})")
-  return min(k, NV_SMALL_T - 1)
+  """T4.132: speculative_generate's draft count, capped so VERIFY (k+1 tokens) stays on the nv_small_t()-token decode kernels -- at k=4 the
+  width-5 VERIFY fell to the generic dequant+matmul path (~1.4 s per iteration on the card). Warns once per (k, cap). Q4.43: the cap is 4
+  drafts under NV_VERIFY_T5 (default), 3 with NV_VERIFY_T5=0; a server at SPEC_TOKENS <= 3 reaches no width-5 family either way."""
+  return _spec_k_clamped(k, nv_small_t())  # Q4.43: 5 under NV_VERIFY_T5
+
+@functools.cache
+def _spec_k_clamped(k:int, width:int) -> int:
+  if k > width - 1: print(f"warning: speculative k={k} clamped to {width - 1} (VERIFY = k+1 tokens; decode kernels cover {width})")
+  return min(k, width - 1)
 
 def nv_fused_norm(norm:nn.RMSNorm, weight:Tensor|None, x:Tensor, *consumers:Linear) -> Tensor:
   """norm(x) -- T4.125b: on the NV decode path (concrete T <= NV_SMALL_T, `weight` = norm's fp32 copy prepared at load, every consumer
@@ -763,7 +770,7 @@ def nv_fused_norm(norm:nn.RMSNorm, weight:Tensor|None, x:Tensor, *consumers:Line
   T, dim = x.shape[1], x.shape[-1]
   if not (isinstance(dim, int) and dim % 256 == 0 and weight is not None and nv_quant_supported(weight.device)
           and all(c.ggml_type in NV_QUANT_TYPES for c in consumers)): return norm(x)
-  if isinstance(T, int) and T <= NV_SMALL_T: tokens, residual = T * cast(int, x.shape[0]), x.reshape(T * cast(int, x.shape[0]), dim)
+  if isinstance(T, int) and T <= nv_small_t(): tokens, residual = T * cast(int, x.shape[0]), x.reshape(T * cast(int, x.shape[0]), dim)
   elif (T_pad := nv_prefill_tokens(x)) is not None: tokens, residual = T_pad, x  # T4.141: the (1, T, D) chunk (add_rmsnorm_q8's docstring)
   else: return norm(x)
   _, q, scale, _ = add_rmsnorm_q8(residual, weight, norm.eps)
@@ -866,7 +873,7 @@ class FFNBlock:
           act = sg.silu().contiguous() * su
           # Q4.4c: at an NV decode step (both gemvs left split-K partials) SiLU(gate)*up and ffn_down_shexp's q8 activations are one
           # ffn_act_q8 kernel (the dense FFN's T4.127a); the generic act above is then never read. NV_SHEXP_ACT=0 = generic
-          if (NV_SHEXP_ACT.value and isinstance(x.shape[1], int) and x.shape[1] <= NV_SMALL_T  # Q4.14: a prefill chunk's partials are k-first
+          if (NV_SHEXP_ACT.value and isinstance(x.shape[1], int) and x.shape[1] <= nv_small_t()  # Q4.14: a prefill chunk's partials are k-first
               and self.ffn_down_shexp.ggml_type in NV_QUANT_TYPES and (sgp := split_k_partials(sg)) is not None
               and (sup := split_k_partials(su)) is not None):
             tokens, hidden = cast(int, sgp.shape[0]), cast(int, sgp.shape[1])
@@ -899,7 +906,7 @@ class FFNBlock:
     # launches/step on the 27B (T4.123 profile, P3). Every other path (generic dequant+matmul, AMD, prefill,
     # symbolic T) keeps the contiguous: this task must not change their kernels or numerics.
     T = x.shape[1]
-    if (isinstance(T, int) and T <= NV_SMALL_T and nv_quant_supported(self.ffn_gate.weight.device)
+    if (isinstance(T, int) and T <= nv_small_t() and nv_quant_supported(self.ffn_gate.weight.device)  # Q4.43: 5 under NV_VERIFY_T5
         and self.ffn_gate.ggml_type in NV_QUANT_TYPES and self.ffn_up.ggml_type in NV_QUANT_TYPES):
       gate, up = self.ffn_gate(x), self.ffn_up(x)
       # T4.127a: when ffn_down will actually read it through nv_q8_linear (same build-only-if-consumed guard
@@ -947,7 +954,7 @@ class FFNBlock:
     rows prepared by HCBlockMixin.prepare_nv_norms), and SiLU(gate)*up + ffn_down_shexp's q8 as one merged ffn_act_q8 over its split-K partials.
     Bit-identical to the two-gemv path (NV_SHEXP_DECODE_FOLD=0): same Q8_0 rows, same (q, scale) input, same split-K C = ceil(D/1024)."""
     if not (NV_SHEXP_DECODE_FOLD.value and NV_SHEXP_ACT.value and (lin := self.nv_shexp_gate_up) is not None
-            and isinstance(x.shape[1], int) and x.shape[1] <= NV_SMALL_T
+            and isinstance(x.shape[1], int) and x.shape[1] <= nv_small_t()  # Q4.43: 5 under NV_VERIFY_T5
             and self.ffn_down_shexp.ggml_type in NV_QUANT_TYPES and nv_quant_supported(x.device)): return None
     if (gu := nv_q8_linear(lin, x)) is None or (p := split_k_partials(gu)) is None: return None
     tokens, H = cast(int, p.shape[0]), self.ffn_gate_shexp.out_features
@@ -971,7 +978,7 @@ class FFNBlock:
     softmax over the k and sigmoid(x . ffn_gate_inp_shexp). None = the generic graph (NV_MOE_ROUTE=0, not prepared, prefill, geometry)"""
     B, T, D = x.shape
     E, k = self.config.num_experts, self.config.num_experts_per_tok
-    if not (NV_MOE_ROUTE.value and self.nv_shexp_gate_w is not None and isinstance(T, int) and isinstance(D, int) and B * T <= NV_SMALL_T
+    if not (NV_MOE_ROUTE.value and self.nv_shexp_gate_w is not None and isinstance(T, int) and isinstance(D, int) and B * T <= nv_small_t()
             and logits.dtype == dtypes.float32 and moe_route_ok(E, k, D) and nv_quant_supported(x.device)): return None
     tokens = cast(int, B * T)
     sel, probs, sg = moe_route(logits.reshape(tokens, E), x.reshape(tokens, D).float(), self.nv_shexp_gate_w, k)
@@ -980,7 +987,7 @@ class FFNBlock:
   def _nv_experts_partials(self, x:Tensor, sel:Tensor) -> Tensor|None:
     """Q4.22: the decode routed-expert down partials (B*T*k, D, Cd) fp32 (before .sum(-1)), shared by _nv_experts and _nv_ffn_parts."""
     T, ws = x.shape[1], (self.ffn_gate_exps, self.ffn_up_exps, self.ffn_down_exps)
-    if not (NV_EXPERT_GEMV.value and isinstance(T, int) and T <= NV_SMALL_T and all(w.nv_probe is not None for w in ws)
+    if not (NV_EXPERT_GEMV.value and isinstance(T, int) and T <= nv_small_t() and all(w.nv_probe is not None for w in ws)
             and self.ffn_gate_exps.weight.device == x.device and nv_quant_supported(x.device)): return None
     gp, up, dp = (cast(Linear, w.nv_probe) for w in ws)
     B, k, D = cast(int, x.shape[0]), self.config.num_experts_per_tok, cast(int, x.shape[-1])
@@ -1003,7 +1010,8 @@ class FFNBlock:
     Q4.5a: a prefill chunk (symbolic or concrete T > NV_SMALL_T, batch 1) takes _nv_experts_prefill unless NV_EXPERT_PREFILL=0."""
     T, ws = x.shape[1], (self.ffn_gate_exps, self.ffn_up_exps, self.ffn_down_exps)
     if not (all(w.nv_probe is not None for w in ws) and self.ffn_gate_exps.weight.device == x.device and nv_quant_supported(x.device)): return None
-    if not (isinstance(T, int) and T <= NV_SMALL_T): return self._nv_experts_prefill(x, sel) if NV_EXPERT_PREFILL.value and x.shape[0] == 1 else None
+    if not (isinstance(T, int) and T <= nv_small_t()):  # Q4.43: 5 under NV_VERIFY_T5
+      return self._nv_experts_prefill(x, sel) if NV_EXPERT_PREFILL.value and x.shape[0] == 1 else None
     if (p := self._nv_experts_partials(x, sel)) is None: return None
     B, k = cast(int, x.shape[0]), self.config.num_experts_per_tok
     return p.sum(-1).reshape(B, T, k, cast(Linear, self.ffn_down_exps.nv_probe).out_features)
@@ -1017,7 +1025,7 @@ class FFNBlock:
     if not (gating == ExpertGating.SOFTMAX_WEIGHT and not normalize_topk): return None
     if self.ffn_gate_exps.weight.device != x.device: return None
     B, T, D = x.shape
-    if not (isinstance(T, int) and isinstance(D, int) and cast(int, B) * T <= NV_SMALL_T): return None
+    if not (isinstance(T, int) and isinstance(D, int) and cast(int, B) * T <= nv_small_t()): return None  # Q4.43: 5 under NV_VERIFY_T5
     tokens = cast(int, B) * T
     logits = self._router_logits(x)
     if (route := self._nv_route(x, logits)) is None: return None
@@ -1077,7 +1085,7 @@ class FFNBlock:
     if (dim % 256 == 0 and not hasattr(self, 'ffn_gate_exps') and not hasattr(self, 'ffn_gate_tp')
         and nv_quant_supported(self.ffn_gate.weight.device) and self.ffn_gate.ggml_type in NV_QUANT_TYPES
         and self.ffn_up.ggml_type in NV_QUANT_TYPES and self.nv_norm_weights is not None):
-      if isinstance(T, int) and T <= NV_SMALL_T:
+      if isinstance(T, int) and T <= nv_small_t():  # Q4.43: 5 under NV_VERIFY_T5
         tokens = T * cast(int, x.shape[0])
         # T4.125b: the producing gemv's own split-K partials (ssm_out/attn_output via nv_q8_linear), summed in-kernel -- attn_out's
         # summing reduce is then never read; anything else (a generic Linear) still folds in as one C=1 "split"
@@ -1389,7 +1397,7 @@ class TransformerBlock(FFNBlock):
     kernels run (nv_decode_attention_ok), per-head q/k norms with load-time weights (prepare_nv_norms), the output gate, a text rope
     position. None = the generic graph (prefill chunks, image rope rows, NV_ATTN_PREP=0, every other config)."""
     cfg, T = self.config, q.shape[1]
-    if not (NV_ATTN_PREP.value and isinstance(T, int) and T <= NV_SMALL_T and self.nv_qk_norm_weights is not None and not isinstance(rope, Tensor)
+    if not (NV_ATTN_PREP.value and isinstance(T, int) and T <= nv_small_t() and self.nv_qk_norm_weights is not None and not isinstance(rope, Tensor)
             and self.cache_kv.dtype == dtypes.uint8 and attn_prep_geometry_ok(cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, cfg.rope_dim)
             and nv_decode_attention_ok(q.device, cfg.head_dim, self.cache_kv)): return None
     return attn_prep(q, k, v, *self.nv_qk_norm_weights, self.freqs_cis, self.cache_kv, self.cache_kv_scale, start_pos, rope, cfg.n_heads,
@@ -1528,7 +1536,7 @@ class GatedDeltaNetBlock(FFNBlock):
     as their own q8_quantize_nv of it did."""
     T, dim = x.shape[1], self.config.dim
     if dim % 256 == 0 and self.nv_norm_weights is not None and nv_quant_supported(self.nv_norm_weights[0].device):
-      if isinstance(T, int) and T <= NV_SMALL_T:
+      if isinstance(T, int) and T <= nv_small_t():  # Q4.43: 5 under NV_VERIFY_T5
         tokens = T * cast(int, x.shape[0])
         _, q, scale, fp16_out = add_rmsnorm_q8(x.reshape(tokens, dim), self.nv_norm_weights[0], self.attn_norm.eps, want_fp16=True)
         assert fp16_out is not None
@@ -1589,7 +1597,7 @@ class GatedDeltaNetBlock(FFNBlock):
     # scan/ssm_norm/gate) instead of 13 small generic kernels around the fused scan -- kernels/nv.py's gdn_decode. Same gate as the
     # fused decode scan below; prefill (symbolic or T > GDN_DECODE_TOKENS) never comes here. T4.132: a concrete run of up to
     # GDN_DECODE_TOKENS tokens (speculative decoding's VERIFY) takes the same two kernels, the tokens sequential inside them.
-    if not symbolic and T <= GDN_DECODE_TOKENS and self.nv_decode_weights is not None and nv_decode_kernel_supported(x.device):
+    if not symbolic and T <= nv_small_t() and self.nv_decode_weights is not None and nv_decode_kernel_supported(x.device):  # Q4.43: 5 too
       x = x.half()
       # T4.127b: ssm_beta(x)/ssm_alpha(x) -- two f16 gemvs on the same input -- fused into one over their load-time
       # concatenated weight (prepare_nv_decode) when that's ready; gdn_decode reads beta/alpha out of the one result
@@ -1907,7 +1915,7 @@ class HCMixer:
   def nv_ok(self, res:Tensor) -> bool:
     """Q4.4c: a decode/VERIFY step on NV (NV_HC_MIX): the mixer kernels below run"""
     B, T, _ = res.shape
-    small = isinstance(T, int) and cast(int, B) * T <= NV_SMALL_T
+    small = isinstance(T, int) and cast(int, B) * T <= nv_small_t()  # Q4.43: 5 under NV_VERIFY_T5
     return self.nv_weight is not None and bool(NV_HC_MIX.value) and small and nv_quant_supported(res.device)
   def __call__(self, res:Tensor, want_fp16:bool=False, pre:tuple[Tensor, Tensor, Tensor]|None=None,
                keep_fp16:bool=False) -> tuple[Tensor, Tensor|None]:
@@ -1926,7 +1934,7 @@ class HCMixer:
         q, scale, inv = (pre[0].reshape(tokens, cast(int, C) // 32, 8), pre[1].reshape(tokens, cast(int, C) // 32),
                          pre[2].reshape(tokens, self.hc))
       register_fused_q8(xn, tokens, cast(int, C), q, scale)
-    if (rows := self.nv_down_rows) is not None and NV_HC_PREFILL.value and not nv and B == 1 and (isinstance(T, UOp) or T > NV_SMALL_T):
+    if (rows := self.nv_down_rows) is not None and NV_HC_PREFILL.value and not nv and B == 1 and (isinstance(T, UOp) or T > nv_small_t()):
       def down(lin:Linear, tiles:int) -> Tensor:
         return out if (out := nv_wmma_linear(lin, xn, NV_HC_PREFILL_TILE.value, tiles)) is not None else lin(xn)
       if NV_HC_DOWN_ONE.value and self.nv_down_all is not None and (lo := nv_wmma_linear(self.nv_down_all, xn, NV_HC_PREFILL_TILE.value,
@@ -2030,7 +2038,7 @@ class HCBlockMixin(FFNBlock):
       self._hc_next_pre = (new_res, q, scale, inv)
       return new_res.reshape(B, T, C)
     # Q4.6a: at a decode/VERIFY step the expert sum, the shared expert's add and this combine are one kernel (NV_HC_FFN_FOLD=0: two)
-    if (NV_HC_FFN_FOLD.value and hasattr(self, 'ffn_gate_exps') and isinstance(T, int) and B * T <= NV_SMALL_T
+    if (NV_HC_FFN_FOLD.value and hasattr(self, 'ffn_gate_exps') and isinstance(T, int) and B * T <= nv_small_t()  # Q4.43: 5 under NV_VERIFY_T5
         and nv_quant_supported(mixed.device)):
       return hc_combine(h, self._feed_forward(mixed, self.config.hc), cast(Tensor, inject))
     return hc_combine(h, self._feed_forward(mixed), cast(Tensor, inject))
@@ -2251,7 +2259,7 @@ class PLEModule:
     if (NV_PLE_KEY_GEMV.value and self.nv_key_w is not None and isinstance(emb.numel(), int)
         and cast(int, emb.shape[-1]) % 128 == 0 and nv_quant_supported(emb.device)):
       tokens = cast(int, emb.numel()) // cast(int, emb.shape[-1])
-      if tokens <= NV_SMALL_T:
+      if tokens <= nv_small_t():  # Q4.43: 5 under NV_VERIFY_T5
         out = nv_f16_gemv_raw(self.nv_key_w, emb, self.key.out_features, out_dtype=dtypes.float32)
         return out.reshape(*emb.shape[:-1], self.key.out_features)
     return self.key(emb)
@@ -2632,11 +2640,11 @@ class Qwen4MTPHead(MTPHead):
     x = e.unsqueeze(2).expand(B, T, hc, E).cat(hn, dim=-1)
     # Q4.10: the NV decode gemv takes <= 4 rows = one position's hc streams. The k-token MTP cache rewrite (T = k > 1) sent 4k rows to the
     # generic dequant matmul (2-3.4 ms per speculative iteration on the card); one call per position keeps it on the gemv.
-    if isinstance(T, int) and 1 < T <= NV_SMALL_T and cast(int, B) * cast(int, hc) <= 4 and nv_quant_supported(dev):
+    if isinstance(T, int) and 1 < T <= nv_small_t() and cast(int, B) * cast(int, hc) <= 4 and nv_quant_supported(dev):  # Q4.43: 5 under NV_VERIFY_T5
       return Tensor.cat(*[self.eh_proj(x[:, t:t+1]) for t in range(T)], dim=1).reshape(B, T, cast(int, hc) * cast(int, E))
     # Q4.11: a prefill chunk or a wide rewrite as (B, T*hc, 2E) rows -- the tensor-core gemm reads a 4D x as hc = 4 tokens and declines
     # (the generic dequant matmul). NV_MTP_EH_GEMM=0 = the old path
-    if NV_MTP_EH_GEMM.value and nv_quant_supported(dev) and not (isinstance(T, int) and T <= NV_SMALL_T):
+    if NV_MTP_EH_GEMM.value and nv_quant_supported(dev) and not (isinstance(T, int) and T <= nv_small_t()):  # Q4.43: 5 under NV_VERIFY_T5
       return self.eh_proj(x.reshape(B, T * hc, 2 * E)).reshape(B, T, cast(int, hc) * cast(int, E))
     return self.eh_proj(x).reshape(B, T, cast(int, hc) * cast(int, E))
 
@@ -3390,7 +3398,7 @@ class Transformer:
         for _ in range(2): self(Tensor([[0] * w], dtype="int32", device=self.blk[0].device), v_sp.bind(1), None, spec=True, ple_e=ple_e)
       # T4.132: the partial-accept adopt family (spec_track slot -> live GDN state; the VERIFY drives above made spec_track)
       if self.has_recurrent_block:
-        for _ in range(2): self._spec_replay(("adopt",), self._adopt_step, UOp.variable("spec_m", 0, GDN_DECODE_TOKENS - 2).bind(0))
+        for _ in range(2): self._spec_replay(("adopt",), self._adopt_step, self._adopt_var().bind(0))
       # T4.152 / AG.11a: warm tier-1 lookup iterations for every width 1..spec_k and both temperatures, capturing ("accept_lookup", kk+1)
       if SPEC_LOOKUP.value:
         with Context(SPEC_LOOKUP_W=1, SPEC_LOOKUP_WMAX=0):
@@ -3942,6 +3950,11 @@ class Transformer:
       cast(Tensor, self.mtp_head.block(self.mtp_head._block_in(self, h_all, chunk), mtp_pos)).realize()
     return outs
 
+  def _adopt_var(self) -> UOp:
+    """T4.132: the adopt family's slot Variable, 0..2 -- Q4.43: 0..spec_slots-1 once a fourth draft grew spec_track to 4 slots (the bound is in
+    the adopt kernel's ast; growing spec_track drops that family, so it recaptures with the new bound). <= 3 slots: the same 0..2 as before."""
+    return UOp.variable("spec_m", 0, max(GDN_DECODE_TOKENS - 1, self.spec_slots) - 1)
+
   def _spec_track_slots(self, k:int) -> None:
     """T4.132: every GDN block's spec_track holds k slots -- the widest VERIFY (k+1 tokens) has k partial accepts -- not the most the
     kernels allow (k=2: 2 x 151 MB at 27B geometry instead of 3). Growing it reallocates the buffers on the next VERIFY, so the graphs
@@ -4147,7 +4160,7 @@ class Transformer:
     v_toks_s = UOp.variable("toks", 1, short_chunk) if short_chunk else None
     v_mtp_toks, v_mtp_pos = UOp.variable("mtp_toks", 1, chunk_size), UOp.variable("mtp_pos", 0, self.max_context - 1)
     v_mtp_toks_s = UOp.variable("mtp_toks", 1, short_chunk) if short_chunk else None
-    v_adopt = UOp.variable("spec_m", 0, GDN_DECODE_TOKENS - 2)  # T4.132: the accepted-draft count a partial accept adopts (_adopt_step)
+    v_adopt = self._adopt_var()  # T4.132: the accepted-draft count a partial accept adopts (_adopt_step)
 
     # --- prefill: generate()'s own chunking loop (same v_start_pos/v_toks vars, same zero-padded token buffer, same get_start_pos
     # cache reuse) -- generate() itself is never called; this is a self-contained copy of just its chunking loop. T4.132: every chunk
