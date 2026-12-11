@@ -18,7 +18,7 @@ from tinygrad.renderer import Estimates
 from tinygrad.llm.kernels.amd import (
   Linear, Q4_K, Q5_K, Q6_K, IQ4_XS, Q8_0, Q4_0, Q4_1, IQ4_NL, Q3_K, IQ3_XXS, IQ3_S, GGML_BLOCK_SIZE, Q8_GROUP_SIZE, Q4_WORDS, Q5_WORDS,
   Q6_BYTES, IQ4_WORDS, _half, _q5_scales, _iq4_scales, IQ_GRID_SIZES, kernel_var)
-from tinygrad.llm.kernels.nv import warp_reduce, _nv_device_ok, iq_grid
+from tinygrad.llm.kernels.nv import warp_reduce, _nv_device_ok, iq_grid, nv_small_t
 
 NV_CUSTOM_QUANT = ContextVar("NV_CUSTOM_QUANT", 0)  # 0 = never take this path, even on NV (default: byte-identical everywhere)
 NV_QUANT_TYPES = (Q4_K, Q5_K, Q6_K, IQ4_XS, Q8_0, Q4_0, Q4_1, IQ4_NL, Q3_K, IQ3_XXS, IQ3_S)  # T4.98k adds the three 3-bit formats
@@ -346,7 +346,8 @@ def q8_quantize(x:Tensor, tokens:int, in_features:int, sums:bool=False) -> tuple
   (nv_gdn_prep's post-scan kernel, for the Q5_K ssm_out) serves both kinds."""
   if (hit := _fused_q8.get((x.uop, tokens, in_features))) is not None and (not sums or len(hit) == 3):
     return tuple(Tensor(u) for u in hit[:2+sums])
-  warps = max(NV_Q8_WARPS.value, 1) if tokens > 4 else 1  # T4.128 (step 6): multi-warp blocks for prefill; decode as it was
+  # T4.128 (step 6): multi-warp blocks for prefill; decode as it was. Q4.43: a width-5 VERIFY (nv_small_t) keeps decode's one-warp blocks
+  warps = max(NV_Q8_WARPS.value, 1) if tokens > nv_small_t() else 1
   return tuple(Tensor(u) for u in _q8_quantize_cached(x.uop, tokens, in_features, sums, warps))
 
 # T4.123e: model.py's _ffn_output/GatedDeltaNetBlock's own norm-site helper call self.ffn_norm(h)/self.attn_norm(x)
@@ -652,7 +653,7 @@ def add_rmsnorm_q8(residual:Tensor, weight:Tensor, eps:float, partials:Tensor|No
   # T4.137: NV_NORM_SPLIT read here (uncached) and passed into the cache key; 1 = per_thread blocks per token (one q8 group per warp each)
   # T4.141 (10-31 card): the split pays only at decode width -- at 128 tokens one block per token already fills the SMs and the split's 5 blocks
   # re-read the row + partials (chunk 116.4 ms split vs 114.6 unsplit; decode 9.3 vs 13.4 us). Bit-identical either way (T4.137's tests).
-  split = dim // threads if NV_NORM_SPLIT.value and tokens <= 4 else 1
+  split = dim // threads if NV_NORM_SPLIT.value and tokens <= nv_small_t() else 1  # Q4.43: a width-5 VERIFY splits as decode does
   # T4.146: NV_NORM_WORDS read here (uncached) too -- the split decode kernel on a 4x narrower block, same outputs
   if NV_NORM_WORDS.value and isinstance(toks, int) and not kfirst and not q8_fp16 and _words_geometry(dim, threads, split):
     fxn = functools.partial(_add_rmsnorm_q8_words_kernel, tokens=tokens, dim=dim, eps=eps, C=C, want_fp16=want_fp16, threads=threads, split=split)
@@ -726,7 +727,8 @@ def ffn_act_q8(gate_partials:Tensor, up_partials:Tensor, tokens:int, hidden_dim:
   scale = Tensor.empty(tokens, groups, dtype=dtypes.float32, device=dev)
   extra = [Tensor.empty(tokens, groups, dtype=dtypes.float32, device=dev)] if sums else []
   # T4.141: NV_Q8_WARPS read here (uncached), as q8_quantize does; warps 0 = the decode kernel. T4.146: NV_ACT_DECODE_WARPS at decode width
-  warps = max(NV_Q8_WARPS.value, 1) if tokens > 4 else max(NV_ACT_DECODE_WARPS.value, 0)
+  # Q4.43: a width-5 VERIFY (nv_small_t) on the decode-width layout too
+  warps = max(NV_Q8_WARPS.value, 1) if tokens > nv_small_t() else max(NV_ACT_DECODE_WARPS.value, 0)
   fxn = functools.partial(_ffn_act_q8_kernel, tokens=tokens, hidden_dim=hidden_dim, C=C, warps=warps, kfirst=kfirst,
                           **({"merged": True} if merged else {}))
   outs = Tensor.custom_kernel(q, scale, gate_partials, up_partials, *extra, fxn=fxn)
@@ -1147,7 +1149,7 @@ def nv_q8_linear(layer:Linear, x:Tensor) -> Tensor|None:
   numel = x.numel()
   if not isinstance(numel, int): return None  # symbolic token count: no padded-chunk path ported yet (T4.98f)
   tokens = numel // layer.in_features
-  if tokens > 4: return None  # decode-only for now
+  if tokens > nv_small_t(): return None  # decode-only for now; Q4.43: a width-5 VERIFY too (the token loop below is unrolled per token)
   # T4.125a / Q4.24 #1: Q4_0/IQ4_NL/Q6_K (and Q8_0 under NV_Q8_0_U16=1) read their packed weight through set_quantized's uint16 view
   weight = _decode_weight(layer)
   raw, out_features, in_features = weight.uop.buf_uop, layer.out_features, layer.in_features
@@ -1219,7 +1221,7 @@ def nv_q8_qkv_linear(q_lin:Linear, k_lin:Linear, v_lin:Linear, x:Tensor) -> tupl
   numel = x.numel()
   if not isinstance(numel, int): return None
   tokens = numel // I
-  if tokens > 4: return None
+  if tokens > nv_small_t(): return None  # Q4.43: a width-5 VERIFY too
   wq, wk, wv = _decode_weight(q_lin), _decode_weight(k_lin), _decode_weight(v_lin)
   if not (wq.dtype == wk.dtype == wv.dtype): return None
   oq, ok, ov = q_lin.out_features, k_lin.out_features, v_lin.out_features

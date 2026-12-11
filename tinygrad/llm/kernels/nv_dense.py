@@ -30,7 +30,7 @@ from tinygrad.engine.realize import capturing
 from tinygrad.dtype import AddrSpace, DType, dtypes, least_upper_dtype
 from tinygrad.uop.ops import AxisType, KernelInfo
 from tinygrad.llm.kernels.amd import Linear, IQ_GRID_SIZES
-from tinygrad.llm.kernels.nv import warp_reduce, iq_grid, f16_dot_lane
+from tinygrad.llm.kernels.nv import warp_reduce, iq_grid, f16_dot_lane, nv_small_t
 
 WARP_SIZE, VAL_CHUNK = 32, 4
 # T4.138 (step 4): a prefill call (tokens > 4) gives each warp a tile of NV_F16_GEMV_TOKENS tokens x NV_F16_GEMV_ROWS output rows: a
@@ -46,7 +46,8 @@ NV_F16_GEMV_VERIFY_TILE = ContextVar("NV_F16_GEMV_VERIFY_TILE", 1)
 
 def _gemv_tile(tokens:int, out_features:int) -> dict[str, int]:
   if tokens <= 1: return {}
-  if tokens <= 4: return {"tile_tokens": tokens, "tile_rows": 1} if NV_F16_GEMV_VERIFY_TILE.value else {}
+  # Q4.43: a width-5 VERIFY (nv_small_t) tiles all 5 tokens in one warp: 5 accumulators per lane instead of 4
+  if tokens <= nv_small_t(): return {"tile_tokens": tokens, "tile_rows": 1} if NV_F16_GEMV_VERIFY_TILE.value else {}
   t, r = NV_F16_GEMV_TOKENS.value, NV_F16_GEMV_ROWS.value
   return {"tile_tokens": t if t > 1 and tokens % t == 0 else 1, "tile_rows": r if r > 1 and out_features % r == 0 else 1}
 

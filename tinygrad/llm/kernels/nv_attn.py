@@ -30,7 +30,7 @@ from tinygrad.dtype import AddrSpace, dtypes
 from tinygrad.helpers import ContextVar
 from tinygrad.uop.ops import AxisType, KernelInfo, Ops, resolve
 from tinygrad.llm.kernels.amd import _unbind, kernel_var
-from tinygrad.llm.kernels.nv import warp_reduce, _nv_device_ok, NV_PREFILL_EARLY_OUT
+from tinygrad.llm.kernels.nv import warp_reduce, _nv_device_ok, NV_PREFILL_EARLY_OUT, nv_small_t
 
 NV_CUSTOM_ATTN = ContextVar("NV_CUSTOM_ATTN", 0)
 NV_ATTN_QROWS = ContextVar("NV_ATTN_QROWS", 1)  # T4.107b: query rows per prefill block (register budget vs K/V re-reads; tune on the card)
@@ -425,8 +425,11 @@ def nv_verify_attention(q:Tensor, cache_kv:Tensor, cache_kv_scale:Tensor|None, v
   sees keys < start_pos + t + 1, nv_prefill_attention's causal limit) on the decode mma kernel; (B,H,T,D) float32, or None when the
   run, the cache or the device doesn't fit it (the caller takes nv_prefill_attention)."""
   T = q.shape[2]
-  if not NV_ATTN_DEC_MMA_T.value or not isinstance(T, int) or not 2 <= T <= MAX_VERIFY_TOKENS: return None
+  if not NV_ATTN_DEC_MMA_T.value or not isinstance(T, int) or not 2 <= T <= nv_small_t(): return None
   if not _decode_mma_ok(q, cache_kv, cache_kv_scale): return None
+  # Q4.43: a width-5 VERIFY (NV_VERIFY_T5) stays on this kernel while G*T fits the two m-tiles (G <= 6: 30 rows); at G = 7, 8 a third m-tile
+  # would carry 5 row groups of O accumulators (T4.144 already moved q to shared memory at 3) -- that run takes nv_prefill_attention instead
+  if T > MAX_VERIFY_TOKENS and cast(int, q.shape[1]) // cast(int, cache_kv.shape[2]) * T > 32: return None
   return _decode_mma_attention(q, cache_kv, cast(Tensor, cache_kv_scale), valid_kv_len)
 
 # ******** T4.144: the attention block's post-attention glue as one kernel ********

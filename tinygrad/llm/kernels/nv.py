@@ -159,6 +159,14 @@ def _added(xs) -> UOp: return functools.reduce(lambda a, b: a + b, xs)  # left t
 # slots. tokens == 1 builds the exact graph it always did (the row helpers index with `b` alone there, not `b*1 + 0`): the T == 1
 # render is pinned by test_llm_nv_scan.py's md5.
 GDN_DECODE_TOKENS = 4
+# Q4.43: a fourth draft (SPEC_TOKENS=4) runs VERIFY at width 5. The decode kernels hold a run's tokens as an unrolled loop inside the warp
+# or as one block per token, so a fifth token is the same layout one step longer; only the width caps knew about 4 (this assert, nv_quant's
+# gemv / norm / act dispatch, nv_dense's VERIFY tile, nv_attn's verify gate, model.py's NV_SMALL_T sites). NV_VERIFY_T5=1 (default) lets
+# them take runs of up to NV_SMALL_T_MAX tokens; 0 = the cap of 4 as before (spec_k_clamped then caps k at 3). Read at call time, never in
+# a cached kernel builder; a run of <= 4 tokens builds the same kernels either way (test_qwen4_verify_t5.py's RENDER_MD5).
+NV_VERIFY_T5 = ContextVar("NV_VERIFY_T5", 1)
+NV_SMALL_T_MAX = 5
+def nv_small_t() -> int: return NV_SMALL_T_MAX if NV_VERIFY_T5.value else GDN_DECODE_TOKENS
 # T4.132: a speculative VERIFY run (tokens > 1) may also hand both kernels a `track` buffer: the conv window / recurrent state after each
 # of its first tokens-1 tokens, (S, B, ...) with S >= tokens-1 -- what a partial accept of m < tokens-1 drafts adopts as the live state
 # (model.py's GatedDeltaNetBlock.spec_track / Transformer._adopt_step) instead of re-running the accepted tokens. Written from values the
@@ -345,7 +353,7 @@ def gdn_decode(qkv:Tensor, out_gate:Tensor|None, beta_alpha:Tensor|tuple[Tensor,
   form returns z alone (see _z_q8)."""
   batch, heads, value_dim, _ = state.shape
   tokens = cast(int, qkv.shape[1])
-  assert 1 <= tokens <= GDN_DECODE_TOKENS, f"{tokens=}"
+  assert 1 <= tokens <= nv_small_t(), f"{tokens=}"  # Q4.43: up to 5 under NV_VERIFY_T5
   channels, device = conv_state.shape[2], conv_state.device
   lanes = _decode_lanes(device)
   assert start_pos.is_bound_var
