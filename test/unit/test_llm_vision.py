@@ -13,6 +13,18 @@ class TestVisionEncoderTiny(unittest.TestCase):
     enc = VisionEncoder(TINY, "CPU")
     self.assertEqual(enc(Tensor.randn(24, TINY.patch_vec), (1, 4, 6)).shape, (6, 16))   # 4x6 patches -> 6 merged tokens of width `out`
 
+  def test_pad_keeps_outputs(self):
+    # Q4.25: 6x6 = 36 patches are padded to a multiple of VISION_PAD with masked dummy rows; the real patches' outputs must not move
+    from tinygrad import Context
+    Tensor.manual_seed(0)
+    enc, patches = VisionEncoder(TINY, "CPU"), Tensor.randn(36, TINY.patch_vec).realize()
+    with Context(VISION_PAD=0): ref = enc(patches, (1, 6, 6)).numpy()
+    got = enc(patches, (1, 6, 6)).numpy()           # the default pads 36 -> 64
+    with Context(VISION_PAD=8): got8 = enc(patches, (1, 6, 6)).numpy()   # 36 -> 40
+    self.assertEqual(got.shape, (9, 16))
+    np.testing.assert_allclose(got, ref, rtol=1e-4, atol=1e-5)
+    np.testing.assert_allclose(got8, ref, rtol=1e-4, atol=1e-5)
+
   def test_merge_window_order(self):
     row, col = merge_window_rowcol(1, 4, 6, 2)
     # window-major: window (rows 0-1, cols 0-1) as r0c0, r0c1, r1c0, r1c1, then the window at cols 2-3

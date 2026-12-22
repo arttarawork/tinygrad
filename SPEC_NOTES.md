@@ -36,7 +36,10 @@ decode step at the boundary, no special-casing needed):
 (T4.66b removed the CHECKPOINT step and the REDO forward pass this table used to have here — a
 device-side GDN-state clone every iteration, and a whole second main-model forward on every partial
 accept — replacing both with FIXUP: reading the correct post-partial-accept state directly out of
-data the VERIFY forward already computed, instead of rolling back and recomputing it. See §7.)
+data the VERIFY forward already computed, instead of rolling back and recomputing it. See §7.
+T4.66d reverted to CHECKPOINT+REDO; T4.132b brings FIXUP back as the **adopt** replay — VERIFY's GDN
+blocks store their state after each token into `spec_track` (on the card from inside the gdn_decode
+kernels), and slot `m` becomes the live state. See §9.)
 
 `verify_ids[i]` (i=0..k_eff) is the greedy id predicting the position *after* `chunk_ids[i]` was fed,
 so it lines up with draft `d_i == chunk_ids[i+1]` for `i<k_eff`; `verify_ids[k_eff]` has no draft
@@ -364,3 +367,96 @@ built directly a la `test_gdn_scan_parity.py::make_block`, no GGUF needed) and
 drafted position of every chain and wrong about every later one, forcing a genuine mid-chain partial accept
 (`0 < m < k_eff`) deterministically every iteration (confirmed via SPEC_STATS, not just inferred) — greedy
 output still matches `generate()` exactly.
+
+## 8. T4.132 (10-30) — the checkpoint ordering bug on the card, and the loop as graph replays
+
+**Root cause of "every VERIFY row wrong on the card, T=1 included, under every kernel knob" (bisect2.log).** Step 1's
+`GatedDeltaNetBlock.checkpoint` returned the block's INPUT as `AFTER(x, <snapshot assigns>)`. In this scheduler
+(`schedule/__init__.py create_schedule`) an AFTER's trailing srcs are the CALL/END kernels that write its buffer (plus join
+deps for THOSE kernels); a reader of an AFTER state depends only on that AFTER's own kernels. An AFTER wrapped around an
+input has none, so the block's call lost its RAW dependency on x's producer and read an unwritten buffer (deterministic
+garbage on the card, NaN on a NaN-poisoned CPU allocator), and the snapshot copies ran first only by queue order. The CPU
+tests never saw it: `_load`/`_load_gdn`'s greedy streams are one repeating id and CPU allocations are zero-filled.
+Fix: the ordering edge lives on the STATE — each live state Tensor becomes `AFTER(state, STORE(snap, state))` for the call
+(Tensor.assign's own STORE+AFTER idiom on the copied buffer); the block's reads depend on the copy kernel, its in-place
+store supersedes it, the realize maps the views back to plain buffers. `restore=True` copies the other way (REDO).
+Pinned by `TestSpecForwardMatchesDecode` on `_load_gdn_varied` (6 blocks, 12 distinct greedy ids): generate() vs
+forward(spec=True) one token at a time vs widths 1..4, row by row.
+
+**Loop graphs (step 6).** `Transformer.spec_jit`: `("draft", i)` one TinyJit per draft step (h_last, the previous id, the bound
+`draft_pos_i`, temp; greedy/sampled decided in-graph), `("accept", n, greedy)` the accept test + readback, `("mtp_prefill",
+bound)` MTPHead.prefill's block call (symbolic width, shared by the prompt fill and the accept-time rewrite); REDO is its own
+`__call__` family per width (`key + ("redo",)`) whose GDN blocks restore the checkpoint inside the graph. Jit inputs are
+`fresh_copy`'d (a view of a jit output or an unpadded tensor folds `.contiguous()` away and changes the input signature:
+JitError "args mismatch"); the next anchor is uploaded from the readback id, never a view with a baked offset. A draft
+patched onto the MTPHead INSTANCE (the forced-accept test oracles) runs eagerly. Per warm iteration on the tiny model
+(`TestSpecLaunchCensus`): replays = k drafts + VERIFY + accept + (rewrite | REDO) [+ rewrite], eager launches 3–4 of 1–2
+kernels (h_last copy + anchor upload, the chunk cat, REDO's / the rewrite's input prep). Before: ~93 eager draft launches,
+96 eager restore assigns per partial accept, the accept math and the rewrite trace re-dispatched every iteration.
+`SPEC_DEBUG=1` prints per-iteration verify-row NaN/inf counts, argmax ids, chunk and emitted ids to stderr; an id outside
+[0, vocab) raises instead of being emitted (`spec_check_ids`).
+
+## 9. T4.132b (10-30) — the iteration as drafts + one VERIFY on the decode kernels
+
+The card's phase table (10-30, 2k fill, k=3): 195 ms/iteration for ~2 tokens vs 27 ms per plain decode token — VERIFY(4) 81 ms,
+REDO 43/61/79 ms, the MTP rewrite 21 ms (the prompt's 128-wide family), draft_0 19 ms (eager input realizes), ~17 ms other eager work.
+
+- **k clamped to 3** (`spec_k_clamped`, speculative_generate + warmup): VERIFY is k+1 tokens and the NV decode kernels (q8 gemv,
+  fused norms, gdn_decode) cover 4; width 5 fell to the generic dequant+matmul (~1.4 s/iteration).
+- **The q8 gemv reads each weight once for a multi-token call** (`nv_quant._decode_linear`): the +18 ms per extra VERIFY token was
+  the gemv, not GDN — the token was the outer block range, so every token re-streamed all 15.6 GB of weights. Tokens 2..4 are now a
+  Python loop inside the warp (group_dot's weight loads hash-cons to one). T == 1 renders byte-identically. (The GDN blocks were already
+  on gdn_decode at T <= 4: forward() never passed spec= to the blocks.)
+- **Adopt instead of CHECKPOINT+REDO**: `forward(spec=True)` at a concrete width > 1 calls the GDN blocks with spec=True; gdn_decode
+  (or, off the card, the per-token loop) stores the conv window / recurrent state after each of the first T-1 tokens into
+  `GatedDeltaNetBlock.spec_track` (3 slots: ~462 MB at 27B geometry, replacing spec_snap's ~152 MB). A partial accept replays
+  `spec_jit[("adopt",)]` (m a bound Variable): live state <- slot m. Bit-exact vs a fresh forward of the m+1 accepted tokens (what
+  REDO computed). Note: a multi-token run keeps its conv window fp32 while decode rounds conv_state to fp16 between steps, so VERIFY's
+  states differ from plain decode's by that rounding (pre-existing; REDO had it too).
+- **No eager work in a warm iteration**: `("chain", k_eff)` = all draft steps + VERIFY's input in one graph; `("accept", n, greedy)`
+  = the test + readback + the next anchor/h_last gathered at m on device (the next chain's inputs) + the MTP cache rewrite of all
+  k_eff slots at the k_eff-wide concrete width (slots past the accept are overwritten by the next chain before any read: draft at p
+  stores slot p before attending to <= p). Per warm iteration: chain, VERIFY, accept (+ adopt) replays and one readback.
+  TestSpecLaunchCensus: 0 eager schedules (step 6: 3 schedules / 5 kernels + 6 replays).
+- warmup(): dummy runs at every k_eff 1..spec_k and both temperatures, VERIFY widths 1..spec_k+1, the adopt family.
+- Two CPU codegen bugs worked around: a kernel with a buffer-slot gap plus a THREAD core-id var declares its params out of order with
+  the runtime's argument order (segfault; one store per slot avoids it); a gather fused onto a bool-cast index came out as INDEX by a
+  bool (verification error; m is materialized first).
+
+**Blockers fixed after the first card runs (10-30):**
+- *Plain decode slowed 27.0 -> 34.6 ms/token after warmup(spec_k=3).* Every eager realize walks every live Tensor's graph
+  (`_apply_map_to_tensors`). The MTP block's output returned by the `("accept", n, greedy)` and `("mtp_prefill", bound)` jits stayed a
+  live lazy GETTUPLE graph of the whole precompiled block (tiny model: ~420 nodes each, 2124 live nodes vs 219 before the spec
+  warmup; card ~57k). Those block outputs are now realized inside their graphs and dropped (333 live nodes after the spec warmup).
+  And generate() reads each decoded token straight from the jit's output buffer: no per-token eager copy kernel or graph walk at all
+  (tiny model on CPU: 2.27 -> 1.57 ms/step). `TestLiveGraphsAfterSpec` pins both.
+- *OOM at 262k in warmup.* The spec=True 128-wide prompt-prefill families (greedy + sampled) ran their first call eagerly (the T4.128
+  memory peak). speculative_generate's prompt prefill now replays generate()'s own families at generate()'s chunk width: with an MTP
+  head every plain forward also returns its per-position hidden (the last block's output, already materialized: 2.6 MB per 128-token
+  chunk / 20 KB per decode step held as a jit output, tokens unchanged); the last chunk's own token is the anchor. No spec=True
+  prefill family exists any more (forward(spec=True) at symbolic widths stays for extra/flip_rate.py).
+- `spec_track` holds `spec_k_clamped(k)` slots (k=2: 2 x 151 MB at 27B geometry); a larger k later reallocates and drops the VERIFY
+  and adopt graphs bound to the old buffers.
+- *OOM at 262k, second step: VERIFY's eager first call* (all 16 attention blocks' prefill-attention partials and every other
+  unplanned intermediate alive at once). Every spec family now captures on its first call like the T4.128 prefill families:
+  the concrete-width VERIFY families (Transformer.__call__, prune=True), mtp_prefill (prune=True: the MTP block's KV zero-fill on the
+  first prompt runs once), adopt (no Tensor inputs: no prune), and the chain and accept graphs WITHOUT prune -- a pruned graph keeps
+  Tensor.rand's counter advance out of its replays (upstream semantics, see below), so their one-time work runs eagerly before the
+  loop instead (MTPHead.ready: the MTP block's cache/scale/rope table, the position buffers for widths 1..k, the device-local
+  embedding; the output device's RNG state). The symbolic-width spec families (extra/flip_rate.py's teacher-forced logits) stay
+  eager-first and unpruned: flip_rate perturbs weights between runs and pruning would freeze the weight-derived kernels. The old
+  exemption (fp16-ulp differences between captured-first and eager graphs, the KV zero-fill replayed) no longer applies:
+  test_generate_maintains_cache_and_snapshot_round_trips passes with VERIFY captured first.
+- *engine/jit.py prune_linear (fork fix): stale GDN conv window in every replayed prefill chunk.* Upstream's single pass kept a
+  kernel only if it touched an input or a buffer an EARLIER kept kernel touched. The kernel writing a GDN chunk's conv-window history
+  rows from conv_state reads no input and runs BEFORE the chunk's conv_state write, so it was pruned: every replayed prefill chunk
+  convolved arena garbage in its first conv_kernel-1 rows (tiny varied model at GDN_CHUNK=2: the jitted prefill's state differed from
+  the eager one by the state's own magnitude; SSM_CFG's test model fuses those kernels and never showed it). It has applied to the
+  card's prefill families since they became captured-first + pruned (T4.128) -- the flip gates run spec=True families, which were not
+  pruned. Now a kernel is kept if it touches an input or reads a buffer some kept kernel writes (a fixed point over the whole capture);
+  write-only inits, constant preprocessing and lazily initialized weights stay one-time.
+- *Pre-existing, NOT fixed: a pruned graph replays the capture's random numbers.* Tensor.rand's counter advance touches no input, so
+  prune runs it once: generate()'s captured-first prefill families sample every request's FIRST token with the same Gumbel noise (CPU,
+  near-uniform logits: 12/12 requests drew the same first token; decode-family tokens varied). Keeping in-place updates in replays
+  would fix it but re-runs lazily initialized random weights (the tests' Transformer(cfg) models). A fix belongs at the family: draw
+  the first token's noise outside the pruned graph, or feed the counter as an input.

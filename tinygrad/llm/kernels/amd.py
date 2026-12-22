@@ -79,12 +79,22 @@ class Linear(nn.Linear):
                                       # to a real float matmul on the rest, without losing the packed view below
   packed_bytes:Tensor|None = None  # T4.98j: a uint8 view of the packed weight when self.weight is a uint32 word view (the WMMA
                                    # gemm decodes bytes; a word view's byte extraction (b//4, b%4) re-splits its lane range)
+  packed_u16:Tensor|None = None  # T4.125a: a uint16 view of the packed weight for Q4_0/IQ4_NL/Q6_K (2-byte-aligned, 18/18/210-byte
+                                  # blocks) -- nv_quant.py's decode gemv reads it instead of self.weight's byte view to halve its
+                                  # load-instruction count; None for every other format
+  packed_u32:Tensor|None = None  # T4.128: a uint32 view for Q4_1 (20-byte blocks, 4-byte aligned): the IMMA prefill gemm (nv_gemm.py) reads
+                                  # its d|m and qs words with aligned 32-bit loads; Q4_1's self.weight stays the byte view the decode gemv uses
+  imma_q8_0 = False  # Q4.6b: a Q8_0 Linear the int8 IMMA prefill gemm may take (nv_gemm.NV_IMMA_Q8_0) -- set only by qwen4exp's blocks, so
+                     # every other model's Q8_0 layers (the 27B's MTP eh_proj) keep the fp16 WMMA kernel
   dense_weight:Tensor|None = None  # T4.98h: cached realized-fp16 copy of a non-quantized dense weight (nv_dense.py's
                                     # gemv) -- cast+.contiguous() is real work, cached so it runs once, not every decode step
   def __init__(self, in_features:int, out_features:int, bias=True):
     super().__init__(in_features, out_features, bias)
     self.in_features, self.out_features = in_features, out_features
-  def set_quantized(self, decoded:Tensor):
+  def set_quantized(self, decoded:Tensor, rows:tuple[int, int]|None=None):
+    """rows (Q4.4c): this Linear is rows [r0, r1) of `decoded`, a whole (R, in) tensor's dequant graph -- the packed views start at row
+    r0's first block (row r = in/block_elems consecutive blocks) and cover r1-r0 rows, and dequant_weight is decoded[r0:r1]. A row
+    start that is not 4-byte aligned leaves the Linear unquantized (the generic path)."""
     graph = decoded.uop.toposort()
     # identify the format from the ggml_data_to_tensor reshape's own block width (BLOCK_BYTES), not the packed
     # byte total (T4.98c: Q4_0's total bytes for a tensor equals Q4_K's -- 18*8 == 144 -- only the reshape's
@@ -98,6 +108,11 @@ class Linear(nn.Linear):
     assert raw.dtype == dtypes.uint8, raw.op
     raw_offset = raw.contiguous_view_offset()
     assert raw_offset is not None and raw_offset % 4 == 0 and raw.buf_uop.dtype == dtypes.uint8
+    nbytes = raw.max_numel() * raw.dtype.itemsize
+    if rows is not None:
+      row_bytes = nbytes // cast(int, decoded.shape[0])
+      if (rows[0] * row_bytes) % 4: return
+      raw_offset, nbytes, decoded = raw_offset + rows[0] * row_bytes, (rows[1] - rows[0]) * row_bytes, decoded[rows[0]:rows[1]]
     self.dequant_weight = decoded
     self.ggml_type = BLOCK_BYTES[cast(int, reshape.shape[1])]
     if self.ggml_type == Q4_0 and _is_iq4_nl(graph): self.ggml_type = IQ4_NL
@@ -108,9 +123,16 @@ class Linear(nn.Linear):
     # (20 bytes) IS 4-byte aligned but kept on the byte view anyway -- simplest, matches Q4_0's kernel structure
     # (T4.98i). IQ4_NL shares Q4_0's 18-byte width so it's on the byte view too, no choice involved.
     packed_dtype = dtypes.uint32 if self.ggml_type in (Q4_K, Q5_K, IQ4_XS) else dtypes.uint8
-    buffer, nbytes = cast(Buffer, raw.buf_uop.buffer), raw.max_numel() * raw.dtype.itemsize
+    buffer = cast(Buffer, raw.buf_uop.buffer)
     self.weight = Tensor(UOp.from_buffer(buffer.view(nbytes // packed_dtype.itemsize, packed_dtype, raw_offset)))
     self.packed_bytes = Tensor(UOp.from_buffer(buffer.view(nbytes, dtypes.uint8, raw_offset))) if packed_dtype != dtypes.uint8 else None
+    # Q4.6b: Q8_0 too (34-byte blocks: the IMMA prefill gemm's 17-word rows; the decode gemv keys on the type and keeps the byte view)
+    # T4.125a: a uint16 view of the same buffer (no copy) for the three formats whose decode gemv (nv_quant.py)
+    # halves its load-instruction count with 16-bit instead of 8-bit loads. raw_offset % 4 == 0 is already
+    # asserted above, so % 2 == 0 (all this view needs) holds too; every block width here (18, 18, 210) is even.
+    u16 = self.ggml_type in (Q4_0, IQ4_NL, Q6_K, Q8_0)
+    self.packed_u16 = Tensor(UOp.from_buffer(buffer.view(nbytes // 2, dtypes.uint16, raw_offset))) if u16 else None
+    self.packed_u32 = Tensor(UOp.from_buffer(buffer.view(nbytes // 4, dtypes.uint32, raw_offset))) if self.ggml_type == Q4_1 else None
   def __call__(self, x:Tensor) -> Tensor:
     from tinygrad.llm.kernels import nv_quant, nv_dense, nv_gemm  # local: both import Linear/QUANT_SIZES etc. from here --
                                                           # a module-level import there of this module would cycle (T4.98c)
@@ -121,9 +143,9 @@ class Linear(nn.Linear):
       if self.ggml_type is None and not (nv_supported and nv_dense.nv_dense_eligible(self)):
         # neither a supported ggml quant format nor a small-enough dense layer for the NV gemv (T4.98h) -- never
         # true again for this layer instance (shape/dtype are fixed for its lifetime), so stop re-probing every
-        # call. When it IS gemv-eligible, leave nv_supported alone: a >4-token prefill call must not permanently
-        # disable the 1-token decode calls that follow it -- nv_f16_gemv (below) re-checks the token count itself,
-        # every call, and returns None (falls through) rather than guess when it doesn't cover this call's shape
+        # call. When it IS gemv-eligible, leave nv_supported alone: nv_dense covers every token count (T4.122b),
+        # concrete or symbolic, so this probe no longer varies call to call the way it used to when nv_f16_gemv
+        # bailed out above 4 tokens -- it still returns None (falls through) when the weight copy isn't ready yet
         self.use_custom_quant = amd_supported = nv_supported = False
     if self.ggml_type in (Q4_K, Q5_K, Q6_K, IQ4_XS) and amd_supported:
       if isinstance(x.numel(), int): return q8_linear(self, x)
@@ -136,8 +158,9 @@ class Linear(nn.Linear):
     # nv_gemm.py covers the prefill side of the same two byte-view formats (Q8_0/Q4_0, tokens > 4) with the tensor cores
     # (T4.98f); same None-means-fall-through contract, NV_WMMA=0 keeps the generic matmul for A/B
     if nv_supported and self.ggml_type is not None and (nv_out := nv_gemm.nv_wmma_linear(self, x)) is not None: return nv_out
-    # nv_dense.py covers the same decode-only range for a non-quantized (plain dense) small Linear layer, e.g.
-    # GatedDeltaNet's ssm_alpha/ssm_beta head projections (T4.98h) -- same None-means-fall-through contract
+    # nv_dense.py covers decode AND prefill (T4.122b: any token count, including a symbolic chunk width) for a
+    # non-quantized (plain dense) small Linear layer, e.g. GatedDeltaNet's ssm_alpha/ssm_beta head projections
+    # (T4.98h) -- same None-means-fall-through contract
     if nv_supported and self.ggml_type is None and (nv_out := nv_dense.nv_f16_gemv(self, x)) is not None: return nv_out
     if (dequant_weight := self.dequant_weight) is None: return super().__call__(x)
     # self.weight is the packed view once ggml_type is set -- swap the pre-quantization dequant graph back in for

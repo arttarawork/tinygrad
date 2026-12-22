@@ -1,15 +1,18 @@
-import contextlib, io, re, unittest
+import contextlib, io, os, re, tempfile, unittest
+from unittest import mock
 from dataclasses import replace
-from unittest.mock import Mock
 import numpy as np
 from typing import cast
-from tinygrad import Tensor, nn, UOp
-from tinygrad.helpers import Context, next_power2
+from tinygrad import Tensor, nn, UOp, TinyJit
+from tinygrad.helpers import Context
 from tinygrad.schedule import schedule_cache
 from tinygrad.uop.ops import Ops
 from tinygrad.llm.model import (
-  Transformer, TransformerConfig, TransformerBlock, GatedDeltaNetBlock, MTPHead, SSMConfig, spec_accept,
+  Transformer, TransformerConfig, TransformerBlock, GatedDeltaNetBlock, MTPHead, SSMConfig, spec_accept_tensor, sample_logits, spec_check_ids,
+  spec_k_clamped, linear_rows,
 )
+from tinygrad.llm.kernels.amd import Linear
+from tinygrad.llm.gguf import ggml_data_to_tensor, _GGML_QUANT
 from test.unit.test_mtp_load import _build_tiny_qwen35_gguf, _gguf_tensor, VOCAB, DIM, HIDDEN, N_HEADS, N_KV_HEADS, HEAD_DIM
 from test.unit.test_llm_device_map import TEST_CONFIG
 
@@ -53,7 +56,8 @@ def _run(model:Transformer, prompt:list[int], n:int, spec:bool, k:int=3) -> list
   gen = model.speculative_generate(list(prompt), k=k) if spec else model.generate(list(prompt), temperature=0.0)
   return [v for _, v in zip(range(n), gen)]
 
-def _wrong_logits(target:int) -> Tensor: return Tensor([[[100.0 if i == target else -100.0 for i in range(VOCAB)]]])
+def _wrong_logits_v(target:int, vocab:int) -> Tensor: return Tensor([[[100.0 if i == target else -100.0 for i in range(vocab)]]])
+def _wrong_logits(target:int) -> Tensor: return _wrong_logits_v(target, VOCAB)
 
 # T4.71: sized for CI -- the fork's 2-core ubuntu runners run these model tests ~3x slower than the M3 they
 # were written on, and the full matrix (k x prompts x N_GEN, a fresh model PAIR per combo) blew both the
@@ -165,17 +169,20 @@ class TestSpeculativeGenerate(unittest.TestCase):
     # in place -- exercising the KV/GDN-cache-reuse path) against a from-scratch greedy generate() on a
     # FRESH model with the same weights (same seed), given the resulting prefix as its prompt: if
     # speculative_generate had left any stale/incorrect state behind, these would diverge.
-    rng = np.random.default_rng(12345)
+    Tensor.manual_seed(12345)  # T4.132: every draw is on device
     for k in (1, 2, 3):
       for seed, prompt in enumerate(PROMPTS):
         model_a = _load(seed=seed)
         tokens_so_far = list(prompt)
-        got_first = [v for _, v in zip(range(15), model_a.speculative_generate(tokens_so_far, k=k, temperature=1.0, rng=rng))]
+        got_first = [v for _, v in zip(range(15), model_a.speculative_generate(tokens_so_far, k=k, temperature=1.0))]
         self.assertEqual(len(got_first), 15, f"{k=} {seed=} {prompt=}")
         self.assertTrue(all(0 <= tid < VOCAB for tid in got_first), f"{k=} {seed=} {prompt=}")
         self.assertEqual(len(tokens_so_far), len(prompt) + 15, f"{k=} {seed=} {prompt=}")
-        # bookkeeping invariant generate() maintains too (see its own tokens.append/self._cached_tokens lines)
-        self.assertEqual(model_a._cached_tokens, tokens_so_far[:-1], f"{k=} {seed=} {prompt=}")
+        # T4.132: _cached_tokens is the COMMITTED state -- tokens[:-1] at a batch boundary, up to k tokens further inside one
+        # (the drafts VERIFY already fed; see speculative_generate's yield loop) -- always extending tokens[:-1]
+        cached = model_a._cached_tokens
+        self.assertEqual(cached[:len(tokens_so_far) - 1], tokens_so_far[:-1], f"{k=} {seed=} {prompt=}")
+        self.assertLessEqual(len(cached) - (len(tokens_so_far) - 1), k, f"{k=} {seed=} {prompt=}")
 
         # snapshot BEFORE calling generate() on either model: generate() mutates its `tokens` list argument
         # in place (appends as it yields, same as speculative_generate) -- model_a and model_b must each
@@ -268,6 +275,27 @@ class TestSpeculativeGenerate(unittest.TestCase):
         full_ref = _run(_load_gdn(seed=seed), prompt, 18, spec=False)
         self.assertEqual(got_first + got_second, full_ref, f"{k=} {seed=} {prompt=}")
 
+  def test_stop_mid_batch_then_generate_matches_fresh_gdn(self):
+    # T4.132: a caller that stops INSIDE an accepted batch (serve.py at a stop token) must still continue correctly: the
+    # recurrent state is already ahead of what it has seen (VERIFY fed the whole batch), _cached_tokens says so, and the
+    # follow-up generate() re-prefills instead of resuming a state that is 1..m tokens ahead. A perfect draft at k=3 makes
+    # every batch 4 tokens: 1 (anchor) + 4 + 2 stops two tokens into the second batch.
+    k = 3
+    for seed, prompt in enumerate(PROMPTS):
+      ref = _run(_load_gdn(seed=seed), prompt, 24, spec=False)
+      ref_tokens = list(prompt) + ref
+      def fake_draft(owner, h, tok_ids, start_pos, _ref=ref_tokens):
+        pos = start_pos if isinstance(start_pos, int) else start_pos.unbind()[1]
+        return _wrong_logits(_ref[pos + 1])
+      model = _load_gdn(seed=seed)
+      model.mtp_head.draft = fake_draft
+      toks = list(prompt)
+      got = [v for _, v in zip(range(7), model.speculative_generate(toks, k=k))]
+      self.assertEqual(got, ref[:7], f"{seed=} {prompt=}")
+      self.assertEqual(model._cached_tokens, ref_tokens[:len(prompt) + 8], "committed through the batch's last draft, 2 past the yields")
+      got_more = [v for _, v in zip(range(6), model.generate(toks, temperature=0.0))]
+      self.assertEqual(got + got_more, ref[:13], f"{seed=} {prompt=}")
+
 class TestSpecTrace(unittest.TestCase):
   """T4.66c: SPEC_TRACE=0 (default, zero overhead) is exercised implicitly by every test above running
   unchanged with it never set -- this only covers the ON path: one line per iteration, every line parses,
@@ -353,6 +381,14 @@ class TestMTPDraftDeviceLocalEmbed(unittest.TestCase):
     copies = [call for call in linear.src if call.src[0].op is Ops.COPY]
     self.assertEqual(copies, [], f"draft() should perform zero cross-device copies once warm: {copies}")
 
+    # T4.142: a draft vocabulary lives on the head's device too -- the slice, the id map and full_vocab's gather add no hop
+    model.mtp_head.set_draft_vocab(model, list(range(0, config.vocab_size, 2)))
+    out = model.mtp_head.draft(model, h, tok_ids, 1)
+    self.assertEqual(out.shape, (1, 1, config.vocab_size))
+    linear, _ = out.linear_with_vars()
+    copies = [call for call in linear.src if call.src[0].op is Ops.COPY]
+    self.assertEqual(copies, [], f"draft() under a draft vocabulary should perform zero cross-device copies: {copies}")
+
 class TestSpecDeviceMap(unittest.TestCase):
   """T4.66f: speculative_generate on a REAL multi-device map -- blk[0] and mtp_head/output on DIFFERENT
   devices (CPU:0/CPU:1 standing in for the real hardware's METAL/NV split, same convention
@@ -417,128 +453,215 @@ class TestSpecDeviceMap(unittest.TestCase):
         got = _run(model, prompt, N_GEN, spec=True, k=k)  # pre-fix: RuntimeError at the 2nd outer iteration
         self.assertEqual(got, ref, f"{k=} {seed=} {prompt=}")
 
-class TestSpecAccept(unittest.TestCase):
-  """spec_accept is pure host-side numpy (no model/Tensor involved) -- Leviathan et al.'s speculative-
-  sampling accept/reject/resample test T4.65 wires into speculative_generate's temperature>0 path."""
+class TestSpecAcceptTensor(unittest.TestCase):
+  """spec_accept_tensor (T4.132: on device, batched; T4.65's host-side numpy spec_accept before it) -- Leviathan et al.'s
+  speculative-sampling accept/reject/resample test speculative_generate's temperature>0 path wires in. The uniforms are explicit
+  inputs, so every case below is deterministic; the statistical test batches its trials over the leading dim."""
+
+  @staticmethod
+  def _logits(*rows:list[float]) -> Tensor:
+    # log p (clipped: a 0 becomes exp(-60), ~1e-26) as the logits, so softmax(logits) recovers p -- (1, len(rows), V)
+    return Tensor(np.log(np.array(rows, dtype=np.float64)).clip(-60, None).astype(np.float32)).unsqueeze(0)
 
   def test_identical_distributions_always_accept(self):
-    # q==p exactly -> accept_prob=min(1,p/q)=1 everywhere -> ALWAYS accept, regardless of the random draw
-    # (rng.random() in [0,1) is always < 1.0). Stress it with the draw pushed right up against 1.
-    probs = np.array([0.1, 0.5, 0.1, 0.2, 0.1])
-    q_probs, p_probs = np.stack([probs, probs]), np.stack([probs, probs, probs])  # k_eff=2, +1 bonus row
-    rng = Mock()
-    rng.random = Mock(return_value=0.999999999)
-    rng.choice = Mock(return_value=4)  # only consulted for the bonus token, on full accept
-    accepted, m = spec_accept([1, 3], q_probs, p_probs, rng)
-    self.assertEqual((accepted, m), ([1, 3, 4], 2))
-    rng.choice.assert_called_once()
-    args, kwargs = rng.choice.call_args
-    self.assertEqual(args[0], 5)
-    np.testing.assert_allclose(kwargs["p"], probs)  # bonus sampled straight from p_probs[k_eff] (== probs here)
+    # q==p exactly -> accept_prob=min(1,p/q)=1 everywhere -> ALWAYS accept, regardless of the draw (u in [0,1) is always < 1).
+    # Stress it with the draw pushed right up against 1.
+    probs = [0.1, 0.5, 0.1, 0.2, 0.1]
+    q, p = self._logits(probs, probs), self._logits(probs, probs, probs)  # k=2, +1 bonus row
+    m, final = spec_accept_tensor(Tensor([[1, 3]]), q, p, 1.0, Tensor([[0.999999999, 0.999999999]]), Tensor.full((1, 3, 5), 0.5))
+    self.assertEqual(m.item(), 2)
+    self.assertEqual(final.shape, (1, 3))
+    self.assertEqual(final.tolist()[0][2], 1)  # the bonus: equal noise everywhere -> the Gumbel-max is argmax p_k (0.5 at id 1)
 
   def test_excluded_token_always_rejects_with_correct_resample_support(self):
-    # q puts mass on token 0, p excludes it entirely (p[0]=0) -> ratio=0 -> ALWAYS reject regardless of the
-    # random draw (rng.random() in [0,1) is never < 0) -- and the resample distribution passed to rng.choice
-    # must equal EXACTLY normalize(max(0, p-q)), not just "excludes token 0".
-    q0 = np.array([0.5, 0.3, 0.1, 0.1, 0.0])
-    p0 = np.array([0.0, 0.4, 0.2, 0.2, 0.2])
-    q_probs, p_probs = q0[None, :], np.stack([p0, np.full(5, 0.2)])  # k_eff=1; bonus row unused here
-    rng = Mock()
-    rng.random = Mock(return_value=1e-9)  # smallest-possible draw -- still must reject (ratio is exactly 0)
-    rng.choice = Mock(return_value=4)
-    accepted, m = spec_accept([0], q_probs, p_probs, rng)
-    self.assertEqual((accepted, m), ([4], 0))
-    residual = np.clip(p0 - q0, 0, None)
+    # q puts mass on token 0, p excludes it entirely (p[0]=0) -> ratio=0 -> ALWAYS reject regardless of the random draw --
+    # and the resample must be distributed EXACTLY as normalize(max(0, p-q)), not just "excludes token 0"
+    q0 = [0.5, 0.3, 0.1, 0.1, 0.0]
+    p0 = [0.0, 0.4, 0.2, 0.2, 0.2]
+    B = 20000
+    Tensor.manual_seed(7)
+    q, p = self._logits(q0).expand(B, 1, 5), self._logits(p0, [0.2] * 5).expand(B, 2, 5)  # k=1; the bonus row is unused here
+    m, final = spec_accept_tensor(Tensor.zeros(B, 1, dtype="int32"), q, p, 1.0, Tensor.full((B, 1), 1e-9), Tensor.rand(B, 2, 5))
+    self.assertEqual(m.numpy().max(), 0)  # smallest-possible draw -- still rejects (the ratio is exactly 0)
+    residual = np.clip(np.array(p0) - np.array(q0), 0, None)
     expected = residual / residual.sum()  # the docstring's exact formula, computed independently here
     self.assertEqual(expected[0], 0.0)  # token 0 (excluded by p) must never get resample mass
-    args, kwargs = rng.choice.call_args
-    self.assertEqual(args[0], 5)
-    np.testing.assert_allclose(kwargs["p"], expected)
+    counts = np.bincount(final.numpy()[:, 0], minlength=5) / B
+    self.assertEqual(counts[0], 0.0)
+    np.testing.assert_allclose(counts, expected, atol=0.02)
 
   def test_zero_drafts_samples_bonus_directly(self):
-    # k_eff=0 (speculative_generate's max_context boundary degrades to this, see SPEC_NOTES.md's position
-    # ledger): no drafts to test at all, straight to a bonus sample from p_probs[0] -- rng.random() (the
-    # accept test) is never even called.
-    p0 = np.array([0.2, 0.2, 0.2, 0.2, 0.2])
-    rng = Mock()
-    rng.choice = Mock(return_value=3)
-    accepted, m = spec_accept([], np.empty((0, 5)), p0[None, :], rng)
-    self.assertEqual((accepted, m), ([3], 0))
-    rng.random.assert_not_called()
+    # k_eff=0 (speculative_generate's max_context boundary degrades to this, see SPEC_NOTES.md's position ledger): no drafts
+    # to test at all, straight to a bonus sample from p[0] -- a flat p, so the Gumbel-max picks the largest uniform (id 3)
+    m, final = spec_accept_tensor(Tensor.zeros(1, 0, dtype="int32"), Tensor.zeros(1, 0, 5), self._logits([0.2] * 5), 1.0,
+                                  Tensor.zeros(1, 0), Tensor([[[0.1, 0.2, 0.3, 0.9, 0.4]]]))
+    self.assertEqual((m.tolist(), final.tolist()), ([0], [[3]]))
+
+  def test_min_p_truncates_p_and_q(self):
+    # T4.132: min_p (generate()'s MIN_P tail cut) keeps only ids with p >= min_p * max(p), on p and q alike: a draft outside p's
+    # cut is always rejected (lp = -inf), the resample is distributed as the truncated residual, token 4 (q's mode) never emitted
+    p0, q0 = [0.50, 0.30, 0.15, 0.04, 0.01], [0.01, 0.04, 0.15, 0.30, 0.50]
+    B = 20000
+    Tensor.manual_seed(5)
+    q, p = self._logits(q0).expand(B, 1, 5), self._logits(p0, p0).expand(B, 2, 5)
+    m, final = spec_accept_tensor(Tensor.full((B, 1), 4, dtype="int32"), q, p, 1.0, Tensor.full((B, 1), 1e-9), Tensor.rand(B, 2, 5), min_p=0.1)
+    self.assertEqual(m.numpy().max(), 0)  # draft 4: p=0.01 < 0.1*0.5 -> cut from p -> rejected even with the smallest draw
+    def cut(d): return (t := np.where(np.array(d) >= 0.1 * max(d), d, 0.0)) / t.sum()
+    residual = np.clip(cut(p0) - cut(q0), 0, None)
+    counts = np.bincount(final.numpy()[:, 0], minlength=5) / B
+    np.testing.assert_allclose(counts, residual / residual.sum(), atol=0.02)
 
   def test_statistical_marginal_matches_p(self):
-    # the theorem spec_accept's whole correctness rests on (Leviathan et al., Theorem 1): if draft_ids are
-    # drawn by ancestral sampling from q, the emitted token at that drafted position is marginally
-    # distributed as p -- REGARDLESS of q (draft quality only ever affects the accept RATE). Checked
-    # empirically over ~20k trials on a 5-token vocab, since this is exactly the guarantee the sampled
-    # speculative-decoding path (and its "distribution-equal to generate(temperature=t)" claim) relies on.
-    rng = np.random.default_rng(42)
-    q = np.array([0.10, 0.50, 0.05, 0.30, 0.05])
-    p = np.array([0.40, 0.10, 0.20, 0.05, 0.25])
-    q_probs = q[None, :]                                    # k_eff=1
-    p_probs = np.stack([p, np.full(5, 0.2)])                # + an (unused-here) valid bonus row
-    n_trials = 20000
-    counts = np.zeros(5)
-    for _ in range(n_trials):
-      d = int(rng.choice(5, p=q))                           # ancestral draft sample: d ~ q
-      accepted, _m = spec_accept([d], q_probs, p_probs, rng)
-      counts[accepted[0]] += 1                               # accepted[0] is the token AT the drafted position
-    empirical = counts / n_trials
-    np.testing.assert_allclose(empirical, p, atol=0.02)      # loose: ~7 sigma even at p's largest entry (0.40)
+    # the theorem spec_accept_tensor's whole correctness rests on (Leviathan et al., Theorem 1): if draft_ids are drawn by
+    # ancestral sampling from q, the emitted token at that drafted position is marginally distributed as p -- REGARDLESS of q
+    # (draft quality only ever affects the accept RATE). Checked empirically over 20k trials on a 5-token vocab (one batched call),
+    # since this is exactly the guarantee the sampled speculative-decoding path (and its "distribution-equal to
+    # generate(temperature=t)" claim) relies on. The drafts come from sample_logits, the draw speculative_generate itself uses.
+    Tensor.manual_seed(42)
+    B = 20000
+    q = [0.10, 0.50, 0.05, 0.30, 0.05]
+    p = [0.40, 0.10, 0.20, 0.05, 0.25]
+    q_logits, p_logits = self._logits(q).expand(B, 1, 5), self._logits(p, [0.2] * 5).expand(B, 2, 5)  # k=1, + an unused bonus row
+    drafts = sample_logits(q_logits[:, 0], Tensor([1.0]))  # (B,1): ancestral draft samples d ~ q
+    m, final = spec_accept_tensor(drafts, q_logits, p_logits, 1.0, Tensor.rand(B, 1), Tensor.rand(B, 2, 5))
+    emitted = (m.reshape(B, 1) == 1).where(drafts, final[:, :1])  # the token AT the drafted position: the draft if accepted, else the correction
+    empirical = np.bincount(emitted.numpy().ravel(), minlength=5) / B
+    np.testing.assert_allclose(empirical, p, atol=0.02)  # loose: ~7 sigma even at p's largest entry (0.40)
 
-class TestVerifyNativeWidth(unittest.TestCase):
-  """T4.66e: VERIFY (and REDO) get their own dedicated jit key + Variable (v_toks_verify, "verify_chunk" =
-  next_power2(k+1)) instead of sharing the prefill loop's wide (chunk_size, default 32) v_toks -- see
-  model.py's comments at v_toks_verify's own definition, and SPEC_VERIFY_NOTES.md for the full T_pad
-  derivation this test checks end to end (x.max_shape[1] inside GatedDeltaNetBlock._attention, which is
-  exactly the "toks" Variable's declared range once bound -- see uop/ops.py's to_max_shape/UOp.bind)."""
+class TestOneSyncPerIteration(unittest.TestCase):
+  """T4.132: the loop's only host round-trip per outer iteration is ACCEPT's readback, greedy and sampled alike (before: the greedy
+  chain synced after DRAFT and again after VERIFY, the sampled one pulled a vocab-wide row to the host per drafted token)."""
 
-  def test_verify_forward_gdn_scan_uses_verify_chunk_width(self):
+  def _syncs_per_iteration(self, temperature:float, draft_vocab:list[int]|None=None) -> tuple[int, int]:
+    model = _load_gdn(seed=0, max_context=64)  # a real GDN block: the partial-accept restore + REDO path runs too
+    if draft_vocab is not None: model.mtp_head.set_draft_vocab(model, draft_vocab)  # T4.142
+    syncs: list[str] = []
+    orig = {name: getattr(Tensor, name) for name in ("tolist", "numpy", "item")}
+    def wrap(name):
+      def f(t, *a, **kw):
+        syncs.append(name)
+        return orig[name](t, *a, **kw)
+      return f
+    for name in orig: setattr(Tensor, name, wrap(name))
+    try:
+      buf = io.StringIO()
+      with Context(SPEC_STATS=1), contextlib.redirect_stdout(buf):
+        gen = model.speculative_generate([1, 2, 3], k=3, temperature=temperature)
+        next(gen)  # prefill + the anchor's own .item()
+        del syncs[:]
+        for _ in range(14): next(gen)
+        gen.close()  # SPEC_STATS prints: iters = completed outer iterations (an iteration's syncs all precede its yields)
+    finally:
+      for name, f in orig.items(): setattr(Tensor, name, f)
+    iters = int(cast(re.Match, re.search(r"iters=(\d+)", buf.getvalue())).group(1))
+    return len(syncs), iters
+
+  def test_greedy(self):
+    syncs, iters = self._syncs_per_iteration(0.0)
+    self.assertGreater(iters, 3)
+    self.assertEqual(syncs, iters)
+
+  def test_sampled(self):
+    Tensor.manual_seed(3)
+    syncs, iters = self._syncs_per_iteration(1.0)
+    self.assertGreater(iters, 3)
+    self.assertEqual(syncs, iters)
+
+  def test_draft_vocab_adds_no_sync(self):
+    # T4.142: the subset pick, the id map and the full-vocab q are gathers inside the captured chain -- still one readback per iteration
+    for temperature in (0.0, 1.0):
+      Tensor.manual_seed(3)
+      syncs, iters = self._syncs_per_iteration(temperature, draft_vocab=list(range(0, VOCAB, 2)))
+      self.assertGreater(iters, 3)
+      self.assertEqual(syncs, iters, f"{temperature=}")
+
+def _spec_keys(model:Transformer) -> list[tuple]:
+  return [key for key in model.jit if key[3]]  # spec=True is the 4th (is_prefill, greedy, chunk_size, spec) slot
+
+def _verify_key(width:int) -> tuple:
+  """T4.132: the jit key of a concrete width-`width` VERIFY call (Transformer.__call__: a 1-token call is decode-shaped, a wider
+  one stores its width negated in the chunk_size slot so it never collides with a symbolic chunk's "toks" bound)."""
+  return (width > 1, True, -width if width > 1 else None, True)
+
+class TestVerifyConcreteWidth(unittest.TestCase):
+  """T4.132: VERIFY (and REDO) run at CONCRETE widths -- k_eff+1 and m+1, each width its own jit family keyed on the width
+  (Transformer.__call__) -- so the static-token-count NV kernels cover them. T4.66e's one symbolic family (a "toks" Variable
+  bound at next_power2(k+1), T_pad = the bound) is gone: GatedDeltaNetBlock._attention sees a plain int token axis equal to
+  the call's real width, never the prefill chunk_size (32) nor a padded bound."""
+
+  def test_verify_forward_runs_at_its_own_concrete_width(self):
     k = 3
     model = _load_gdn(seed=0, max_context=64)
-    t_pads: list[int] = []
+    widths: list = []
     orig_attention = GatedDeltaNetBlock._attention
     def spy(self, x, start_pos, capture=False):
-      t_pads.append(x.max_shape[1])  # the exact expression _attention itself uses to compute T_pad
+      widths.append(x.shape[1])
       return orig_attention(self, x, start_pos, capture=capture)
     GatedDeltaNetBlock._attention = spy
     try:
-      # GDN_CHUNK=32 pins the prefill chunk width to the same 32 CLAUDE.md's real METAL/NV device maps
-      # auto-select (gdn_chunk_for's own default there) -- on the bare-CPU test device, gdn_chunk_for()
-      # would otherwise auto-narrow the PREFILL chunk to 1 (T4.55's non-GPU fallback), which happens to
-      # collapse chunk_size down to k+1 too and hide the very gap (32 vs verify_chunk) this test exists
-      # to check.
+      # GDN_CHUNK=32 pins the prefill chunk width to the 32 the real NV map auto-selects, so a (symbolic) prefill chunk
+      # width could still leak into the loop's calls and be caught below
       with Context(GDN_CHUNK=32):
         gen = model.speculative_generate([1, 2, 3], k=k)
-        next(gen)  # prefill only -- its own tail chunk legitimately runs the GDN scan at chunk_size=32
-        t_pads.clear()  # only care about what happens from here: the outer loop's own VERIFY/REDO calls
+        next(gen)  # prefill only -- its own tail chunk legitimately runs the GDN scan at the symbolic chunk_size=32
+        widths.clear()  # only care about what happens from here: the outer loop's own VERIFY/REDO calls
         next(gen)  # one full outer iteration: DRAFT + VERIFY (+ REDO on a partial accept), both spec=True
     finally:
       GatedDeltaNetBlock._attention = orig_attention
-    verify_chunk = next_power2(k + 1)
-    self.assertGreater(len(t_pads), 0, "VERIFY's forward should have run the GDN block's _attention at least once")
-    self.assertIn(verify_chunk, t_pads, f"expected a GDN scan at VERIFY_CHUNK={verify_chunk}, saw {sorted(set(t_pads))}")
-    self.assertNotIn(32, t_pads, "VERIFY/REDO must not still pad the GDN scan to the prefill chunk_size (32)")
+    self.assertGreater(len(widths), 0, "VERIFY's forward should have run the GDN block's _attention at least once")
+    self.assertTrue(all(isinstance(w, int) and 1 <= w <= k + 1 for w in widths), f"not concrete / out of 1..k+1: {widths}")
+    self.assertIn(k + 1, widths, f"the first iteration's VERIFY is at the full width k_eff+1={k+1}, saw {widths}")
+    loop_keys = [key for key in _spec_keys(model) if key[2] != 32]
+    allowed = {_verify_key(w) for w in range(1, k + 2)}
+    self.assertTrue(all(key in allowed for key in loop_keys), loop_keys)
+
+  def test_k_above_the_decode_kernels_is_clamped(self):
+    # T4.132: k+1 > NV_SMALL_T would run VERIFY on the generic dequant+matmul path (k=4: ~1.4 s per iteration on the card)
+    # Q4.43: the decode kernels cover 5 tokens under NV_VERIFY_T5 (default): the cap is 4 drafts; NV_VERIFY_T5=0 keeps the cap of 3
+    self.assertEqual([spec_k_clamped(k) for k in (1, 3, 4, 7)], [1, 3, 4, 4])
+    with Context(NV_VERIFY_T5=0): self.assertEqual([spec_k_clamped(k) for k in (1, 3, 4, 7)], [1, 3, 3, 3])
+    model = _load_gdn(seed=0, max_context=64)
+    self.assertEqual(_run(model, [1, 2, 3], 8, spec=True, k=5), _run(_load_gdn(seed=0, max_context=64), [1, 2, 3], 8, spec=False))
+    self.assertTrue(all(key[2] is None or key[2] >= -5 for key in _spec_keys(model)), _spec_keys(model))  # Q4.43: was -4
+
+  def test_each_width_is_one_family_captured_once_and_replayed(self):
+    # widths 1..k+1 driven directly: the second call of a width captures its family, every later call replays it (cnt grows,
+    # no new key), and a different width never shares the family
+    k = 3
+    model = _load_gdn(seed=0, max_context=64)
+    v_sp = UOp.variable("start_pos", 0, 63)
+    for w in range(1, k + 2):
+      for _ in range(3): model(Tensor([[1] * w], dtype="int32"), v_sp.bind(w), None, spec=True)
+      self.assertIn(_verify_key(w), model.jit)
+      self.assertIsNotNone(model.jit[_verify_key(w)].captured)
+      self.assertEqual(model.jit[_verify_key(w)].cnt, 4)  # T4.132: captured on its first call (cnt starts at 1)
+    self.assertEqual(sorted(_spec_keys(model), key=str), sorted({_verify_key(w) for w in range(1, k + 2)}, key=str))
 
 class TestSpecWarmup(unittest.TestCase):
   """T4.66e deliverable 2: Transformer.warmup() only ever drove generate()'s own jit keys pre-T4.66e --
-  speculative_generate's spec=True keys (the prefill tail's, and VERIFY/REDO's own dedicated verify_chunk
-  one) were captured at REQUEST time instead (the T4.65 gap; recommended fix in T4.72). See warmup()'s own
-  comment for why each key needs calling TWICE (engine/jit.py _TinyJit.__call__: a key's first-ever call
-  just runs eagerly, no capture at all -- the capture that actually pays off on every later replay is the
-  SAME key's second call)."""
+  speculative_generate's spec=True keys (the prefill tail's and VERIFY/REDO's) were captured at REQUEST time
+  instead (the T4.65 gap; recommended fix in T4.72). See warmup()'s own comment for why each key needs calling
+  TWICE (engine/jit.py _TinyJit.__call__: a key's first-ever call just runs eagerly, no capture at all -- the
+  capture that actually pays off on every later replay is the SAME key's second call). T4.132: every concrete
+  VERIFY width 1..spec_k+1 is its own family and warmup drives each directly, and the partial-accept adopt family."""
 
   def test_warmup_captures_spec_keys_when_mtp_present(self):
     model = _load_gdn(seed=0, max_context=64)
     self.assertEqual(model.jit, {}, "nothing should be captured before warmup runs")
-    model.warmup()
-    spec_keys = [key for key in model.jit if key[3]]  # spec=True is the 4th (is_prefill, greedy, chunk_size, spec) slot
-    self.assertGreater(len(spec_keys), 0, "warmup should capture at least one spec=True jit key once mtp_head is set")
-    verify_chunk = next_power2(3 + 1)  # speculative_generate's own default k=3, matching warmup's own self.speculative_generate([0]) call
-    self.assertTrue(any(key[2] == verify_chunk for key in spec_keys),
-                    f"expected a captured spec key at chunk_size=verify_chunk={verify_chunk}, got {spec_keys}")
+    model.warmup(spec_k=3)
+    spec_keys = _spec_keys(model)
+    for w in range(1, 3 + 2): self.assertIn(_verify_key(w), spec_keys, f"VERIFY width {w} not warmed: {spec_keys}")
     for key in spec_keys:
       self.assertIsNotNone(model.jit[key].captured, f"jit[{key}] was called but never actually captured (still cnt<=1)")
+    # T4.132: the loop's own graphs -- the draft chain and the greedy and sampled accept families at every k_eff 1..3 (n = k_eff+1), the
+    # partial-accept adopt, the prompt's MTP fill
+    for key in [("chain", i) for i in (1, 2, 3)] + [("accept", n, g) for n in (2, 3, 4) for g in (True, False)] + [("adopt",)]:
+      self.assertIn(key, model.spec_jit, f"{key} not warmed: {sorted(model.spec_jit, key=str)}")
+    self.assertTrue(any(key[0] == "mtp_prefill" for key in model.spec_jit), sorted(model.spec_jit, key=str))
+    for key, jit in model.spec_jit.items(): self.assertIsNotNone(cast(TinyJit, jit).captured, f"spec_jit[{key}] never captured")
+    self.assertEqual(model._cached_tokens, [], "warmup's direct verify calls advanced the live state: nothing may resume from it")
+    # T4.132: the prompt prefill replays generate()'s own families -- no spec=True prefill (symbolic chunk) family exists
+    self.assertEqual([key for key in spec_keys if isinstance(key[2], int) and key[2] > 0], [])
 
   def test_warmup_without_mtp_head_adds_no_spec_keys(self):
     # a plain Transformer (mtp_head unset, same as _load()'s own model MINUS its Context(MTP=1) --
@@ -781,7 +904,7 @@ class TestStaleReplayShape(unittest.TestCase):
     self.assertNotIn(0, want)  # so a pad zero leaking into the emitted stream is visible below, not just a mismatch
     m = _split(ref)
     for _ in range(2): Tensor.realize(*_spec_call(m, prompt, nt=1, bound=4))
-    self.assertEqual(m.jit[(True, True, 4, True)].cnt, 2, "VERIFY/REDO key must be captured (at width 1) before the real run")
+    self.assertIsNotNone(m.jit[(True, True, 4, True)].captured, "VERIFY/REDO key must be captured (at width 1) before the real run")
     got = _run(m, prompt, 12, spec=True, k=3)  # pre-fix: [7, 1, 7, 1, 7, 1, 7, 0, 2, 2, 2, 2] -- id 0, then divergence
     self.assertNotIn(0, got, f"{got=}: a pad zero reached the emitted stream")
     self.assertEqual(got, want)
@@ -801,6 +924,49 @@ class TestStaleReplayShape(unittest.TestCase):
     # the stale reported length, made visible: -1: on the replay is position 0, not the real last position
     self.assertGreater(float(np.abs(r_h[:, -1:].numpy() - f_h[:, 3:4].numpy()).max()), 1e-3)
 
+class TestSpecKVConsistency(unittest.TestCase):
+  """T4.132: after a speculative run the main model's state must be exactly the state of the tokens it yielded: every attention
+  block's KV at positions 0..len(tokens)-2 and every GDN block's conv/recurrent state equal a from-scratch forward over tokens[:-1]
+  (tok_last, the last yield, is not fed yet). blk0's K/V at a position are a function of that position's token alone, so this is the
+  direct check that VERIFY/REDO fed the ids the loop reported. Caught: REDO's input built as a `buf[:, :m+1]` view of VERIFY's chunk
+  buffer -- a concrete shrink view handed to a TinyJit is baked at capture (`.contiguous()` folds into the view, nothing is
+  parametrized), so every later REDO re-fed the capture call's ids. The token-identity tests never saw it: their tiny models repeat
+  one token, so the baked id was the right id."""
+
+  def _assert_state_of(self, model:Transformer, ref:Transformer, toks:list[int], label:str):
+    L = len(toks) - 1
+    Tensor.realize(*_spec_call(ref, toks, nt=L, bound=L))  # eager (cnt=0), concrete: the state after exactly tokens[:-1]
+    for i, (a, b) in enumerate(zip(model.blk, ref.blk)):
+      if isinstance(a, GatedDeltaNetBlock):
+        np.testing.assert_allclose(a.conv_state.numpy(), b.conv_state.numpy(), rtol=1e-2, atol=1e-2, err_msg=f"{label} blk{i} conv_state")
+        np.testing.assert_allclose(a.recurrent_state.numpy(), b.recurrent_state.numpy(), rtol=1e-2, atol=1e-2, err_msg=f"{label} blk{i} recurrent")
+      else:
+        np.testing.assert_allclose(a.cache_kv[:, :, :, :L].float().numpy(), b.cache_kv[:, :, :, :L].float().numpy(), rtol=1e-2, atol=1e-2,
+                                   err_msg=f"{label} blk{i} cache_kv")
+
+  def test_sampled_run_leaves_the_state_of_its_tokens(self):
+    # the sampled path's token stream varies (greedy on these tiny models repeats one id); k=1 so most iterations REDO at width 1.
+    # token_embd.weight is realized on both sides: MTPHead._block_in realizes it in place on the first draft (a numerics-only shift)
+    for seed in (0, 1):
+      Tensor.manual_seed(seed)
+      model, ref = _load(seed=seed), _load(seed=seed)
+      model.token_embd.weight.realize(), ref.token_embd.weight.realize()
+      toks = [7]
+      list(zip(range(15), model.speculative_generate(toks, k=1, temperature=1.0)))
+      self.assertGreater(len(set(toks)), 3, f"{toks=}: the sampled stream repeated itself, this run proves nothing")
+      self._assert_state_of(model, ref, toks, f"{seed=} {toks=}")
+
+  def test_greedy_redo_with_an_alternating_stream_gdn(self):
+    # deterministic: _load_gdn(seed=0) on [5, 2, 3, 4] alternates two ids (TestStaleReplayShape's sequence); an always-wrong draft
+    # forces m=0 and a width-1 REDO every iteration, so the REDO inputs alternate -- a baked REDO input re-feeds one of them
+    for k in (1, 3):
+      model = _load_gdn(seed=0)
+      model.mtp_head.draft = lambda owner, h, tok_ids, start_pos: _wrong_logits(VOCAB - 1)
+      toks = [5, 2, 3, 4]
+      list(zip(range(12), model.speculative_generate(toks, k=k)))
+      self.assertGreater(len(set(toks[4:])), 1, f"{toks=}")
+      self._assert_state_of(model, _load_gdn(seed=0), toks, f"{k=} {toks=}")
+
 class TestMTPPrefill(unittest.TestCase):
   """T4.66l: mtp_head.block's KV cache holds the prompt's MTP context (MTPHead.prefill, run chunk by chunk beside the
   main prefill) and every accepted position's TRUE-hidden entry (the accept-time rewrite) -- the semantics the nextn
@@ -816,7 +982,7 @@ class TestMTPPrefill(unittest.TestCase):
     a, b = _split(ref), _split(ref)
     _, h = _spec_call(a, prompt, nt=n, bound=n)  # eager (cnt=0): concrete (1, n, D)
     v_t, v_p = UOp.variable("mtp_toks", 1, 8), UOp.variable("mtp_pos", 0, 63)
-    a.mtp_head.prefill(a, h[:, :n - 1], prompt[1:], 1, v_t, v_p).realize()
+    a.mtp_head.prefill(a, h[:, :n - 1], prompt[1:], 1, v_t, v_p)
     v_d = UOp.variable("draft_pos_0", 0, 63)
     for t in range(n - 1): b.mtp_head.draft(b, h[:, t:t + 1], Tensor([[prompt[t + 1]]], dtype="int32"), v_d.bind(t + 1)).realize()
     ca, cb = (m.mtp_head.block.cache_kv[:, :, :, :n + 1, :].float().numpy() for m in (a, b))
@@ -856,7 +1022,7 @@ class TestMTPPrefill(unittest.TestCase):
     r = _split(ref)
     _, h = _spec_call(r, tokens, nt=L - 1, bound=L - 1)
     v_t, v_p = UOp.variable("mtp_toks", 1, L), UOp.variable("mtp_pos", 0, 63)
-    r.mtp_head.prefill(r, h[:, :L - 2], tokens[1:L - 1], 1, v_t, v_p).realize()
+    r.mtp_head.prefill(r, h[:, :L - 2], tokens[1:L - 1], 1, v_t, v_p)
     live = m.mtp_head.block.cache_kv[:, :, :, :L, :].float().numpy()
     oracle = r.mtp_head.block.cache_kv[:, :, :, :L, :].float().numpy()
     np.testing.assert_allclose(live[:, :, :, 1:L - 1], oracle[:, :, :, 1:L - 1], rtol=1e-3, atol=1e-4)
@@ -868,6 +1034,617 @@ class TestMTPPrefill(unittest.TestCase):
     m.restore_state(snap)
     back = m.mtp_head.block.cache_kv[:, :, :, :L, :].float().numpy()
     np.testing.assert_array_equal(back[:, :, :, :snap["pos"]], live[:, :, :, :snap["pos"]])
+
+  def test_prefill_only_fills_the_mtp_cache(self):
+    # T4.132: with an MTP head loaded prefill_only runs speculative_generate's prefill, so the draft block's cache holds the
+    # prompt's context (slots 1..n-1) exactly as a speculative_generate call's own prefill leaves it -- what a --mtp server's
+    # prefix snapshot (serve.py, T4.111) carries -- and _cached_tokens is the prompt, as with generate()
+    prompt = [5, 2, 3, 4, 9, 1, 7]
+    a, b = _load_gdn(seed=0), _load_gdn(seed=0)
+    a.prefill_only(prompt)
+    self.assertEqual(a._cached_tokens, prompt)
+    next(b.speculative_generate(list(prompt), k=1))
+    n = len(prompt)
+    ca, cb = (m.mtp_head.block.cache_kv[:, :, :, :n, :].float().numpy() for m in (a, b))
+    np.testing.assert_array_equal(ca, cb)
+    self.assertGreater(float(np.abs(ca[:, :, :, 1:n]).max()), 0.0)
+
+def _load_gdn_varied(seed:int=0, max_context:int=128) -> Transformer:
+  """T4.132 (10-30): a tiny GDN+attention model whose greedy stream is NOT one repeating id. _load()/_load_gdn()'s models emit
+  [1, 1, ...] / [1, 7, 1, 7, ...]: a VERIFY forward that read an UNWRITTEN input buffer still produced those ids, so every
+  token-identity test above passed while the card produced garbage. Six blocks in the 27B's pattern (GDN, GDN, GDN, attention,
+  GDN, GDN), dim 64, vocab 512, weights at 0.5 scale -- the first 12 greedy ids are all different."""
+  ssm = SSMConfig(conv_kernel=4, state_size=16, group_count=2, time_step_rank=4, inner_size=64)
+  config = TransformerConfig(num_blocks=6, dim=64, hidden_dim=128, n_heads=4, n_kv_heads=2, norm_eps=1e-5, vocab_size=512, head_dim=16,
+                             rope_theta=10000.0, rope_dim=16, v_head_dim=16, max_context=max_context, attn_output_gate=True,
+                             ssm_layers=(True, True, True, False, True, True), ssm=ssm)
+  model = Transformer(config)
+  model.mtp_head = MTPHead(replace(config, qk_norm=config.head_dim), TransformerBlock)
+  Tensor.manual_seed(seed)
+  params = nn.state.get_parameters(model)
+  for p in params: p.replace(Tensor.randn(*p.shape) * 0.5)
+  Tensor.realize(*params)
+  return model
+
+VARIED_PROMPT = [5, 2, 3, 4, 1, 7, 3, 9, 11, 2, 40, 100, 7]
+
+class TestSpecForwardMatchesDecode(unittest.TestCase):
+  """T4.132 (10-30, the card bisect): forward(spec=True) -- VERIFY/REDO -- was wrong at EVERY concrete width, T=1 included, while
+  generate() was right, independent of every kernel knob. GatedDeltaNetBlock.checkpoint returned the block's input as
+  AFTER(x, <snapshot assigns>). In this scheduler (schedule/__init__.py create_schedule) a reader of an AFTER state depends only
+  on that AFTER's OWN kernels (its srcs[1:] that are CALL/END); an AFTER wrapped around an input with no kernels of its own has
+  none, so the block lost its dependency on x's producer (it read an unwritten buffer) and the snapshot ordering edge hung off
+  nothing. The checkpoint now orders the block's STATE reads after the copies (Tensor.assign's STORE+AFTER idiom on the buffer
+  being snapshotted). These tests compare rows of logits on a model whose greedy ids vary, with the probe's own eager calls."""
+
+  def setUp(self):
+    self.model = _load_gdn_varied()
+    self.ref = _run(self.model, VARIED_PROMPT, 12, spec=False)  # plain greedy: the ground truth
+    self.assertGreaterEqual(len(set(self.ref)), 8, f"{self.ref}: this model's greedy stream must vary for these tests to mean anything")
+    self.first = next(iter(self.model.generate(list(VARIED_PROMPT), temperature=0.0)))  # state = the prompt, _cached_tokens = the prompt
+    self.assertEqual(self.first, self.ref[0])
+    self.snap = self.model.snapshot_state()
+    self.pos = self.snap["pos"]
+    self.gdn = [b for b in self.model.blk if isinstance(b, GatedDeltaNetBlock)]
+
+  def _spec_rows(self, ids:list[int], pos:int) -> np.ndarray:  # eager, no jit: the card probe's own call (spec_bisect.py)
+    logits, _ = cast(tuple[Tensor, Tensor], self.model.forward(Tensor([ids]), pos, None, spec=True))
+    return logits.float().numpy()[0]
+
+  def test_t1_chain_and_every_width_match_generate(self):
+    self.model.restore_state(self.snap)
+    chain, cur = [], self.first
+    for i in range(4):
+      cur = int(self._spec_rows([cur], self.pos + i)[-1].argmax())
+      chain.append(cur)
+    self.assertEqual(chain, self.ref[1:5], "T=1 spec forwards fed one token at a time must reproduce generate()'s ids")
+    chunk = [self.first] + self.ref[1:4]  # what a VERIFY of three correct drafts feeds; the right verdicts are ref[1:5]
+    for T in range(1, 5):
+      self.model.restore_state(self.snap)
+      rows = self._spec_rows(chunk[:T], self.pos)
+      self.assertFalse(np.isnan(rows).any(), f"T={T}: NaN logits")
+      self.assertEqual(rows.argmax(-1).tolist(), self.ref[1:1 + T], f"T={T}: VERIFY rows disagree with generate()")
+
+  def test_width4_rows_equal_the_t1_chain_logits(self):
+    chunk = [self.first] + self.ref[1:4]
+    want = []
+    for i in range(4):
+      self.model.restore_state(self.snap)
+      if i: self._spec_rows(chunk[:i], self.pos)  # advance the state through the first i tokens, then one more
+      want.append(self._spec_rows([chunk[i]], self.pos + i)[-1])
+    self.model.restore_state(self.snap)
+    rows = self._spec_rows(chunk, self.pos)
+    for i in range(4): np.testing.assert_allclose(rows[i], want[i], rtol=1e-3, atol=1e-3, err_msg=f"row {i}")
+
+  def _gdn_states(self) -> list[tuple[np.ndarray, np.ndarray]]: return [(b.conv_state.numpy(), b.recurrent_state.numpy()) for b in self.gdn]
+
+  def test_adopt_equals_the_state_of_the_accepted_tokens(self):
+    # T4.132: a partial accept of m drafts adopts VERIFY's per-token slot m (Transformer._adopt_step) -- bit for bit the GDN state a fresh
+    # forward of exactly the m+1 accepted tokens leaves (what T4.66d's REDO recomputed), at every m; at m == 0 (one fed token) also
+    # bit for bit plain decode's. (m >= 1 differs from plain decode by fp16 conv rounding: a multi-token run keeps its conv window in
+    # fp32, decode rounds conv_state between steps -- generate() vs any VERIFY chunk, unchanged by T4.132.) The live state tensors are
+    # plain buffers again afterwards.
+    v_m = UOp.variable("spec_m", 0, 2)
+    for m in range(3):
+      chunk = [self.first] + self.ref[1:1 + m] + [(self.ref[1 + m] + 1) % 512] + [7] * (2 - m)  # d_m is wrong: accept length m
+      self.model.restore_state(self.snap)
+      rows = self._spec_rows(chunk, self.pos)
+      self.assertEqual(rows.argmax(-1).tolist()[:m + 1], self.ref[1:2 + m], f"{m=}: VERIFY rows")
+      self.model._adopt_step(v_m.bind(m))
+      got = self._gdn_states()
+      self.model.restore_state(self.snap)
+      self._spec_rows(chunk[:m + 1], self.pos)
+      for i, ((gc, gr), (wc, wr)) in enumerate(zip(got, self._gdn_states())):
+        np.testing.assert_array_equal(gc, wc, err_msg=f"{m=} gdn {i} conv")
+        np.testing.assert_array_equal(gr, wr, err_msg=f"{m=} gdn {i} recurrent")
+      if m == 0:
+        self.model.restore_state(self.snap)
+        Tensor.realize(*cast(tuple[Tensor, Tensor], self.model.forward(Tensor([[self.first]]), self.pos, None)))  # (token, hidden)
+        for i, ((gc, gr), (wc, wr)) in enumerate(zip(got, self._gdn_states())):
+          np.testing.assert_array_equal(gc, wc, err_msg=f"gdn {i} conv vs decode")
+          np.testing.assert_array_equal(gr, wr, err_msg=f"gdn {i} recurrent vs decode")
+      for b in self.gdn: self.assertTrue(b.conv_state.uop.has_buffer_identity() and b.recurrent_state.uop.has_buffer_identity())
+
+  def test_verify_output_and_final_state_unchanged_by_the_track(self):
+    # the per-token stores are a pure addition: VERIFY's rows and final state == the same forward with the track stores stripped (the
+    # per-token loop scan either way: capture forces it, GDN_SCAN_IMPL=1 picks it for the plain call -- WY reassociates the state math)
+    chunk = [self.first] + self.ref[1:4]
+    self.model.restore_state(self.snap)
+    rows, post = self._spec_rows(chunk, self.pos), self._gdn_states()
+    self.model.restore_state(self.snap)
+    orig = GatedDeltaNetBlock.__call__
+    with mock.patch.object(GatedDeltaNetBlock, "__call__", lambda self, x, sp, rope=None, spec=False: orig(self, x, sp, rope)), \
+         Context(GDN_SCAN_IMPL=1):
+      np.testing.assert_array_equal(self._spec_rows(chunk, self.pos), rows)
+    for i, ((gc, gr), (wc, wr)) in enumerate(zip(self._gdn_states(), post)):
+      np.testing.assert_array_equal(gc, wc, err_msg=f"gdn {i} conv")
+      np.testing.assert_array_equal(gr, wr, err_msg=f"gdn {i} recurrent")
+
+  def test_speculative_generate_matches_generate_on_varied_ids(self):
+    for k in (1, 3):
+      self.assertEqual(_run(_load_gdn_varied(), VARIED_PROMPT, 12, spec=True, k=k), self.ref, f"{k=}")
+
+  def test_nv_decode_kernels_track_every_token(self):
+    # the card path: GatedDeltaNetBlock(spec=True) through nv.gdn_decode's two kernels (gate mocked open, CPU form) at concrete widths
+    # 2..4: slot t == the state the same kernels leave after a fresh run of the first t+1 tokens (bit for bit), and the fused block's
+    # output, final states and slots match the generic block's (the per-token loop) at the existing fused-vs-generic tolerances
+    from test.unit.test_llm_nv_scan import tiny_block, decode_gate, TINY_DIM
+    fused, generic, fresh = tiny_block(), tiny_block(), tiny_block()
+    with decode_gate():
+      for b in (fused, fresh): b.prepare_nv_decode()
+    self.assertIsNotNone(fused.nv_decode_weights)
+    xs = Tensor.randn(1, 12, TINY_DIM).realize()
+    pos = 0
+    for T in (2, 4, 3):
+      x = xs[:, pos:pos + T].contiguous().realize()
+      pre = []
+      for b in (fused, generic, fresh): b._init_state(x)
+      for b in (fused, generic): pre.append((b.conv_state.numpy(), b.recurrent_state.numpy()))
+      with decode_gate(): out_f = cast(Tensor, fused(x, pos, None, True)).numpy()
+      out_g = cast(Tensor, generic(x, pos, None, True)).numpy()
+      with self.subTest(T=T, pos=pos):
+        np.testing.assert_allclose(out_f, out_g, rtol=1e-3, atol=1e-5)
+        np.testing.assert_array_equal(fused.conv_state.numpy(), generic.conv_state.numpy())
+        np.testing.assert_allclose(fused.recurrent_state.numpy(), generic.recurrent_state.numpy(), rtol=1e-5, atol=1e-7)
+        ft, gt = cast(tuple, fused.spec_track), cast(tuple, generic.spec_track)
+        for t in range(T - 1):
+          np.testing.assert_array_equal(ft[0][t].numpy(), gt[0][t].numpy(), err_msg=f"slot {t} conv fused vs generic")
+          np.testing.assert_allclose(ft[1][t].numpy(), gt[1][t].numpy(), rtol=1e-5, atol=1e-7, err_msg=f"slot {t} recurrent")
+          for b, (c0, r0) in ((fresh, pre[0]),):
+            b.conv_state.assign(Tensor(c0)).realize()
+            b.recurrent_state.assign(Tensor(r0)).realize()
+            with decode_gate(): cast(Tensor, b(x[:, :t + 1].contiguous(), pos)).realize()
+            np.testing.assert_array_equal(ft[0][t].numpy(), b.conv_state.numpy(), err_msg=f"slot {t} conv vs a {t+1}-token run")
+            np.testing.assert_array_equal(ft[1][t].numpy(), b.recurrent_state.numpy(), err_msg=f"slot {t} recurrent vs a {t+1}-token run")
+      pos += T
+
+class TestSpecDebugAndIdGuard(unittest.TestCase):
+  """T4.132 (10-30): SPEC_DEBUG=1 prints one stderr line per iteration with the verify rows' NaN/inf counts, the verify argmax ids,
+  the chunk and the emitted ids; an id outside [0, vocab) (an argmax over a NaN row reads back as the row width) raises instead of
+  being emitted -- greedy and sampled, anchor and loop."""
+  DEBUG_RE = re.compile(r"^\[SPEC_DEBUG\] start_pos=(\d+) k_eff=(\d+) m=(\d+) chunk=(\[[^\]]*\]) verify_argmax=(\[[^\]]*\]) final=(\[[^\]]*\]) "
+                        r"nan_per_row=(\[[^\]]*\]) inf_per_row=(\[[^\]]*\])$")
+
+  def test_debug_lines_parse_and_are_clean_on_a_healthy_model(self):
+    model = _load_gdn_varied()
+    err = io.StringIO()
+    with Context(SPEC_DEBUG=1), contextlib.redirect_stderr(err):
+      got = [v for _, v in zip(range(9), model.speculative_generate(list(VARIED_PROMPT), k=3))]
+    lines = [line for line in err.getvalue().splitlines() if line.startswith("[SPEC_DEBUG]")]
+    self.assertGreater(len(lines), 0)
+    emitted = []
+    for line in lines:
+      m_ = self.DEBUG_RE.match(line)
+      self.assertIsNotNone(m_, f"debug line didn't parse: {line!r}")
+      _, k_eff, m, chunk, verify_argmax, final, nan_rows, inf_rows = m_.groups()
+      chunk_l, verify_l, final_l = eval(chunk), eval(verify_argmax), eval(final)  # noqa: S307 -- ints lists the test itself printed
+      self.assertEqual(len(chunk_l), int(k_eff) + 1)
+      self.assertEqual(verify_l, final_l, "greedy: the emitted candidates are the verify argmax ids")
+      self.assertEqual(eval(nan_rows), [0] * (int(k_eff) + 1))
+      self.assertEqual(eval(inf_rows), [0] * (int(k_eff) + 1))
+      emitted += chunk_l[1:1 + int(m)] + [final_l[int(m)]]
+    self.assertEqual(emitted[:len(got) - 1], got[1:])  # the lines describe exactly what was yielded after the anchor
+
+  def test_nan_verify_logits_raise_instead_of_emitting_ids(self):
+    for temperature in (0.0, 1.0):
+      model = _load_gdn_varied()
+      orig = Transformer.__call__
+      def nan_verify(self, tokens, start_pos, temperature, spec=False, *args, **kwargs):
+        out = orig(self, tokens, start_pos, temperature, spec, *args, **kwargs)
+        if spec and isinstance(tokens.shape[1], int) and tokens.shape[1] > 1:  # the loop's VERIFY (concrete, wider than one token)
+          return out[0] * float("nan"), out[1]
+        return out
+      err = io.StringIO()
+      with mock.patch.object(Transformer, "__call__", nan_verify), Context(SPEC_DEBUG=1), contextlib.redirect_stderr(err):
+        gen = model.speculative_generate(list(VARIED_PROMPT), k=3, temperature=temperature)
+        next(gen)  # the anchor comes from the prefill tail: still fine
+        with self.assertRaisesRegex(RuntimeError, "outside vocab 512") as ctx: next(gen)
+      self.assertIn("NaN logits upstream", str(ctx.exception))
+      lines = [line for line in err.getvalue().splitlines() if line.startswith("[SPEC_DEBUG]")]
+      self.assertEqual(len(lines), 1, err.getvalue())
+      self.assertIn("nan_per_row=[512, 512, 512, 512]", lines[0], f"{temperature=}: {lines[0]!r}")
+
+  def test_spec_check_ids(self):
+    spec_check_ids([0, 5, 511], 512, "ok")
+    for bad in ([512], [-1], [3, 512, 4]):
+      with self.assertRaisesRegex(RuntimeError, "outside vocab 512"): spec_check_ids(bad, 512, "bad")
+
+class TestSpecLaunchCensus(unittest.TestCase):
+  """T4.132: once warm, one speculative iteration schedules NOTHING eagerly -- the draft chain replay, VERIFY, the accept replay (the
+  test, the readback, the next anchor and h_last gathered on device, the MTP cache rewrite) and on a partial accept the adopt replay.
+  Step 6 had 3-4 eager launches per iteration (h_last's copy, the anchor upload, the chunk cat, REDO's / the rewrite's input prep:
+  ~20 ms each on the card's host) and k + 3..4 replays; before step 6, ~93 eagerly dispatched draft launches per iteration."""
+
+  def _census(self, temperature:float, draft_vocab:list[int]|None=None) -> list[list[tuple[str, int]]]:
+    import tinygrad.tensor as tensor_mod, tinygrad.engine.jit as jit_mod
+    log: list[tuple[str, int]] = []
+    orig_t, orig_j = tensor_mod.run_linear, jit_mod.run_linear
+    def spy(name, orig):
+      def f(linear, *a, **kw):
+        log.append((name, sum(1 for c in linear.src if c.op is Ops.CALL)))
+        return orig(linear, *a, **kw)
+      return f
+    tensor_mod.run_linear, jit_mod.run_linear = spy("eager", orig_t), spy("replay", orig_j)
+    try:
+      model = _load_gdn_varied()
+      if draft_vocab is not None: model.mtp_head.set_draft_vocab(model, draft_vocab)  # T4.142
+      gen = model.speculative_generate(list(VARIED_PROMPT), k=3, temperature=temperature)
+      for _ in range(12): next(gen)  # prefill + the first iterations: traces and captures
+      per_yield = []
+      for _ in range(16):
+        n0 = len(log)
+        next(gen)
+        per_yield.append(log[n0:])
+      gen.close()
+    finally: tensor_mod.run_linear, jit_mod.run_linear = orig_t, orig_j
+    return [p for p in per_yield if p]  # a yield inside an accepted batch launches nothing
+
+  def test_warm_iteration_is_replays_only(self):
+    # T4.142: and with a draft vocabulary -- the chain stays one captured graph
+    for temperature, draft_vocab in ((0.0, None), (1.0, None), (0.0, list(range(0, 512, 2))), (1.0, list(range(0, 512, 2)))):
+      iters, tag = self._census(temperature, draft_vocab), f"{temperature=} vocab={draft_vocab is not None}"
+      self.assertGreater(len(iters), 3)
+      for launches in iters:
+        self.assertEqual([k for t, k in launches if t == "eager"], [], f"{tag}: an eager schedule in a warm iteration: {launches}")
+        # the chain, VERIFY, the accept (+ the adopt on a partial accept)
+        self.assertIn(len(launches), (3, 4), f"{tag}: {launches}")
+      self.assertTrue(any(len(launches) == 4 for launches in iters), f"{tag}: no partial accept exercised the adopt: {iters}")
+
+class TestSpecTrackSlots(unittest.TestCase):
+  """T4.132: spec_track holds spec_k_clamped(k) slots (k=2: 2 per GDN block, ~300 MB at 27B geometry instead of ~460); a later request
+  at a larger k grows it and drops the graphs bound to the old buffers (VERIFY families, adopt), which recapture -- still token-identical."""
+  def test_slots_follow_k_and_grow_safely(self):
+    model = _load_gdn_varied()
+    model.warmup(spec_k=2)
+    gdn = [b for b in model.blk if isinstance(b, GatedDeltaNetBlock)]
+    self.assertEqual({cast(tuple, b.spec_track)[1].shape[0] for b in gdn}, {2})
+    ref = _run(_load_gdn_varied(), VARIED_PROMPT, 12, spec=False)
+    self.assertEqual(_run(model, VARIED_PROMPT, 12, spec=True, k=2), ref)
+    self.assertEqual(_run(model, VARIED_PROMPT, 12, spec=True, k=3), ref)
+    self.assertEqual({cast(tuple, b.spec_track)[1].shape[0] for b in gdn}, {3})
+
+class TestSpecCaptureFirst(unittest.TestCase):
+  """T4.132 (262k OOM, 10-30): every family the loop replays captures on its FIRST call -- an eager first call schedules every
+  intermediate unplanned at once (VERIFY: all attention blocks' partials). The chain and the accept test capture unpruned (their sampled
+  draws need Tensor.rand's counter advance in every replay), so their one-time work must already be done (MTPHead.ready): a 1-token
+  prompt never runs MTPHead.prefill, and the chain's capture would otherwise hold the MTP block cache's zero-fill and replay it."""
+  def test_families_capture_first_and_the_mtp_cache_survives(self):
+    for temperature in (0.0, 1.0):
+      model = _load_gdn_varied()
+      gen = model.speculative_generate([7], k=3, temperature=temperature)
+      for _ in range(12): next(gen)
+      gen.close()
+      for key, jit in [*model.spec_jit.items(), *((k, j) for k, j in model.jit.items() if k[3])]:
+        self.assertIsNotNone(cast(TinyJit, jit).captured, f"{temperature=}: {key} not captured")
+      calls = {key: cast(TinyJit, j).cnt for key, j in model.spec_jit.items()}
+      self.assertTrue(all(c >= 2 for c in calls.values()), f"captured on the first call: cnt starts at 1 ({calls})")
+      kv = cast(Tensor, model.mtp_head.block.cache_kv).float().numpy()
+      written = len(model._cached_tokens)
+      self.assertTrue(all(np.abs(kv[:, :, :, s]).max() > 0 for s in range(1, written)), f"{temperature=}: an MTP cache slot was wiped")
+
+  def test_sampled_replays_draw_fresh_numbers(self):
+    model = _load_gdn_varied()
+    gen = model.speculative_generate(list(VARIED_PROMPT), k=3, temperature=1.0)
+    for _ in range(4): next(gen)
+    dev = cast(str, model.output.weight.device)
+    before = Tensor._device_rng_counters[dev].tolist()
+    for _ in range(6): next(gen)
+    self.assertNotEqual(Tensor._device_rng_counters[dev].tolist(), before, "the chain/accept replays did not advance the RNG counter")
+    gen.close()
+
+class TestLiveGraphsAfterSpec(unittest.TestCase):
+  """T4.132 (10-30 card): plain decode slowed 27.0 -> 34.6 ms/token after warmup(spec_k=3) in the same process. Every eager realize
+  walks every live Tensor's graph (tensor.py _apply_map_to_tensors), and the MTP block's output -- returned by the ("accept", n, greedy)
+  and ("mtp_prefill", bound) jits -- stayed a live lazy GETTUPLE graph of the whole precompiled block for as long as each jit lived
+  (on this model ~420 nodes each, 2124 live nodes in all vs 219; ~57k on the card). Those outputs are now realized inside their graphs
+  and dropped, and generate() reads each decoded token straight from the jit's output buffer (no per-token eager copy kernel)."""
+  def _live(self) -> dict[int, int]:
+    import gc
+    from tinygrad.tensor import all_tensors
+    gc.collect()
+    return {id(t): len(t.uop.toposort()) for r in list(all_tensors) if (t := r()) is not None}
+
+  def _decode_walks(self, model:Transformer) -> tuple[int, int]:
+    import tinygrad.tensor as tensor_mod
+    calls, nodes = [0], [0]
+    orig_apply, orig_topo = tensor_mod._apply_map_to_tensors, UOp.topovisit
+    def apply(m, name):
+      calls[0] += 1
+      return orig_apply(m, name)
+    def topo(self, visitor, cache):
+      n0 = len(cache)
+      r = orig_topo(self, visitor, cache)
+      nodes[0] += len(cache) - n0
+      return r
+    gen = model.generate(list(VARIED_PROMPT), temperature=0.0)
+    for _ in range(2): next(gen)
+    tensor_mod._apply_map_to_tensors, UOp.topovisit = apply, topo
+    try:
+      for _ in range(8): next(gen)
+    finally: tensor_mod._apply_map_to_tensors, UOp.topovisit = orig_apply, orig_topo
+    gen.close()
+    return calls[0], nodes[0]
+
+  def test_spec_warmup_leaves_no_lazy_graphs(self):
+    model = _load_gdn_varied()
+    for temperature in (0.0, 1.0):
+      for _ in range(2): list(zip(range(2), model.generate([0], temperature=temperature)))
+    self.assertEqual(self._decode_walks(model), (0, 0), "a plain decode step schedules nothing eagerly (no live-graph walk)")
+    before = self._live()
+    model.warmup(spec_k=3)
+    new = {k: n for k, n in self._live().items() if k not in before}
+    self.assertLessEqual(max(new.values()), 20, "a Tensor the spec warmup left alive still carries a lazy graph")
+    self.assertLess(sum(new.values()), 600, f"{len(new)} new live tensors, {sum(new.values())} nodes")
+    self.assertEqual(self._decode_walks(model), (0, 0))
+
+class TestDraftChainHidden(unittest.TestCase):
+  """T4.136: under SPEC_CHAIN_H=1 (default) the draft chain feeds step i+1 step i's own block output (MTPHead.draft_step's x) instead of
+  reusing h_last (0); the knob is read when the ("chain", k_eff) family captures. Draft quality only: the token stream never moves."""
+  K = 2
+
+  def _chain(self, model:Transformer, h:np.ndarray, chain_h:int) -> list[np.ndarray]:
+    """each step's logits from the ("chain", K) family's REPLAY (captured under chain_h, replayed under the other value: read at capture
+    only; the replay rewrites the same slots from the same inputs)."""
+    model.mtp_head.ready(model, self.K)
+    dev = model.output.weight.device
+    Tensor.rand(1, device=dev).realize()  # the device's RNG state, as speculative_generate sets it up before the first capture
+    args = (Tensor(h, device=dev).realize(), Tensor([[3]], dtype="int32", device=dev).realize(), Tensor([0.0], device=dev).realize())
+    pos = [UOp.variable(f"draft_pos_{i}", 0, model.max_context - 1).bind(5 + i) for i in range(self.K)]
+    for v in (chain_h, 1 - chain_h):
+      with Context(SPEC_CHAIN_H=v): out = cast(tuple[Tensor, ...], model._spec_replay(("chain", self.K), model._draft_chain, *args, *pos))
+    self.assertEqual(cast(TinyJit, model.spec_jit[("chain", self.K)]).cnt, 3)  # captured on the first call, replayed on the second
+    return [q.numpy() for q in out[2:]]
+
+  def test_draft_temperature_scale_scales_the_draw_and_q(self):
+    # T4.145: under SPEC_DRAFT_TEMP_SCALE=s the draft draws at temp*s and hands the accept logits/s (softmax((logits/s)/temp) == the draw's);
+    # 1.0 leaves both untouched
+    from unittest.mock import patch
+    import tinygrad.llm.model as mm
+    from tinygrad.llm.model import sample_logits, MIN_P
+    m = _load_gdn(seed=0)
+    m.mtp_head.ready(m, 2)
+    dev = m.output.weight.device
+    h = Tensor(np.random.default_rng(0).standard_normal((1, 1, DIM)).astype(np.float32), device=dev)
+    tok, v = Tensor([[3]], dtype="int32", device=dev), UOp.variable("draft_pos_0", 0, m.max_context - 1).bind(5)
+    lg, _ = m.mtp_head.draft_step(m, h, tok, v)
+    with patch.object(mm, "SPEC_DRAFT_TEMP_SCALE", 0.5):
+      Tensor.manual_seed(1)
+      d, q, _ = m._draft_step(h, tok, v, Tensor([1.0], device=dev))
+      np.testing.assert_allclose(q.numpy(), lg.numpy() / 0.5, rtol=1e-6, atol=1e-6)
+      Tensor.manual_seed(1)
+      d2 = sample_logits(lg[:, -1, :], Tensor([0.5], device=dev), MIN_P)  # the same draw at temp * s
+      self.assertEqual(int(d.item()), int(d2.item()))
+    with patch.object(mm, "SPEC_DRAFT_TEMP_SCALE", 1.0):
+      _, q1, _ = m._draft_step(h, tok, v, Tensor([1.0], device=dev))
+      np.testing.assert_allclose(q1.numpy(), lg.numpy(), rtol=1e-6, atol=1e-6)
+
+  def test_chain_feeds_each_step_the_heads_own_hidden(self):
+    # split models (head on CPU:1, blk[0] on CPU), so the captured graph's copies are visible too
+    ref = _load_gdn(seed=0)
+    h = np.random.default_rng(0).standard_normal((1, 1, DIM)).astype(np.float32)
+    chained_m, reused_m = _split(ref), _split(ref)
+    chained, reused = self._chain(chained_m, h, 1), self._chain(reused_m, h, 0)
+    # the eager oracle: draft_step twice on a fresh copy, the first step's x fed back as the second step's h
+    m = _split(ref)
+    m.mtp_head.ready(m, self.K)
+    dev, v = m.output.weight.device, [UOp.variable(f"draft_pos_{i}", 0, m.max_context - 1) for i in range(self.K)]
+    lg0, x = m.mtp_head.draft_step(m, Tensor(h, device=dev), Tensor([[3]], dtype="int32", device=dev), v[0].bind(5))
+    Tensor.realize(lg0, x)
+    self.assertEqual(x.shape, (1, 1, DIM))
+    self.assertEqual(x.device, m.mtp_head.block.device)
+    lg1, _ = m.mtp_head.draft_step(m, x, lg0.argmax(-1), v[1].bind(6))
+    np.testing.assert_allclose(chained[0], reused[0], rtol=1e-6, atol=1e-6)  # step 1 takes h_last either way
+    np.testing.assert_allclose(chained[0], lg0.numpy(), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(chained[1], lg1.numpy(), rtol=1e-5, atol=1e-5)
+    self.assertGreater(float(np.abs(chained[1] - reused[1]).max()), 1e-3, "step 2 took the same hidden under both values")
+    # x stays on the head's device: the captured chain's only copy is VERIFY's chunk to blk[0]'s device, either value
+    for model in (chained_m, reused_m):
+      copies = []
+      for call in cast(TinyJit, model.spec_jit[("chain", self.K)]).captured.linear.src:
+        devs = {u.device for u in call.toposort() if u.op is Ops.BUFFER and u.device is not None}
+        if call.src[0].op is Ops.COPY: copies.append(call.src[0].arg)
+        else: self.assertLessEqual(len(devs), 1, f"compute kernel with mixed-device buffers: {devs}")
+      self.assertEqual(copies, [model.blk[0].device])
+
+  def test_both_values_match_generate(self):
+    # correctness must not depend on draft quality: greedy speculative_generate == generate() under either hidden
+    for load, prompt in ((_load_gdn_varied, VARIED_PROMPT), (_load, [1, 2, 3])):
+      ref = _run(load(), prompt, N_GEN, spec=False)
+      for chain_h in (0, 1):
+        with Context(SPEC_CHAIN_H=chain_h):
+          self.assertEqual(_run(load(), prompt, N_GEN, spec=True, k=3), ref, f"{load.__name__} SPEC_CHAIN_H={chain_h}")
+
+# --- T4.142: the draft vocabulary (SPEC_DRAFT_VOCAB, MTPHead.set_draft_vocab) ---
+
+def _quant_linear(ggml_type:int, out_f:int, in_f:int, seed:int=0) -> Linear:
+  """a Linear holding a random ggml-quantized weight the way from_gguf loads one: the lazy dequant view of a realized byte buffer, cast
+  to fp16 (random bytes, one finite fp16 scale per block)"""
+  elems, nbytes = _GGML_QUANT[ggml_type]
+  rng = np.random.default_rng(seed)
+  blocks = rng.integers(0, 256, size=(out_f * in_f // elems, nbytes), dtype=np.uint8)
+  d = rng.uniform(0.01, 0.1, size=len(blocks)).astype(np.float16).view(np.uint8).reshape(-1, 2)
+  if ggml_type == 14: blocks[:, -2:] = d  # Q6_K: d is the block's last 2 bytes
+  else: blocks[:, :2] = d                 # Q4_0: its first
+  lin = Linear.__new__(Linear)
+  lin.in_features, lin.out_features, lin.bias = in_f, out_f, None
+  lin.weight = ggml_data_to_tensor(Tensor(blocks.reshape(-1)).realize(), out_f * in_f, ggml_type).reshape(out_f, in_f).cast("float16")
+  return lin
+
+def _load_with_vocab(ids:list[int], seed:int=0) -> Transformer:
+  """_load() with SPEC_DRAFT_VOCAB pointing at an .npy of `ids` -- the server's path (from_gguf reads it once, at load)"""
+  with tempfile.TemporaryDirectory() as d:
+    np.save(path := os.path.join(d, "vocab.npy"), np.array(ids, dtype=np.int32))
+    with Context(SPEC_DRAFT_VOCAB=path): return _load(seed=seed)
+
+def _with_vocab(model:Transformer, ids:list[int]) -> Transformer:
+  cast(MTPHead, model.mtp_head).set_draft_vocab(model, ids)
+  return model
+
+def _accept_hist(text:str) -> dict[int, int]:
+  hist = cast(re.Match, re.search(r"accept_len_hist=\{([^}]*)\}", text)).group(1)
+  return {int(a): int(c) for a, c in (pair.split(":") for pair in hist.split(", "))} if hist else {}
+
+def _table_draft(model:Transformer, ref_tokens:list[int]) -> None:
+  """a perfect draft that still goes through the draft vocabulary: an instance draft_step (not draft -- so the chain stays the captured
+  family and its picks map through draft_ids) whose (1,1,S) logits peak at the slice column of the true next token, read on device from
+  a table by the bound draft position (every replay reads its own), and are flat when that token is off the set (column 0 wins greedy;
+  sampled, a uniform pick over the set) -- a forced miss."""
+  mh, dev = cast(MTPHead, model.mtp_head), model.output.weight.device
+  S, inv = cast(Tensor, mh.draft_ids).shape[0], cast(Tensor, mh.draft_inv)
+  table = Tensor(ref_tokens + [0] * model.max_context, dtype="int32", device=dev).realize()
+  cols = Tensor(list(range(S)), dtype="int32", device=dev).realize()
+  def draft_step(owner, h, tok_ids, start_pos):
+    col = inv[table[start_pos + 1:start_pos + 2]]
+    return (cols == col).where(100.0, -100.0).float().reshape(1, 1, S), h
+  mh.draft_step = draft_step
+
+class TestDraftVocab(unittest.TestCase):
+  """T4.142: the draft steps run a vocabulary-trimmed copy of the output head (draft_output: the head's rows at draft_ids, in its own ggml
+  format), pick among its S columns, map the pick through draft_ids and hand the sampled accept q over the full vocab, -inf off the set.
+  A token outside the set is never drafted -- a wasted draft, never a wrong token: the stream must stay generate()'s."""
+
+  def test_linear_rows_gathers_raw_blocks_in_the_heads_format(self):
+    ids = [0, 3, 4, 5, 17, 40, 63]
+    for ggml_type in (14, 2):  # Q6_K (the 27B's output head), Q4_0
+      elems, nbytes = _GGML_QUANT[ggml_type]
+      lin = _quant_linear(ggml_type, 64, 512, seed=ggml_type)
+      sub = linear_rows(lin, Tensor(ids, dtype="int32"))
+      self.assertEqual((sub.in_features, sub.out_features, sub.bias), (512, len(ids), None))
+      np.testing.assert_array_equal(sub.weight.numpy(), lin.weight.numpy()[ids])  # dequantized: exactly the head's rows
+      x = Tensor.randn(1, 1, 512)
+      np.testing.assert_allclose(sub(x).numpy(), lin(x).numpy()[..., ids], rtol=1e-5, atol=1e-5)
+      # what set_quantized sees on the card: the same format over a buffer of exactly S rows of raw blocks -- no dequantized copy
+      probe = Linear.__new__(Linear)
+      probe.set_quantized(sub.weight)
+      self.assertEqual(probe.ggml_type, ggml_type)
+      self.assertEqual(probe.weight.shape, (len(ids) * 512 // elems * nbytes,))
+      self.assertEqual(probe.weight.uop.buf_uop.buffer.base.nbytes, len(ids) * 512 // elems * nbytes)
+      # a head that already ran set_quantized (on the card prepare_dense_weights does) gathers from its pre-quantization graph's bytes
+      lin.set_quantized(lin.weight)
+      self.assertEqual(lin.ggml_type, ggml_type)
+      np.testing.assert_array_equal(linear_rows(lin, Tensor(ids, dtype="int32")).weight.numpy(), sub.weight.numpy())
+
+  def test_from_gguf_builds_the_slice_and_unset_changes_nothing(self):
+    ids = [0, 2, 4, 6, 8, 10]
+    model, plain = _load_with_vocab([10, 4, 0, 2, 8, 6, 4]), _load()  # unsorted, a duplicate: normalized to the sorted set
+    mh = cast(MTPHead, model.mtp_head)
+    self.assertEqual(cast(Tensor, mh.draft_ids).tolist(), ids)
+    self.assertEqual(cast(Tensor, mh.draft_inv).tolist(), [ids.index(i) if i in ids else len(ids) for i in range(VOCAB)])
+    np.testing.assert_array_equal(cast(Linear, mh.draft_output).weight.numpy(), model.output.weight.numpy()[ids])
+    pm = cast(MTPHead, plain.mtp_head)
+    self.assertEqual((pm.draft_output, pm.draft_ids, pm.draft_inv), (None, None, None))
+    self.assertNotIn("draft_output", vars(pm))
+    # draft(): still (1,1,VOCAB) -- the full head's logits on the set, exactly -inf off it. Loose: this f32 GGUF's dense slice is realized
+    # fp16, while the full head's lazy f32 -> fp16 cast fuses into its matmul without the rounding (a quantized head's slice is the same
+    # lazy dequant view as the head -- test_linear_rows_gathers_raw_blocks_in_the_heads_format)
+    h, tok = Tensor.randn(1, 1, DIM).realize(), Tensor([[3]], dtype="int32")
+    got, want = mh.draft(model, h, tok, 0).numpy()[0, 0], pm.draft(plain, h, tok, 0).numpy()[0, 0]
+    np.testing.assert_allclose(got[ids], want[ids], rtol=5e-3, atol=5e-3)
+    self.assertTrue(np.isneginf(np.delete(got, ids)).all())
+    with self.assertRaises(AssertionError): _with_vocab(_load(), [0, VOCAB])  # an id outside the vocab
+
+  def test_half_vocab_matches_generate(self):
+    # correctness never depends on draft quality: greedy, and sampled at a temperature low enough that p is one-hot (each emitted token
+    # is then generate()'s greedy one whatever the drafts were), match generate() token for token with half the vocabulary drafted
+    cases = ((lambda: _with_vocab(_load_gdn_varied(), list(range(0, 512, 2))), _load_gdn_varied, VARIED_PROMPT),
+             (lambda: _load_with_vocab(list(range(0, VOCAB, 2))), _load, [1, 2, 3]),
+             (lambda: _with_vocab(_load_gdn(), list(range(1, VOCAB, 2))), _load_gdn, [7]))
+    for load_vocab, load, prompt in cases:
+      ref = _run(load(), prompt, N_GEN, spec=False)
+      for temperature in (0.0, 1e-4):
+        Tensor.manual_seed(1)
+        model = load_vocab()
+        got = [v for _, v in zip(range(N_GEN), model.speculative_generate(list(prompt), k=3, temperature=temperature))]
+        self.assertEqual(got, ref, f"{load.__name__} {temperature=}")
+
+  def test_sampled_state_integrity_with_half_vocab(self):
+    # temperature 1: not reference-comparable token for token, but every id is in the vocab and the state left behind is exactly the
+    # emitted tokens' (a greedy continuation matches a fresh model's) -- test_sampled_state_integrity_continues_like_a_fresh_generate's check
+    Tensor.manual_seed(7)
+    for k in (1, 3):
+      model, toks = _with_vocab(_load_gdn_varied(), list(range(0, 512, 2))), list(VARIED_PROMPT)
+      got = [v for _, v in zip(range(12), model.speculative_generate(toks, k=k, temperature=1.0))]
+      self.assertTrue(all(0 <= t < 512 for t in got), f"{k=} {got}")
+      prefix = list(toks)
+      self.assertEqual([v for _, v in zip(range(6), model.generate(toks, temperature=0.0))],
+                       [v for _, v in zip(range(6), _load_gdn_varied().generate(prefix, temperature=0.0))], f"{k=}")
+
+  def test_forced_misses_off_the_set_still_match_generate(self):
+    # a perfect draft through the slice (_table_draft) with the true token of the second iteration's first draft taken OUT of the set:
+    # the first iteration fully accepts (the slice's picks map back to the true ids), that one misses at once (m=0 -- greedy: column 0,
+    # sampled: the residual p - q = p emits the off-set token), and the stream is still generate()'s -- greedy and sampled (p one-hot)
+    k = 3
+    ref = _run(_load_gdn_varied(), VARIED_PROMPT, N_GEN + k + 4, spec=False)
+    excluded = ref[k + 2]  # anchor ref[0]; iteration 1 drafts ref[1..k] and emits ref[1..k+1]; iteration 2's first draft is ref[k+2]
+    self.assertNotIn(excluded, ref[1:k + 1], "pick a model whose first chain is all in the set")
+    for temperature in (0.0, 1e-4):
+      model = _with_vocab(_load_gdn_varied(), [i for i in range(512) if i != excluded])
+      _table_draft(model, list(VARIED_PROMPT) + ref)
+      Tensor.manual_seed(2)
+      buf = io.StringIO()
+      with Context(SPEC_STATS=1), contextlib.redirect_stdout(buf):
+        gen = model.speculative_generate(list(VARIED_PROMPT), k=k, temperature=temperature)
+        got = [v for _, v in zip(range(N_GEN), gen)]
+        gen.close()
+      self.assertEqual(got, ref[:N_GEN], f"{temperature=}")
+      hist = _accept_hist(buf.getvalue())
+      self.assertIn(k, hist, f"{temperature=}: no full accept -- the slice's picks did not map back to the true ids: {hist}")
+      self.assertIn(0, hist, f"{temperature=}: the off-set token was not a forced miss: {hist}")
+      self.assertIsNotNone(cast(TinyJit, model.spec_jit[("chain", k)]).captured, "the chain ran as its captured family")
+
+  def test_restricted_q_is_zero_off_the_set_and_keeps_the_marginal(self):
+    # the sampled accept with q over a draft vocabulary: full_vocab's -inf columns are exactly 0 after the softmax (no NaN), and the token
+    # at a drafted position is still marginally p -- including the mass p puts on ids the draft can never propose (only the residual emits
+    # them). Drafts are drawn as _draft_step draws them: the Gumbel-max over the S columns (min_p relative to the subset's max), mapped
+    # through the ids. min_p cuts p and q alike (T4.132), here with q's lowest column below the cut.
+    V, ids, B = 6, [1, 2, 4], 20000
+    mh = MTPHead.__new__(MTPHead)
+    mh.draft_ids, mh.draft_inv = Tensor(ids, dtype="int32"), Tensor([ids.index(i) if i in ids else len(ids) for i in range(V)], dtype="int32")
+    q_sub, p = [0.1, 0.6, 0.3], [0.15, 0.30, 0.05, 0.20, 0.10, 0.20]
+    def cut(d, min_p): return (t := np.where(np.array(d) >= min_p * max(d), d, 0.0)) / t.sum()
+    for min_p in (0.0, 0.3):
+      Tensor.manual_seed(11)
+      q_logits = Tensor(np.log(np.array(q_sub, dtype=np.float32))).reshape(1, 1, 3).expand(B, 1, 3)
+      q_full = mh.full_vocab(q_logits)  # (B,1,V)
+      soft = q_full[0, 0].softmax(-1).numpy()
+      self.assertFalse(np.isnan(soft).any())
+      np.testing.assert_allclose(soft[ids], q_sub, rtol=1e-5)
+      self.assertEqual(soft[[0, 3, 5]].tolist(), [0.0, 0.0, 0.0])
+      drafts = cast(Tensor, mh.draft_ids)[sample_logits(q_logits[:, 0], Tensor([1.0]), min_p)]  # (B,1) ids from the set
+      p_logits = Tensor(np.log(np.array([p, [1 / V] * V], dtype=np.float32))).unsqueeze(0).expand(B, 2, V)  # k=1 + an unused bonus row
+      m, final = spec_accept_tensor(drafts, q_full, p_logits, 1.0, Tensor.rand(B, 1), Tensor.rand(B, 2, V), min_p=min_p)
+      emitted = (m.reshape(B, 1) == 1).where(drafts, final[:, :1]).numpy().ravel()
+      self.assertTrue(set(np.unique(drafts.numpy()).tolist()) <= set(ids))
+      self.assertTrue(((emitted >= 0) & (emitted < V)).all() and ((final.numpy() >= 0) & (final.numpy() < V)).all())
+      np.testing.assert_allclose(np.bincount(emitted, minlength=V) / B, cut(p, min_p), atol=0.02, err_msg=f"{min_p=}")
+
+  def test_split_chain_stays_one_graph_on_the_heads_device(self):
+    # a CPU:0/CPU:1 split: the slice, the id map and full_vocab's gather live on the head's device -- the captured chain's only copy is
+    # VERIFY's chunk to blk[0]'s device, no compute kernel mixes devices, and the stream is generate()'s
+    ref = _load_gdn(seed=0)
+    want = _run(_split(ref), [1, 2, 3], N_GEN, spec=False)
+    m = _with_vocab(_split(ref), list(range(0, VOCAB, 2)))
+    mh = cast(MTPHead, m.mtp_head)
+    self.assertEqual({cast(Tensor, mh.draft_ids).device, cast(Tensor, mh.draft_inv).device, cast(Linear, mh.draft_output).weight.device},
+                     {m.output.weight.device})
+    self.assertNotEqual(m.blk[0].device, m.output.weight.device)
+    self.assertEqual(_run(m, [1, 2, 3], N_GEN, spec=True, k=3), want)
+    copies = []
+    for call in cast(TinyJit, m.spec_jit[("chain", 3)]).captured.linear.src:
+      devs = {u.device for u in call.toposort() if u.op is Ops.BUFFER and u.device is not None}
+      if call.src[0].op is Ops.COPY: copies.append(call.src[0].arg)
+      else: self.assertLessEqual(len(devs), 1, f"compute kernel with mixed-device buffers: {devs}")
+    self.assertEqual(copies, [m.blk[0].device])
+
+class TestSpecUsage(unittest.TestCase):
+  def test_spec_note_totals_and_phases(self):  # T4.149
+    from tinygrad.llm.serve import spec_note
+    s: dict = {}
+    for a in (("reasoning", 3, 3), ("reasoning", 3, 1), ("content", 2, 0)): spec_note(s, *a)
+    self.assertEqual((s["iters"], s["drafted"], s["accepted"]), (3, 8, 4))
+    self.assertEqual(s["accept_len_hist"], {"3": 1, "1": 1, "0": 1})
+    self.assertEqual(s["by_phase"]["content"], {"iters": 1, "drafted": 2, "accepted": 0, "accept_len_hist": {"0": 1}})
+    self.assertEqual(list(s)[-1], "by_phase")
 
 if __name__ == '__main__':
   unittest.main()

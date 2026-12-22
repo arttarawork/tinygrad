@@ -1,7 +1,8 @@
 from dataclasses import replace, dataclass
-import itertools, functools
+import itertools, functools, hashlib, os, pathlib, pickle, re, sys
 from tinygrad.helpers import DISABLE_FAST_IDIV, TRANSCENDENTAL, SPEC, DEBUG, VIZ, IMAGE, NOOPT, EMULATED_DTYPES, NOLOCALS, USE_TC
 from tinygrad.helpers import ALLOW_TF32, DEFAULT_FLOAT, DEFAULT_INT, NUM_CPU_THREADS, TC_SELECT, TC_OPT, TracingKey, Context, panic
+from tinygrad.helpers import ContextVar, CACHELEVEL, CCACHE, CAPTURE_PROCESS_REPLAY, diskcache_deps, diskcache_get_raw, diskcache_put
 from tinygrad.uop.ops import PatternMatcher, graph_rewrite, UOp, Ops, UPat, rewrite_group, KernelInfo, ProgramInfo, GroupOp, AxisType
 from tinygrad.uop.weak import pm_lower_weak, pm_commit_weak, pm_cast_const
 from tinygrad.uop.render import pyrender
@@ -490,11 +491,93 @@ def do_to_program(ast:UOp, renderer:Renderer) -> UOp:
 # config affects generated programs and cache keys; context also carries compile-only behavior to workers
 to_program_config = (NOOPT, EMULATED_DTYPES, NOLOCALS, USE_TC, IMAGE, DISABLE_FAST_IDIV, TRANSCENDENTAL, ALLOW_TF32,
                      DEFAULT_FLOAT, DEFAULT_INT, NUM_CPU_THREADS, TC_SELECT, TC_OPT)
-to_program_context = (*to_program_config, SPEC, DEBUG)
+PROGRAM_DISKCACHE = ContextVar("PROGRAM_DISKCACHE", 0)
+to_program_context = (*to_program_config, SPEC, DEBUG, PROGRAM_DISKCACHE)
 def to_program_key(ast:UOp, renderer:Renderer) -> tuple:
   return (ast.key, type(renderer), renderer.target, *[x.value for x in to_program_config])
 
+# *** Q4.20: warm-restart disk cache for lowered programs (PROGRAM_DISKCACHE=1) ***
+# Key = sha256 over: the RAM key made process-independent (ast.key, renderer class by qualified name, repr(target), the config values),
+# the compiler class + cachekey, the python version, and the salt: a sha256 of every non-llm tinygrad/*.py file, every environment variable
+# whose name appears as a string literal in core tinygrad (every ContextVar's starting value, and getenv knobs such as BEAM_CACHE_ONLY_DEVS),
+# and every registered non-llm-only ContextVar whose value at lookup time differs from that starting value (Context overrides). Not the plain
+# set of registered ContextVars: modules imported during the first lowering (codegen/opt/search.py) register more, so the key would depend on
+# whether this process had lowered anything yet. Q4.31: tinygrad/llm/ is excluded from the source hash and salt -- do_to_program never imports
+# tinygrad.llm and every llm custom kernel passes its whole body, Ops.CUSTOM strings, KernelInfo (name/opts/estimates/min_blocks) and tag via
+# ast/ast.tag, which are already in the key; serve-only knobs (VISION_MIN_PIXELS, SPEC_K_COST, ...) and unrelated llm edits keep cache hits.
+# BEAM and the compile cache: lowering reads the disk cache (beam_search winners, compile_cached binaries). Every read and write a
+# lowering makes is recorded with a digest of the value (helpers.diskcache_deps); a stored program is served only while every one of
+# those entries still holds the same bytes, so a new, changed or purged BEAM winner (or compile entry) relowers.
+# not in the salt: the switch itself; ALLOW_DEVICE_USAGE (do_to_program forces 0, and compile workers hold it at 0 for good, so parent and
+# workers would never share an entry); TRACK_MATCH_STATS (statistics only, also pinned in workers); STARTUP_STACKS (read once in llm/cli.py);
+# Q4.34: PATH and USER, which the name scan finds only as unrelated literals (a profile label, an argparse metavar, the Windows DLL search)
+# and which differ by how the process was started (a login LaunchAgent, a script, an interactive shell): each start had its own entries.
+_SALT_EXCLUDE = {"PROGRAM_DISKCACHE", "ALLOW_DEVICE_USAGE", "TRACK_MATCH_STATS", "STARTUP_STACKS", "PATH", "USER"}
+program_diskcache_stats: dict[str, int] = {"hits": 0, "misses": 0, "stale": 0, "stores": 0, "errors": 0}
+
+@functools.cache
+def _source_salt() -> tuple[str, frozenset[str], frozenset[str]]:
+  h, root = hashlib.sha256(), pathlib.Path(__file__).parent.parent
+  core_names: set[str] = set()
+  llm_names: set[str] = set()
+  for p in sorted(root.rglob("*.py")):
+    rel = p.relative_to(root)
+    b = p.read_bytes()
+    found = (m.decode() for m in re.findall(rb"[\"']([A-Z][A-Z0-9_]+)[\"']", b))
+    if rel.parts and rel.parts[0] == "llm":
+      llm_names.update(found)
+      continue
+    h.update(rel.as_posix().encode() + b"\0" + b + b"\0")
+    core_names.update(found)
+  return h.hexdigest(), frozenset(core_names), frozenset(llm_names - core_names)
+
+def _program_disk_key(ast:UOp, renderer:Renderer) -> dict:
+  src_hash, names, llm_only = _source_salt()
+  ren, comp = type(renderer), type(getattr(renderer, "compiler", None))
+  # ast.tag is not part of UOp.key, and do_to_program skips the optimizer for a tagged sink
+  parts = (ast.key.hex(), ast.tag is None, f"{ren.__module__}.{ren.__qualname__}", repr(renderer.target), f"{comp.__module__}.{comp.__qualname__}",
+           getattr(getattr(renderer, "compiler", None), "cachekey", None), sys.version, src_hash,
+           sorted((k, v) for k, v in os.environ.items() if k in names and k not in _SALT_EXCLUDE),
+           sorted((k, repr(v.value)) for k, v in ContextVar._cache.items()
+                  if k not in _SALT_EXCLUDE and k not in llm_only and v.value != v.initial))
+  return {"key": hashlib.sha256(repr(parts).encode()).hexdigest()}
+
+def _dep_holds(table:str, key:tuple, digest:bytes|None) -> bool:
+  return (None if (raw:=diskcache_get_raw(table, dict(key))) is None else hashlib.sha256(raw).digest()) == digest
+
+def _disk_to_program(ast:UOp, renderer:Renderer) -> UOp:
+  try:
+    dkey = _program_disk_key(ast, renderer)
+    if (raw:=diskcache_get_raw("program", dkey)) is None: program_diskcache_stats["misses"] += 1
+    else:
+      deps, prg = pickle.loads(raw)
+      if all(_dep_holds(*d) for d in deps) and isinstance(prg, UOp) and prg.op is Ops.PROGRAM:
+        program_diskcache_stats["hits"] += 1
+        return prg
+      program_diskcache_stats["stale"] += 1
+  except Exception:
+    program_diskcache_stats["errors"] += 1
+    return do_to_program(ast, renderer)
+  diskcache_deps.stack = [[]]
+  try: prg = do_to_program(ast, renderer)
+  finally: noted = diskcache_deps.stack.pop()
+  try:
+    last = {(t, k): d for t, k, d in noted}  # the last read or write of each entry is what this program was built from
+    diskcache_put("program", dkey, (tuple((t, k, d) for (t, k), d in last.items()), prg))
+    program_diskcache_stats["stores"] += 1
+  except Exception: program_diskcache_stats["errors"] += 1
+  return prg
+
+def program_diskcache_report() -> str:
+  return "program diskcache: " + ", ".join(f"{k} {v}" for k, v in program_diskcache_stats.items()) + " (this process)"
+
 to_program_cache: dict[tuple, UOp] = {}
 def to_program(ast:UOp, renderer:Renderer) -> UOp:
-  if (prg:=to_program_cache.get(key:=to_program_key(ast, renderer))) is None: to_program_cache[key] = prg = do_to_program(ast, renderer)
+  if (prg:=to_program_cache.get(key:=to_program_key(ast, renderer))) is None:
+    # nested lowerings (BEAM candidates inside a lowering) and BEAM candidates in workers (get_optimized_ast(name_override="test"), tagged)
+    # stay off the disk
+    use_disk = PROGRAM_DISKCACHE and CCACHE and CACHELEVEL >= 2 and not VIZ and not CAPTURE_PROCESS_REPLAY \
+      and not getattr(diskcache_deps, "stack", None) \
+      and not (ast.op is Ops.SINK and ast.tag is not None and isinstance(ast.arg, KernelInfo) and ast.arg.name == "test")
+    to_program_cache[key] = prg = _disk_to_program(ast, renderer) if use_disk else do_to_program(ast, renderer)
   return prg

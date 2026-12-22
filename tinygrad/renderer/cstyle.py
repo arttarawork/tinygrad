@@ -156,7 +156,10 @@ class CStyleLanguage(Renderer):
                        self._render_dtype(u.dtype, sz=1, addrspace=u.addrspace, mutable=mutable, shape=u._shape)+
                        (self.var_suffix if u.addrspace == AddrSpace.ALU else self.buffer_suffix)) for name,(u,mutable) in bufs]
     local_dims = [u.src[0] for u in uops if u.op is Ops.SPECIAL and u.arg[0] == "l"]
-    launch_bounds = prod([d.vmax for d in local_dims])
+    launch_bounds:int|str = int(prod([d.vmax for d in local_dims]))
+    # T4.131: KernelInfo.min_blocks -> CUDA's __launch_bounds__(threads, minBlocksPerSM): ptxas caps the registers so that many blocks
+    # fit an SM (spilling if it must). Only the CUDA typedef takes the second argument; 0 (every other kernel) renders as before
+    if (mb := next((u.arg.min_blocks for u in uops if u.op is Ops.SINK and u.arg is not None), 0)): launch_bounds = f"{launch_bounds}, {mb}"
     prg = ''.join([f"{self.kernel_typedef.format(launch_bounds=launch_bounds)} {function_name}(",] +
     [', '.join([f'{t} {name}' for name,t in buftypes] + self.extra_args)] +
     [") {\n" + tmp] + ['\n'.join(kernel), "\n}"])
@@ -449,10 +452,12 @@ class CUDARenderer(CStyleLanguage):
     if any(dt in dtypes.fp8s for dt, _ in used_dtypes): prefix.append("#include <cuda_fp8.h>")
     if any(dt == dtypes.half for dt, _ in used_dtypes): prefix.append("#include <cuda_fp16.h>")
     if any(dt == dtypes.bfloat16 for dt, _ in used_dtypes): prefix.append("#include <cuda_bf16.h>")
+    # T4.126: int8 x8/x16 are the m16n8k32 .s8 B/A fragments (no CUDA builtin vector type has 8 or 16 chars)
     prefix += [self.render_vector_prefix(dt, count) for dt, count in used_dtypes if (count in (4,8) and dt in {dtypes.half, dtypes.bfloat16})
-      or (count in (2,4,8,16) and dt in dtypes.fp8s)]
-    dt_map_in = { dtypes.float: "tf32", dtypes.half: "f16", dtypes.bfloat16: "bf16", dtypes.fp8e4m3: "e4m3", dtypes.fp8e5m2: "e5m2" }
-    dt_map_out = { dtypes.float: "f32", dtypes.half: "f16" }
+      or (count in (2,4,8,16) and dt in dtypes.fp8s) or (count in (8,16) and dt == dtypes.int8)]
+    dt_map_in = { dtypes.float: "tf32", dtypes.half: "f16", dtypes.bfloat16: "bf16", dtypes.fp8e4m3: "e4m3", dtypes.fp8e5m2: "e5m2",
+                  dtypes.int8: "s8" }  # T4.126: int8 in / int32 accumulate = mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32
+    dt_map_out = { dtypes.float: "f32", dtypes.half: "f16", dtypes.int32: "s32" }
     for name, (N, M, K), dtype_in, dtype_out, _, _, upcast_sizes in wmma_args(uops):
       wmma_dtypes = [self._render_dtype(dtype, size, AddrSpace.REG) for dtype, size in zip([dtype_in, dtype_in, dtype_out], upcast_sizes)]
       n_operands = [size*dtype.itemsize//4 for dtype, size in zip([dtype_in, dtype_in, dtype_out], upcast_sizes)] # 4 => CUDA reg size in bytes

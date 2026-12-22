@@ -271,7 +271,12 @@ def _parse_header(header: Tensor) -> tuple[dict, list, int]:
   t_infos = [ (read_str(r), tuple(read_uint64(r) for _ in range(read_uint32(r))), read_int32(r), read_uint64(r)) for _ in range(n_tensors) ]
   return kv_data, t_infos, r.tell()
 
-def _gguf_parse(tensor: Tensor, device_map:str|dict[int|str,str]|None=None) -> tuple[dict, dict[str, Tensor]]:
+# Q4.1a: tensors never staged on a device, per arch -- the loader hands back (path, absolute byte offset, numpy shape, ggml type) in
+# kv['host_tensors'] instead, and the model reads only the rows it needs through a host mmap (qwen4exp's 10.7 GiB n-gram table)
+HOST_TENSORS: dict[str, tuple[str, ...]] = {"qwen4exp": ("per_layer_token_embd.weight",)}
+
+def _gguf_parse(tensor: Tensor, device_map:str|dict[int|str,str]|None=None, path:pathlib.Path|None=None,
+                host:tuple[str, ...]|None=None) -> tuple[dict, dict[str, Tensor]]:
   # [T1.9] Only a small header prefix gets realized to parse KV metadata + tensor infos -- not the whole
   # (multi-GB) file. Tensor DATA is staged in bounded batches (_STAGE_BATCH) below instead of one whole-file
   # blob: no single allocation is ever bigger than one batch, which matters under memory pressure (a
@@ -290,6 +295,7 @@ def _gguf_parse(tensor: Tensor, device_map:str|dict[int|str,str]|None=None) -> t
       continue
     break
 
+  if host is None: host = HOST_TENSORS.get(kv_data.get("general.architecture", ""), ())
   alignment = kv_data.get("general.alignment", 32)
   data_start = round_up(pos, alignment)
 
@@ -337,7 +343,12 @@ def _gguf_parse(tensor: Tensor, device_map:str|dict[int|str,str]|None=None) -> t
   # per tensor. Each tensor's dequant graph still starts from its own VIEW of the (already-realized) batch,
   # so per-tensor fusion is unaffected -- this only changes how many COPY ops the loader issues and which
   # device(s) they land on, not the fusion itself.
-  infos = sorted(((name, dims, typ, off, _ggml_nbytes(prod(dims), typ)) for name, dims, typ, off in t_infos), key=lambda x: x[3])
+  host_refs = {name: (path, data_start + off, tuple(reversed(dims)), typ) for name, dims, typ, off in t_infos if name in host}
+  if host_refs:
+    if path is None: raise ValueError(f"{sorted(host_refs)} must stay on disk: load this GGUF by path, not as a Tensor")
+    kv_data["host_tensors"] = host_refs
+  infos = sorted(((name, dims, typ, off, _ggml_nbytes(prod(dims), typ)) for name, dims, typ, off in t_infos if name not in host_refs),
+                 key=lambda x: x[3])
 
   def flush(batch: list[tuple[str, tuple[int, ...], int, int, int]]) -> dict[str, Tensor]:
     lo, hi = batch[0][3], batch[-1][3] + batch[-1][4]
@@ -382,8 +393,12 @@ def gguf_load(fn: Tensor|str|pathlib.Path, device_map:str|dict[int|str,str]|None
   `device_map` (same syntax as `tinygrad.llm.model.Transformer`/`parse_device_map`) places each tensor's raw
   blob directly on its mapped device instead of `Device.DEFAULT` -- see the T4.21 comment in `_gguf_parse`.
   """
-  kv, sd = _gguf_parse(fn if isinstance(fn, Tensor) else Tensor(pathlib.Path(fn)), device_map)
+  kv, sd = _gguf_parse(fn, device_map) if isinstance(fn, Tensor) else _gguf_parse(Tensor(pathlib.Path(fn)), device_map, pathlib.Path(fn))
   if kv.get('split.count', 1) <= 1: return kv, sd
   if isinstance(fn, Tensor): raise ValueError("multi-part GGUF requires a path argument (got Tensor)")
-  for pp in _gguf_split_paths(pathlib.Path(fn), kv)[1:]: sd.update(_gguf_parse(Tensor(pp), device_map)[1])
+  host = HOST_TENSORS.get(kv.get("general.architecture", ""), ())
+  for pp in _gguf_split_paths(pathlib.Path(fn), kv)[1:]:
+    kv_p, sd_p = _gguf_parse(Tensor(pp), device_map, pp, host)
+    sd.update(sd_p)
+    if "host_tensors" in kv_p: kv.setdefault("host_tensors", {}).update(kv_p["host_tensors"])
   return kv, sd

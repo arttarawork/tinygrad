@@ -11,7 +11,16 @@ import math, pathlib
 from dataclasses import dataclass
 import numpy as np
 from tinygrad import Device, Tensor, nn
+from tinygrad.helpers import ContextVar
 from tinygrad.llm.gguf import gguf_load
+
+# Q4.25: the generic attention kernels' speed depends on how the patch count factors. A count of 4 * odd (both sides of the merged grid
+# odd: one picture size in four) ran 1.5-4.5x slower than its neighbours, on METAL and on NV alike (round 39, METAL: 62x62 = 3844 patches
+# 28.6 s against 6.4 s for 4096; 38x38 5.05 s; 30x30 1.71 s against 1.0 s for 1024). The encoder therefore pads the patch rows to a multiple
+# of VISION_PAD with dummy patches that are masked out as attention keys and dropped before the merger, so the real patches' outputs do
+# not change (max abs diff 0.00000 on the real encoder). Measured at 8 / 16 / 32 / 64: 3844 patches 12.0 / 9.5 / 6.95 / 6.86 s, 1444 patches
+# 2.48 / 2.05 / 1.63 / 1.63 s. 0 = no padding.
+VISION_PAD = ContextVar("VISION_PAD", 32)
 
 @dataclass(frozen=True)
 class VisionConfig:
@@ -54,12 +63,12 @@ class VisionBlock:  # Qwen3_5MoeVisionBlock
     self.ln1, self.ln2 = nn.LayerNorm(c.hidden, eps=c.eps), nn.LayerNorm(c.hidden, eps=c.eps)
     self.attn_qkv, self.attn_out = nn.Linear(c.hidden, 3 * c.hidden), nn.Linear(c.hidden, c.hidden)   # Qwen3_5MoeVisionAttention qkv/proj
     self.ffn_up, self.ffn_down = nn.Linear(c.hidden, c.mlp), nn.Linear(c.mlp, c.hidden)               # Qwen3_5MoeVisionMLP fc1/fc2
-  def __call__(self, x:Tensor, cos:Tensor, sin:Tensor) -> Tensor:
+  def __call__(self, x:Tensor, cos:Tensor, sin:Tensor, mask:Tensor|None=None) -> Tensor:
     n, hd = x.shape[0], self.c.head_dim
     qkv = self.attn_qkv(self.ln1(x)).reshape(n, 3, self.c.heads, hd).permute(1, 2, 0, 3)  # (3, H, n, hd); q/k/v stay 3-D (H, n, hd)
     q, k, v = qkv[0], qkv[1], qkv[2]
     q, k = q * cos + _rotate_half(q) * sin, k * cos + _rotate_half(k) * sin                # apply_rotary_pos_emb_vision
-    a = q.scaled_dot_product_attention(k, v).transpose(0, 1).reshape(n, self.c.hidden)      # full attention over the image
+    a = q.scaled_dot_product_attention(k, v, attn_mask=mask).transpose(0, 1).reshape(n, self.c.hidden)      # full attention over the image
     x = x + self.attn_out(a)
     return x + self.ffn_down(self.ffn_up(self.ln2(x)).gelu())                              # gelu_pytorch_tanh
 
@@ -143,6 +152,11 @@ class VisionEncoder:  # Qwen3_5MoeVisionModel (+ its Qwen3_5MoeVisionPatchMerger
     assert gh % self.c.merge == 0 and gw % self.c.merge == 0, f"grid {grid} not a multiple of merge {self.c.merge}"
     x = self.patch_embd(patches.to(self.device)) + self.pos_embed(grid)
     cos, sin = self.rope(grid)
-    for b in self.blk: x = b(x, cos, sin)
+    n, mask = t * gh * gw, None
+    if VISION_PAD.value and (pad := -n % VISION_PAD.value):   # see VISION_PAD: dummy patches, never attended to (an additive -inf per key column)
+      x, cos, sin = x.pad(((0, pad), (0, 0))), cos.pad(((0, 0), (0, pad), (0, 0))), sin.pad(((0, 0), (0, pad), (0, 0)))
+      mask = Tensor(np.where(np.arange(n + pad) < n, 0.0, -np.inf).astype(np.float32), device=self.device)
+    for b in self.blk: x = b(x, cos, sin, mask)
+    x = x[:n]
     x = self.post_ln(x).reshape(-1, self.c.hidden * self.c.merge * self.c.merge)   # the 4 patches of a window are consecutive
     return self.mm2(self.mm0(x).gelu(approximate="none"))                          # merger: nn.GELU() is the exact (erf) one

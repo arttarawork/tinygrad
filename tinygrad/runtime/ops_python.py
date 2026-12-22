@@ -45,6 +45,8 @@ class PythonProgram(Program['PythonDevice']):
   def __init__(self, dev:'PythonDevice', obj:TinyELF):
     self.uops: list[UOp] = pickle.loads(obj.lib)
     self.uop_to_index: dict[UOp, int] = {u:i for i,u in enumerate(self.uops)}
+    # upstream 48a2e83c7: the non-void sources of every uop, listed once and not once per executed uop
+    self.srcs: list[tuple[UOp, ...]] = [tuple(v for v in u.src if v.dtype is not dtypes.void) for u in self.uops]
     self.loop_ends: dict[UOp, int] = {u.src[1]:i for i, u in enumerate(self.uops) if u.op == Ops.END}
   def __call__(self, *bufs, global_size:tuple[int,int,int]=(1,1,1), local_size:tuple[int,int,int]=(1,1,1), vals:tuple[int, ...]=(), wait=False, **kw):
     st = time.perf_counter()
@@ -57,9 +59,9 @@ class PythonProgram(Program['PythonDevice']):
       exec_masks = [[True] * warp_size]
       i = 0
       while i < len(self.uops):
-        u = self.uops[i]
-        src_values = [values[v] for v in u.src if v.dtype is not dtypes.void]
-        src_dtypes = [v.dtype for v in u.src if v.dtype is not dtypes.void]
+        u, srcs = self.uops[i], self.srcs[i]
+        src_values = [values[v] for v in srcs]
+        src_dtypes = [v.dtype for v in srcs]
         if getenv("TRACE"): print(i, u.op, u.dtype, u.arg, src_values, src_dtypes)
         if u.op is Ops.END:
           if len(u.src) == 3:

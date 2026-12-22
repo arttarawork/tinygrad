@@ -6,7 +6,7 @@ and, when the nvrtc lane is reachable, rendered+compiled for sm_86 through a CUD
 Target spec (mirrors test_llm_nv_quant.py's pattern) -- never via an actual NV device. The dispatch gate (which
 needs a real NV device to open for real) is exercised by monkeypatching nv_quant.nv_quant_supported and
 nv_dense.nv_f16_gemv, exactly as test_llm_nv_quant.py's own docstring describes for that class of test."""
-import unittest
+import functools, re, sys, unittest
 from unittest import mock
 import numpy as np
 from tinygrad import Tensor, UOp, Context, dtypes, nn
@@ -39,11 +39,28 @@ def _numpy_gemv(w:np.ndarray, x:np.ndarray, in_features:int) -> np.ndarray:
 class TestLaneAccumulationMath(unittest.TestCase):
   def test_matches_reference_matmul(self):
     rng = np.random.default_rng(0)
-    for in_features, out_features, tokens in ((5120, 48, 1), (5120, 48, 4), (128, 8, 3), (256, 16, 1)):
+    # T4.122b: 7/31/32 are prefill-shaped (chunk width up to 32) -- the same kernel now covers them, not just decode's 1/4
+    for in_features, out_features, tokens in ((5120, 48, 1), (5120, 48, 4), (5120, 48, 7), (5120, 48, 31), (5120, 48, 32),
+                                               (128, 8, 3), (256, 16, 1)):
       with self.subTest(in_features=in_features, out_features=out_features, tokens=tokens):
         w = rng.standard_normal((out_features, in_features)).astype(np.float32)
         x = rng.standard_normal((tokens, in_features)).astype(np.float32)
         np.testing.assert_allclose(_numpy_gemv(w, x, in_features), x @ w.T, rtol=1e-3, atol=1e-3)
+
+  def test_padding_rows_does_not_perturb_real_rows(self):
+    """nv_f16_gemv's symbolic-token path (T4.122b) pads the activation with zero rows up to the chunk bound and
+    shrinks the OUTPUT back down afterward, mirroring nv_gemm.py's nv_wmma_linear. That's only safe because this
+    kernel's (token, output row) pairs are independent -- a zero-padded token row's warp never feeds another
+    token's reduction (unlike e.g. the fused recurrent scan kernels, where a padded step's state must be a no-op
+    by construction). Verify the padded rows the kernel never meant to produce don't change the real ones."""
+    rng = np.random.default_rng(1)
+    in_features, out_features, real_tokens, chunk = 5120, 48, 7, 32
+    w = rng.standard_normal((out_features, in_features)).astype(np.float32)
+    x = rng.standard_normal((real_tokens, in_features)).astype(np.float32)
+    x_padded = np.zeros((chunk, in_features), dtype=np.float32)
+    x_padded[:real_tokens] = x
+    np.testing.assert_allclose(_numpy_gemv(w, x_padded, in_features)[:real_tokens], _numpy_gemv(w, x, in_features),
+                                rtol=1e-3, atol=1e-3)
 
 # ******** kernel graph construction + sm_86 render/compile ********
 
@@ -60,8 +77,9 @@ class TestKernelGraphAndRender(unittest.TestCase):
     return _nv_f16_gemv_kernel(out, w, x, in_features=in_features, out_features=out_features, tokens=tokens)
 
   def test_graph_builds_for_qwen_shape_and_others(self):
+    # 1/4 = decode; 7/31/32 = prefill-shaped (up to the 32-token chunk width), T4.122b
     for in_features, out_features in self.SHAPES:
-      for tokens in (1, 4):
+      for tokens in (1, 4, 7, 31, 32):
         with self.subTest(in_features=in_features, out_features=out_features, tokens=tokens):
           sink = self._build(in_features, out_features, tokens)
           self.assertEqual(sink.op, Ops.SINK)
@@ -87,6 +105,74 @@ class TestKernelGraphAndRender(unittest.TestCase):
         src = next(u.arg for u in prg.src if u.op is Ops.SOURCE)
         self.assertIn("__shfl_xor_sync(0xffffffff", src)
         self.assertNotIn("amdgcn", src)
+
+  def test_launch_config_decode_unchanged_prefill_launches_enough_blocks(self):
+    """T4.122b done-when #4: decode (tokens<=4) must render with the exact launch config it always had -- one
+    32-thread warp per (token, output row), nothing about the kernel itself changed, only nv_f16_gemv's dispatch
+    around it. Also pins done-when #1 (>=48 blocks) for the real Qwen shape at every token count up to the
+    32-wide chunk: blocks = tokens*out_features, so even tokens=1 alone already clears 48."""
+    from tinygrad.codegen import to_program
+    from tinygrad.renderer.cstyle import CUDARenderer
+    from tinygrad.helpers import DEV
+    try: renderer = CUDARenderer(DEV.target("NV", arch="sm_86"))
+    except Exception as e: self.skipTest(f"nvrtc lane unavailable: {e!r}")
+    in_features, out_features = 5120, 48
+    for tokens in (1, 4, 7, 31, 32):
+      with self.subTest(tokens=tokens):
+        sink = self._build(in_features, out_features, tokens)
+        prg = to_program(sink, renderer)
+        self.assertEqual(prg.arg.global_size, (out_features, tokens, 1))
+        self.assertEqual(prg.arg.local_size, (WARP_SIZE, 1, 1))  # one warp per block, unchanged since T4.98h
+        blocks = prg.arg.global_size[0] * prg.arg.global_size[1] * prg.arg.global_size[2]
+        self.assertGreaterEqual(blocks, 48)
+
+# ******** T4.138 (step 4): the register-tiled prefill gemv ********
+
+class TestTiledPrefillGemv(unittest.TestCase):
+  """tokens > 4: one warp per (NV_F16_GEMV_TOKENS tokens x NV_F16_GEMV_ROWS rows) tile; each (token, row)'s lane sum is the 1 x 1
+  kernel's FMA sequence, so the outputs are bit-identical to it; decode keeps its kernel byte for byte."""
+  def test_decode_render_unchanged_and_tile_selection(self):
+    import hashlib
+    from test.unit.test_llm_nv_scan import _render_cuda
+    # Q4.24 #2: tokens=1 is untouched; tokens 2..4 default to token-tiled (NV_F16_GEMV_VERIFY_TILE=1), and =0 restores the exact 1x1 render
+    self.assertEqual(nv_dense._gemv_tile(1, 48), {})
+    self.assertEqual(hashlib.md5(_render_cuda(TestKernelGraphAndRender._build(5120, 48, 1)).encode()).hexdigest(),
+                     "c54f88f5be5d2faebb0db55f9960fec0")
+    for tokens in (2, 3, 4):
+      self.assertEqual(nv_dense._gemv_tile(tokens, 48), {"tile_tokens": tokens, "tile_rows": 1})
+    with Context(NV_F16_GEMV_VERIFY_TILE=0):
+      self.assertEqual(nv_dense._gemv_tile(4, 48), {})
+      self.assertEqual(hashlib.md5(_render_cuda(TestKernelGraphAndRender._build(5120, 48, 4)).encode()).hexdigest(),
+                       "8b2e12c90f2d6a4ec751aaf5ed4f1811")
+    self.assertEqual(nv_dense._gemv_tile(128, 96), {"tile_tokens": 8, "tile_rows": 8})
+    self.assertEqual(nv_dense._gemv_tile(12, 48), {"tile_tokens": 1, "tile_rows": 8})  # 8 doesn't divide 12 tokens
+    with Context(NV_F16_GEMV_TOKENS=1, NV_F16_GEMV_ROWS=1): self.assertEqual(nv_dense._gemv_tile(128, 96), {"tile_tokens": 1, "tile_rows": 1})
+
+  def test_tiled_render(self):
+    from test.unit.test_llm_nv_scan import _render_cuda
+    out = UOp.placeholder((128, 96), dtypes.float16, slot=0)
+    w, x = UOp.placeholder((96*5120,), dtypes.float16, slot=1), UOp.placeholder((128, 5120), dtypes.float16, slot=2)
+    src = _render_cuda(_nv_f16_gemv_kernel(out, w, x, in_features=5120, out_features=96, tokens=128, tile_tokens=8, tile_rows=8))
+    self.assertEqual(re.findall(r"blockIdx\.[xyz]; /\* (\d+) \*/", src), ["12", "16"])  # (row tile, token tile) blocks of one warp
+    self.assertEqual(re.findall(r"threadIdx\.[xyz]; /\* (\d+) \*/", src), ["32"])
+    self.assertEqual(src.count("__shfl_xor_sync(0xffffffff"), 5 * 64)  # one warp reduction per (token, row) of the 8 x 8 tile
+
+  @unittest.skipIf(sys.version_info < (3, 12), "the PYTHON emulator has no float16 before 3.12")
+  def test_tiled_matches_one_by_one_bit_for_bit(self):
+    from test.unit.test_llm_nv_gdn_prep import _emulated_warp_reduce
+    rng = np.random.default_rng(4)
+    tokens, in_features, out_features = 16, 256, 24
+    w = rng.standard_normal((out_features, in_features)).astype(np.float16)
+    x = rng.standard_normal((tokens, in_features)).astype(np.float16)
+    got = {}
+    for tile in ((1, 1), (8, 8), (4, 2), (16, 3)):
+      fxn = functools.partial(_nv_f16_gemv_kernel.__wrapped__, in_features=in_features, out_features=out_features, tokens=tokens,
+                              tile_tokens=tile[0], tile_rows=tile[1])
+      with mock.patch.object(nv_dense, "warp_reduce", _emulated_warp_reduce):
+        got[tile] = Tensor.custom_kernel(Tensor.empty(tokens, out_features, dtype=dtypes.float16, device="PYTHON"),
+                                         Tensor(w.reshape(-1), device="PYTHON"), Tensor(x, device="PYTHON"), fxn=fxn)[0].numpy()
+    np.testing.assert_allclose(got[(1, 1)].astype(np.float32), _numpy_gemv(w, x, in_features), rtol=2e-3, atol=2e-2)
+    for tile in ((8, 8), (4, 2), (16, 3)): np.testing.assert_array_equal(got[tile], got[(1, 1)], err_msg=str(tile))
 
 # ******** nv_dense_eligible: the shape/dtype gate ********
 
@@ -154,15 +240,28 @@ class TestNvF16Gemv(unittest.TestCase):
                               verbose=False, realize=False)
     return linear
 
-  def test_returns_none_for_more_than_4_tokens(self):
+  def test_covers_prefill_token_counts(self):
+    # T4.122b: tokens>4 (concrete, prefill-shaped) is no longer a bail-out -- the same kernel just launches
+    # tokens*OUT_FEATURES blocks instead of returning None for the generic matmul to handle
     linear = self._linear()
-    self.assertIsNone(nv_f16_gemv(linear, Tensor.randn(5, self.IN_FEATURES, dtype=dtypes.float16)))
+    for tokens in (5, 7, 31, 32):
+      with self.subTest(tokens=tokens):
+        out = nv_f16_gemv(linear, Tensor.randn(tokens, self.IN_FEATURES, dtype=dtypes.float16))
+        self.assertIsNotNone(out)
+        self.assertEqual(out.shape, (tokens, self.OUT_FEATURES))
 
-  def test_returns_none_for_symbolic_token_count(self):
+  def test_covers_symbolic_token_count(self):
+    # T4.122b: a symbolic chunk-width token count (prefill's bound `toks` Variable) is padded to the bound
+    # internally (x.max_shape) and the output shrunk back to x's own (still-symbolic) token dim -- also not a
+    # bail-out. Checked at the bound itself (32) and below it, mirroring the real 1..32-token chunk Variable.
     linear = self._linear()
-    data = np.random.default_rng(0).standard_normal((4, self.IN_FEATURES)).astype(np.float16)
-    sym = Tensor(data).contiguous()[:UOp.variable("tokens", 1, 4).bind(2)]
-    self.assertIsNone(nv_f16_gemv(linear, sym))
+    for bound, tokens in ((4, 2), (32, 1), (32, 7), (32, 31), (32, 32)):
+      with self.subTest(bound=bound, tokens=tokens):
+        data = np.random.default_rng(0).standard_normal((bound, self.IN_FEATURES)).astype(np.float16)
+        sym = Tensor(data).contiguous()[:UOp.variable("toks", 1, bound).bind(tokens)]
+        out = nv_f16_gemv(linear, sym)
+        self.assertIsNotNone(out)
+        self.assertEqual(out.shape, (sym.shape[0], self.OUT_FEATURES))  # same symbolic token dim x came in with
 
   def test_returns_none_when_not_shape_eligible(self):
     linear = Linear(5121, 8, bias=False)  # in_features not a multiple of 128
@@ -222,11 +321,17 @@ class TestDispatch(unittest.TestCase):
   def test_use_custom_quant_survives_a_bigger_than_decode_call(self):
     # a >4-token prefill-shaped call for a gemv-eligible dense layer must NOT permanently disable
     # use_custom_quant -- otherwise every later 1-token decode call for the same layer instance would
-    # silently fall back to the generic matmul for the rest of the process's life (T4.98h)
+    # silently fall back to the generic matmul for the rest of the process's life (T4.98h). T4.122b: nv_f16_gemv
+    # no longer returns None for tokens=8 (it's dispatch-eligible now), so it's mocked here too -- real NV
+    # kernels (warp_reduce's __shfl_xor_sync) can't actually execute through the CPU device these tests run on;
+    # nv_quant_supported is mocked to True purely to exercise the amd.py dispatch gate without a real NV device.
     linear = self._dense_linear()
     with Context(NV_CUSTOM_QUANT=1), mock.patch.object(nv_quant, "nv_quant_supported", return_value=True):
-      big = linear(Tensor.randn(8, self.IN_FEATURES, dtype=dtypes.float16))  # tokens=8>4: nv_f16_gemv returns None internally
-      self.assertTrue(np.isfinite(big.numpy()).all())
+      sentinel_big = Tensor.zeros(8, self.OUT_FEATURES)
+      with mock.patch.object(nv_dense, "nv_f16_gemv", return_value=sentinel_big) as mock_gemv:
+        big = linear(Tensor.randn(8, self.IN_FEATURES, dtype=dtypes.float16))  # tokens=8>4: now dispatch-covered, not a bail-out
+      mock_gemv.assert_called_once()
+      self.assertIs(big, sentinel_big)
       self.assertTrue(linear.use_custom_quant)  # must not have been permanently disabled by the big call
       sentinel = Tensor.zeros(1, self.OUT_FEATURES)
       with mock.patch.object(nv_dense, "nv_f16_gemv", return_value=sentinel) as mock_gemv:

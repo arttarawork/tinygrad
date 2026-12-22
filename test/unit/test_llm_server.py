@@ -7,7 +7,7 @@ from tinygrad.schedule import schedule_cache
 from tinygrad.helpers import Context
 from tinygrad.llm.model import Transformer, TransformerConfig, SSMConfig
 from tinygrad.llm.serve import StreamRouter, splice_ids, lmstudio_models_payload, template_kwargs, LLMServer
-from tinygrad.llm.cli import SimpleTokenizer, FallbackTemplate
+from tinygrad.llm.cli import SimpleTokenizer, FallbackTemplate, startup_stacks
 
 TEST_CONFIG = TransformerConfig(num_blocks=1, dim=64, hidden_dim=128, n_heads=2, n_kv_heads=2,
                            norm_eps=1e-5, vocab_size=100, head_dim=32, rope_theta=10000.0, rope_dim=32, v_head_dim=32, max_context=32)
@@ -360,11 +360,31 @@ class TestRecurrentChunkedPrefill(unittest.TestCase):
     for a, b in zip(s1, s4): np.testing.assert_allclose(a, b, rtol=1e-4, atol=1e-5)
     self.assertIn((True, False, 4, False), m4.jit)  # the prefill jit really was captured at the chunk width
 
+  def test_jitted_chunks_match_eager_chunks(self):
+    # T4.132: the prefill family is captured on its first call and pruned (T4.128). The upstream prune dropped the kernel that reads
+    # the GDN conv_state into a chunk's conv window (it touches no input; the conv_state write comes later in the same chunk), so every
+    # replayed chunk convolved arena garbage -- a different first token and state from the eager run of the same chunks. On this
+    # model those two kernels don't fuse (SSM_CFG's do, which is why the test above never saw it).
+    from test.unit.test_spec_decode import _load_gdn_varied, VARIED_PROMPT
+    from tinygrad.llm.model import GatedDeltaNetBlock
+    got = {}
+    for jit in (0, 1):
+      with Context(GDN_CHUNK=2, JIT=jit):
+        m = _load_gdn_varied()
+        m.mtp_head = None
+        out = [t for _, t in zip(range(3), m.generate(list(VARIED_PROMPT), chunk_size=2, temperature=0.0))]
+        got[jit] = (out, [b.recurrent_state.numpy() for b in m.blk if isinstance(b, GatedDeltaNetBlock)])
+    self.assertEqual(got[1][0], got[0][0])
+    for a, b in zip(got[0][1], got[1][1]): np.testing.assert_allclose(a, b, rtol=1e-5, atol=1e-5)
+
   def test_auto_chunk_is_device_aware(self):
     # auto (GDN_CHUNK=0): 32 only on the GPU backends it was measured on; CPU keeps the one-token-per-step prefill (x86 clang 18
-    # crashes on the unrolled 32-step scan kernel -- CI's Test LLM job); an explicit GDN_CHUNK wins everywhere
+    # crashes on the unrolled 32-step scan kernel -- CI's Test LLM job); an explicit GDN_CHUNK wins everywhere. T4.124a:
+    # gdn_chunk_for("NV"*) now also consults nv_custom_kernels_supported (real hardware detection in production) -- mocked
+    # False here, same convention as test_llm_nv_scan.py's decode_gate(), so this device-string-parsing test opens no device
+    # and keeps exercising the pre-T4.124a fallback this comment describes.
     from tinygrad.llm.model import gdn_chunk_for
-    with Context(GDN_CHUNK=0):
+    with patch("tinygrad.llm.model.nv_custom_kernels_supported", return_value=False), Context(GDN_CHUNK=0):
       self.assertEqual([gdn_chunk_for(d) for d in ("METAL", "NV", "NV:1", "CUDA", ("METAL", "NV"))], [32, 32, 32, 32, 32])
       self.assertEqual([gdn_chunk_for(d) for d in ("CPU", "CPU:1", "NULL", "AMD", ("CPU", "METAL"))], [1, 1, 1, 1, 1])
     with Context(GDN_CHUNK=16): self.assertEqual([gdn_chunk_for(d) for d in ("CPU", "METAL")], [16, 16])
@@ -426,6 +446,16 @@ class TestSpliceIds(unittest.TestCase):
 
   def test_no_assistant_turn_falls_back(self):
     self.assertIsNone(self._splice(self.hist + [{"role":"user","content":"more"}]))
+
+  def test_splice_finds_this_conversations_turn_after_another_agent_ran(self):
+    # T4.118: agent A's turn, then agent B's (now the most recent record) -- A's follow-up must still splice against A's record.
+    from tinygrad.llm.serve import splice_from_turns
+    other_hist = [{"role":"system","content":"be brief"}, {"role":"user","content":"a different task"}]
+    other = (self.render(other_hist, True), self.tok.encode(self.render(other_hist, True)), len(other_hist), self.tok.encode("done"))
+    msgs = self.hist + [{"role":"assistant","content":"ok   then"}, {"role":"user","content":"more"}]
+    ids = splice_from_turns([self.last, other], self.render(msgs, True), msgs, self.render, self.tok)
+    self.assertEqual(ids[:len(self.prev_ids)+len(self.gen)], self.prev_ids + self.gen)
+    self.assertIsNone(splice_from_turns([other], self.render(msgs, True), msgs, self.render, self.tok))  # only B's record: plain encode
 
 class TestLMStudioShim(unittest.TestCase):
   # T4.80: LM Studio's native probe endpoints (Hermes's /reasoning command) + reasoning_effort -> enable_thinking
@@ -986,6 +1016,223 @@ class TestSpliceCacheCopy(unittest.TestCase):
     self.assertEqual(len(calls), 2)
     # the resumed prompt is prompt + (everything generated before the budget hit) + THINK_CLOSE, each token once
     self.assertEqual(calls[1], [ord("q")] + [ord(c) for c in "think think "] + [ord(c) for c in srv.THINK_CLOSE])
+class TestSpecInjection(unittest.TestCase):
+  """T4.132: under --mtp the reasoning-loop breaker and the think budget work too, and presence_penalty routes to plain generate().
+  speculative_generate commits a whole accepted batch before yielding it (model._cached_tokens = everything but the batch's LAST
+  token), so a trigger inside a batch waits for the batch's last token -- the first point where the state is exactly ids+out minus
+  the last token -- and the restart (speculative_generate again) resumes from the live cache. The fake below keeps exactly that
+  bookkeeping: the anchor alone, then batches of k+1 (full accepts)."""
+  K = 3
+  def _tok(self):
+    class Tok:
+      def encode(self, s): return [ord(c) for c in s]
+      def is_end(self, i): return i == 0
+      def stream_decoder(self): return lambda i=None: "" if i is None else chr(i)
+    return Tok()
+
+  def _model(self, stream_for):
+    """a --mtp model whose speculative_generate yields stream_for(ids) with speculative_generate's own _cached_tokens bookkeeping;
+    get_start_pos is the real recurrent rule (extend the live cache exactly, else 0); plain generate() must not be called"""
+    from types import SimpleNamespace
+    calls: list[tuple[list[int], int]] = []
+    def get_start_pos(tokens):
+      c = model._cached_tokens
+      return len(c) if c and len(c) < len(tokens) and tokens[:len(c)] == c else 0
+    def speculative_generate(ids, k=3, temperature=0.0):
+      calls.append((list(ids), get_start_pos(ids)))
+      stream = iter(stream_for(ids))
+      v = next(stream)
+      ids.append(v)
+      model._cached_tokens = ids[:-1]  # the anchor: the state is the prompt
+      yield v
+      while True:
+        batch = [next(stream) for _ in range(k + 1)]
+        committed = ids + batch[:-1]   # VERIFY fed the anchor + the k drafts; the batch's last token is not fed yet
+        for v in batch:
+          ids.append(v)
+          model._cached_tokens = committed
+          yield v
+    def generate(*a, **kw): raise AssertionError("a --mtp request without a presence penalty must stay speculative")
+    model = SimpleNamespace(get_start_pos=get_start_pos, speculative_generate=speculative_generate, generate=generate,
+                            mtp_head=object(), max_context=4096, _cached_tokens=[])
+    return model, calls
+
+  def _handler(self, model):
+    from types import SimpleNamespace
+    from tinygrad.llm.serve import Handler
+    h = Handler.__new__(Handler)
+    h.server = SimpleNamespace(model=model, tok=self._tok(), mtp=True, spec_k=self.K, state_cache_mb=0, vision=None, last=None)
+    return h
+
+  def test_think_budget_fires_at_the_batch_boundary_and_resumes_the_cache(self):
+    import tinygrad.llm.serve as srv
+    close = [ord(c) for c in srv.THINK_CLOSE]
+    def stream_for(ids):
+      if ids[-len(close):] == close: return [ord(c) for c in "42"] + [0] * 8
+      return [ord(c) for c in "think " * 100]
+    model, calls = self._model(stream_for)
+    prompt = [ord("q")]
+    out = list(self._handler(model).run_model(prompt, "m", reasoning=True, think_budget=12))
+    content = "".join(c["choices"][0]["delta"].get("content", "") for c in out if c["choices"])
+    self.assertEqual(len(calls), 2)
+    # the budget is reached at the 12th token, inside the batch of tokens 10..13 (anchor + batches of 4): injected after token 13
+    before = 1 + -(-(12 - 1) // (self.K + 1)) * (self.K + 1)
+    self.assertEqual(before, 13)
+    self.assertEqual(calls[1][0], prompt + [ord(c) for c in ("think " * 3)[:before]] + close)
+    self.assertEqual(calls[1][1], len(prompt) + before - 1, "the restart resumes from the live cache (only the last token + the close)")
+    self.assertLessEqual(before - 12, self.K)
+    self.assertEqual(content.strip(), "42")
+
+  def test_loop_hit_inside_a_batch_is_injected_at_the_batch_boundary(self):
+    import tinygrad.llm.serve as srv
+    cycle = "Actually, the simplest is: keep two files, zip them. A single self-contained file is more portable. "
+    close, nudge = [ord(c) for c in srv.THINK_CLOSE], [ord(c) for c in srv.LOOP_NUDGE]
+    def stream_for(ids):
+      if ids[-len(close):] == close: return [ord(c) for c in "42"] + [0] * 8
+      return [ord(c) for c in "\n" + cycle * 20]
+    # where the detector fires in a fresh cycle stream (feeding chars as the router does: reasoning text only); the leading
+    # newline (an empty sentence) shifts the hit off a batch boundary
+    d = srv.LoopDetector(3)
+    trigger = next(i for i, c in enumerate("\n" + cycle * 20) if d.feed(c) is not None) + 1  # tokens out when it fires
+    boundary = 1 + -(-(trigger - 1) // (self.K + 1)) * (self.K + 1)
+    self.assertGreater(boundary, trigger, "the hit must land inside a batch for this test to mean anything")
+    model, calls = self._model(stream_for)
+    prompt = [ord("q")]
+    with patch.object(srv, "LOOP_REPEATS", 3), patch.object(srv, "LOOP_NUDGES", 2):
+      out = list(self._handler(model).run_model(prompt, "m", reasoning=True))
+    reasoning = "".join(c["choices"][0]["delta"].get("reasoning_content", "") for c in out if c["choices"])
+    content = "".join(c["choices"][0]["delta"].get("content", "") for c in out if c["choices"])
+    self.assertEqual(len(calls), 4)                                       # initial + 2 nudges + the close, all speculative
+    self.assertEqual(calls[1][0], prompt + [ord(c) for c in ("\n" + cycle * 20)[:boundary]] + nudge)
+    self.assertLessEqual(boundary - trigger, self.K, "at most k real tokens between the hit and its injection")
+    for ids_, start_pos in calls[1:]:
+      inj = len(close) if ids_[-len(close):] == close else len(nudge)
+      self.assertGreater(start_pos, 0)
+      self.assertEqual(start_pos, len(ids_) - inj - 1, "every restart resumes from the live cache")
+    self.assertEqual(reasoning.count(srv.LOOP_NUDGE.strip()), 2)
+    self.assertIn("Considering the limited time", reasoning)
+    self.assertEqual(content.strip(), "42")
+
+  def test_think_block_closing_before_the_boundary_drops_the_injection(self):
+    # the budget fires at token 10 (inside the batch 10..13); the model closes its think block itself at token 11: no injection
+    stream = [ord(c) for c in "abc</think>"] + [ord(c) for c in "answer"] + [0] * 8
+    def stream_for(ids): return stream
+    model, calls = self._model(stream_for)
+    out = list(self._handler(model).run_model([ord("q")], "m", reasoning=True, think_budget=10))
+    content = "".join(c["choices"][0]["delta"].get("content", "") for c in out if c["choices"])
+    self.assertEqual(len(calls), 1)
+    self.assertEqual(content.strip(), "answer")
+
+  def test_presence_penalty_routes_to_plain_generate(self):
+    from types import SimpleNamespace
+    from tinygrad.llm.serve import Handler
+    seen = []
+    def generate(ids, temperature=0.0, vision=None, presence_penalty=0.0):
+      seen.append(("plain", presence_penalty))
+      yield 0
+    def speculative_generate(ids, k=3, temperature=0.0):
+      seen.append(("spec", None))
+      yield 0
+    model = SimpleNamespace(get_start_pos=lambda ids: 0, generate=generate, speculative_generate=speculative_generate, mtp_head=object(),
+                            max_context=4096)
+    h = Handler.__new__(Handler)
+    h.server = SimpleNamespace(model=model, tok=self._tok(), mtp=True, spec_k=3, state_cache_mb=0, vision=None, last=None)
+    list(h.run_model([1], "m", presence_penalty=1.5))
+    list(h.run_model([1], "m", presence_penalty=0.0))
+    h.server.mtp = False
+    list(h.run_model([1], "m", presence_penalty=0.0))
+    self.assertEqual(seen, [("plain", 1.5), ("spec", None), ("plain", 0.0)])
+
+  def test_long_prompt_routes_to_plain_generate(self):
+    # T4.132: SPEC_MAX_CONTEXT -- a prompt at or past it decodes plainly on a --mtp server; 0 speculates at any length
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    import tinygrad.llm.serve as srv
+    seen = []
+    def generate(ids, temperature=0.0, vision=None, presence_penalty=0.0):
+      seen.append("plain")
+      yield 0
+    def speculative_generate(ids, k=3, temperature=0.0):
+      seen.append("spec")
+      yield 0
+    model = SimpleNamespace(get_start_pos=lambda ids: 0, generate=generate, speculative_generate=speculative_generate, mtp_head=object(),
+                            max_context=4096)
+    h = srv.Handler.__new__(srv.Handler)
+    h.server = SimpleNamespace(model=model, tok=self._tok(), mtp=True, spec_k=3, state_cache_mb=0, vision=None, last=None)
+    with patch.object(srv, "SPEC_MAX_CONTEXT", 4):
+      list(h.run_model([1, 2, 3], "m"))
+      list(h.run_model([1, 2, 3, 4], "m"))
+    with patch.object(srv, "SPEC_MAX_CONTEXT", 0):
+      list(h.run_model([1, 2, 3, 4], "m"))
+    self.assertEqual(seen, ["spec", "plain", "spec"])
+
+  def test_short_prompt_takes_the_short_k(self):
+    # T4.143: SPEC_TOKENS_SHORT drafts for prompts shorter than SPEC_SHORT_CONTEXT, the server's spec_k otherwise; 0 = spec_k everywhere
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    import tinygrad.llm.serve as srv
+    ks = []
+    def speculative_generate(ids, k=3, temperature=0.0):
+      ks.append(k)
+      yield 0
+    model = SimpleNamespace(get_start_pos=lambda ids: 0, generate=None, speculative_generate=speculative_generate, mtp_head=object(),
+                            max_context=4096)
+    h = srv.Handler.__new__(srv.Handler)
+    h.server = SimpleNamespace(model=model, tok=self._tok(), mtp=True, spec_k=2, state_cache_mb=0, vision=None, last=None)
+    with patch.object(srv, "SPEC_TOKENS_SHORT", 3), patch.object(srv, "SPEC_SHORT_CONTEXT", 4):
+      list(h.run_model([1, 2, 3], "m"))
+      list(h.run_model([1, 2, 3, 4], "m"))
+    with patch.object(srv, "SPEC_TOKENS_SHORT", 0):
+      list(h.run_model([1, 2, 3], "m"))
+    self.assertEqual(ks, [3, 2, 2])
+
+  def test_real_model_budget_restart_resumes_and_matches_plain(self):
+    # a tiny GDN+attention model with an MTP head (test_spec_decode's varied one): the think budget lands somewhere in a batch, the
+    # speculative restart resumes at the live cache (start_pos = everything before the last emitted token), and its continuation is
+    # what plain greedy generate() resumed from the same live state produces (a fresh prefill from 0 is a different float path, and
+    # this random-weight model is chaotic enough to flip an argmax on it). The MTP draft is an oracle peeking at plain greedy's own
+    # continuation (test_spec_decode's TestPerfectDraftFullAcceptance trick), so the first batches are full accepts of k+1 tokens and the
+    # budget lands inside one.
+    import tinygrad.llm.serve as srv
+    from tinygrad.llm.model import Transformer
+    from test.unit.test_spec_decode import _load_gdn_varied
+    class Tok:
+      def encode(self, s): return [ord(c) for c in s]
+      def is_end(self, i): return False
+      def stream_decoder(self): return lambda i=None: "" if i is None else chr(i)
+    from test.unit.test_spec_decode import _wrong_logits_v
+    model = _load_gdn_varied()
+    prompt, budget = [5, 2, 3, 4, 1, 7, 3, 9], 6
+    ref = list(prompt) + [v for _, v in zip(range(16), _load_gdn_varied().generate(list(prompt), temperature=0.0))]
+    def oracle(owner, h, tok_ids, start_pos):
+      pos = start_pos if isinstance(start_pos, int) else start_pos.unbind()[1]
+      return _wrong_logits_v(ref[pos + 1] if pos + 1 < len(ref) else 0, 512)
+    model.mtp_head.draft = oracle
+    restarts = []
+    orig = Transformer.speculative_generate
+    def spy(self, tokens, *a, **kw):
+      restarts.append((list(tokens), self.get_start_pos(tokens), self.snapshot_state() if restarts else None))
+      return orig(self, tokens, *a, **kw)
+    h = self._handler(model)
+    h.server.tok = Tok()
+    # a short close sentence: this random-weight model's logits overflow to NaN past ~100 tokens (plain generate() too)
+    with patch.object(Transformer, "speculative_generate", spy), patch.object(srv, "LOOP_REPEATS", 0), patch.object(srv, "THINK_CLOSE", "!</think>"):
+      list(h.run_model(list(prompt), "m", reasoning=True, think_budget=budget, max_tokens=budget + 9 + 10, record=("r", list(prompt), 1)))
+    ids = h.server.last[3]  # every id run_model emitted, the injected close included
+    self.assertEqual(len(restarts), 2)
+    resumed, start_pos, snap = restarts[1]
+    close = [ord(c) for c in "!</think>"]
+    before = len(resumed) - len(prompt) - len(close)
+    self.assertEqual(resumed[-len(close):], close)
+    self.assertTrue(budget < before <= budget + self.K, f"{before=}: the budget must land inside a full-accept batch")
+    self.assertEqual(start_pos, len(prompt) + before - 1, "resumed from the live cache, not re-prefilled from 0")
+    after = ids[before + len(close):]
+    self.assertGreater(len(after), 3)
+    model.restore_state(snap)
+    self.assertEqual(model.get_start_pos(resumed), start_pos)
+    ref = [v for _, v in zip(range(len(after)), model.generate(list(resumed), temperature=0.0))]
+    self.assertEqual(after, ref)
+
 class TestBoundarySnapshot(unittest.TestCase):
   """T4.96: only a request that did NOT extend the live cache (cold, or resumed from a snapshot) stores one --
   a tool-loop step that merely extended it must not evict the snapshot that bridges the next real boundary."""
@@ -1029,6 +1276,30 @@ class TestBoundarySnapshot(unittest.TestCase):
     self.assertIn((1, 2), srv.snapshots)
     srv.store_snapshot([7, 8], boundary=True)            # E: a new boundary evicts anything older, including A
     self.assertEqual(list(srv.snapshots), [(7, 8)])
+
+  def test_supersede_keeps_one_snapshot_per_conversation(self):
+    # T4.117: two coworkers alternating on one server -- each conversation's newer snapshot replaces its older ones (and
+    # inherits their pin), the shared T4.111 prefix snapshot survives, and the other conversation is untouched.
+    import collections
+    from types import SimpleNamespace
+    import tinygrad.llm.serve as srv_mod
+    from tinygrad.llm.serve import LLMServer
+    srv = LLMServer.__new__(LLMServer)
+    srv.snapshots, srv.state_cache_mb = collections.OrderedDict(), 64
+    class Snap(dict): pass
+    srv.model = SimpleNamespace(snapshot_state=lambda: Snap(blocks=[{"recurrent_state": Tensor.zeros(1024)}]))
+    with patch.object(srv_mod, "STATE_CACHE_SUPERSEDE", 1):
+      srv.store_snapshot([1, 2], boundary=True, prefix=True)       # P: the shared system prompt
+      srv.store_snapshot([1, 2, 3, 4], boundary=True)              # A: coworker A's user turn (pinned)
+      srv.store_snapshot([1, 2, 7, 8], boundary=True)              # B: coworker B's user turn
+      srv.store_snapshot([1, 2, 3, 4, 5, 6], boundary=False)       # A's tool step: replaces A, inherits its pin
+      self.assertEqual(list(srv.snapshots), [(1, 2), (1, 2, 7, 8), (1, 2, 3, 4, 5, 6)])
+      self.assertTrue(srv.snapshots[(1, 2, 3, 4, 5, 6)]["boundary"])
+      self.assertTrue(srv.snapshots[(1, 2)]["prefix"])
+      srv.store_snapshot([1, 2, 7, 8, 9], boundary=False)          # B's tool step: replaces only B
+      self.assertEqual(list(srv.snapshots), [(1, 2), (1, 2, 3, 4, 5, 6), (1, 2, 7, 8, 9)])
+    srv.store_snapshot([1, 2, 7, 8, 9, 10], boundary=False)        # knob off: the T4.96 rule, nothing superseded
+    self.assertIn((1, 2, 7, 8, 9), srv.snapshots)
 
   def test_reference_to_restored_snapshot_is_released_before_next_store(self):
     # T4.96: run_model's own `snap := find_snapshot(ids)` walrus is a generator-frame local -- generator frames
@@ -1171,6 +1442,33 @@ class TestPrefixSnapshot(unittest.TestCase):
     cold_out2 = list(cold_h.run_model(ids2, "m", messages=msgs2, render=self._render))
     self.assertEqual(self._content(out2), self._content(cold_out2))     # same output as a genuinely cold run
 
+  def test_mtp_server_pins_the_prefix_too(self):
+    # T4.132: a --mtp server used to skip the prefix snapshot (prefill_only ran generate()'s loop, which leaves the MTP draft
+    # cache empty); prefill_only now runs the speculative prefill when an MTP head is loaded, so the same block applies
+    import tinygrad.llm.serve as srv_mod
+    from tinygrad.llm.serve import Handler, LLMServer
+    class MTPModel(self.FakeModel):
+      mtp_head = object()
+      def speculative_generate(self, ids, k=3, temperature=0.0, chunk_size=None): yield from self.generate(ids)
+    sys_msg = {"role": "system", "content": "you are a helpful assistant with a long fixed system prompt"}
+    msgs1 = [sys_msg, {"role": "user", "content": "hello there"}]
+    msgs2 = [sys_msg, {"role": "user", "content": "totally different question"}]
+    prefix_ids = [ord(c) for c in self._render([sys_msg], False)]
+    ids1, ids2 = ([ord(c) for c in self._render(m, True)] for m in (msgs1, msgs2))
+    srv = LLMServer(("127.0.0.1", 0), model=MTPModel(), model_name="tiny", tok=self._tok(), template=None, state_cache_mb=1, mtp=True)
+    self.addCleanup(srv.server_close)
+    h = Handler.__new__(Handler)
+    h.server = srv
+    log: list[str] = []
+    with patch.object(srv_mod, "PREFIX_SNAPSHOT_MIN", 1), patch.object(srv_mod, "stderr_log", log.append):
+      list(h.run_model(ids1, "m", messages=msgs1, render=self._render))
+      self.assertEqual(srv.model.prefill_calls, [prefix_ids])
+      self.assertIn(tuple(prefix_ids), srv.snapshots)
+      log.clear()
+      list(h.run_model(ids2, "m", messages=msgs2, render=self._render))
+      from tinygrad.helpers import ansistrip
+      self.assertIn(f"in:{len(prefix_ids):5d}", ansistrip("".join(log)))   # the second session resumed at the prefix
+
   def test_no_user_message_is_a_no_op(self):
     from tinygrad.llm.serve import Handler
     import tinygrad.llm.serve as srv_mod
@@ -1196,3 +1494,12 @@ class TestPrefixSnapshot(unittest.TestCase):
     self.assertEqual(srv.model.prefill_calls, [])
     prefix_ids = [ord(c) for c in self._render([sys_msg], False)]
     self.assertNotIn(tuple(prefix_ids), srv.snapshots)
+
+class TestStartupStacks(unittest.TestCase):
+  def test_samples_main_thread_in_faulthandler_format(self):
+    import io, time
+    stop = startup_stacks(0.01, buf := io.StringIO())
+    time.sleep(0.2)
+    stop.set()
+    self.assertRegex(buf.getvalue(), r'Timeout \(0\.01 s\)!\nThread 0x[0-9a-f]{16} \(most recent call first\):\n'
+                                     r'  File "[^"]*test_llm_server\.py", line \d+ in test_samples_main_thread')

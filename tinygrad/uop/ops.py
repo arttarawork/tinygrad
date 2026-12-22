@@ -288,8 +288,19 @@ class UOp(RandMixin, metaclass=UOpMetaClass):
   @property
   def backward_slice_with_self(self:UOp) -> dict[UOp, None]: return {self:None, **self.backward_slice}
   def op_in_backward_slice_with_self(self, *ops:Ops) -> bool:
-    # Check self first, then iterate backward_slice (avoids creating intermediate dict)
-    return self.op in ops or any(x.op in ops for x in self.backward_slice)
+    if self.op in ops: return True
+    if "backward_slice" in self.__dict__: return any(x.op in ops for x in self.backward_slice)
+    # Q4.19: a search that stops at the first hit and builds (and caches) no slice. Rewrite rules ask this of fresh nodes over large graphs
+    # (fold_where_closure in get_kernel_graph: "is there an INDEX below?", usually yes and close by); a full toposort per question was
+    # ~15 % of a Qwen4 server start
+    seen, stack = {self}, [self]
+    while stack:
+      for s in stack.pop().src:
+        if s.op in ops: return True
+        if s not in seen:
+          seen.add(s)
+          stack.append(s)
+    return False
 
   @recursive_property
   def _bool_slice(self) -> frozenset[UOp]: return frozenset().union(*[s.bool_slice for s in self.src])
@@ -1236,6 +1247,7 @@ class KernelInfo:
   opts_to_apply: tuple|None = None
   estimates: Estimates|None = None
   beam: int = 0
+  min_blocks: int = 0           # T4.131: CUDA __launch_bounds__(threads, min_blocks) -- ptxas fits that many blocks per SM; 0 = unset
   @property
   def function_name(self): return to_function_name(self.name)
 
